@@ -1,0 +1,3977 @@
+# language: Python 3.14, file: logic/ui.py, target: Desktop (pywebview) and browser UI server for FM27 analyzer
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+import re
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import warnings
+import webbrowser
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Iterator
+from array import array
+from contextlib import closing
+from functools import lru_cache
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
+import fmsave
+
+import analyze as core_analyze
+from dev import compute_development_from_inputs, is_gk_pos_tuple
+from dwrs import (
+    ATTR_INDEX,
+    ATTR_LIST,
+    ATTR_VEC_LEN,
+    POSITION_TO_FMSAVE,
+    DwrsEngine,
+    decode_pos_mask,
+    normalize_custom_curves,
+    normalize_custom_role_mods,
+    normalize_custom_weights,
+)
+from exporter_io import ExportedFilter, load_export, merge_exports, parse_export_text, player_export_id
+from parallel_eval import CancelToken, ParallelEvaluator, PlayerSlab
+from updater import UpdateManager
+from setup_helper import (
+    DEFAULT_EXPORTS_REL,
+    FACE_MIME,
+    GUIDE_DIR,
+    SLIDES_DIR,
+    VIEWS_DIR,
+    FacepackResolver,
+    install_uid_view,
+    open_folder_in_os,
+    pick_folder,
+    probe_setup_status,
+    resolve_app_path,
+    resolve_exports_dir,
+    resolve_games_dir,
+    write_bepinex_cfg,
+)
+
+import gc as _gc
+
+LOGIC_DIR = Path(__file__).resolve().parent
+UI_DIR = LOGIC_DIR / "ui"
+CONFIG_PATH = LOGIC_DIR / "config.json"
+# The Reset Defaults button affects the editable formula controls.
+FORMULA_DEFAULTS = {
+    "dwrs": {
+        "rating_mode": "strict",
+        "role_share": 0.33,
+        "gk_role_share": 0.2,
+        "key_factor": 1.5,
+        "preferable_factor": 1.2,
+        "include_hidden_hg": True,
+        "min_position_rating": 15,
+        "custom_weights": {},
+        "custom_curves": {},
+        "custom_role_mods": {},
+    },
+    "development": {
+        "dev_mode": "empirical",
+        "gap_aware": False,
+        "prof_weight": 0.5,
+        "amb_weight": 0.25,
+        "det_weight": 0.25,
+        "work_rate_weight": 0.0,
+        "natural_fitness_bonus": 0.06,
+        "injury_proneness_penalty": 0.0,
+        "gk_age_shift": 2.5,
+        "annual_ca_scale": 15.0,
+    },
+}
+UI_THEME_DEFAULTS = {
+    "theme": "oled",
+    "accent": "",
+    "density": "comfortable",
+    "high_contrast": False,
+    "height_unit": "cm",
+}
+ALL_HIDDEN_ATTR_KEYS: tuple[str, ...] = (
+    "prof", "amb", "pres", "cons", "imp_m", "inj",
+    "loyalty", "adaptability", "sportsmanship", "temperament",
+    "controversy", "versatility", "dirtiness",
+)
+_HIDDEN_ATTR_KEY_TO_NAME: dict[str, str] = {
+    "prof": "Professionalism",
+    "amb": "Ambition",
+    "pres": "Pressure",
+    "cons": "Consistency",
+    "imp_m": "Important Matches",
+    "inj": "Injury Proneness",
+    "loyalty": "Loyalty",
+    "adaptability": "Adaptability",
+    "sportsmanship": "Sportsmanship",
+    "temperament": "Temperament",
+    "controversy": "Controversy",
+    "versatility": "Versatility",
+    "dirtiness": "Dirtiness",
+}
+_REPUTATION_KEYS: tuple[str, ...] = ("rep_current", "rep_home", "rep_world", "rep_bucket", "club_reputation")
+_EXPORT_ATTR_ALIASES: dict[str, tuple[str, ...]] = {
+    "Corners": ("corners", "cor"),
+    "Crossing": ("crossing", "cro"),
+    "Dribbling": ("dribbling", "dri"),
+    "Finishing": ("finishing", "fin"),
+    "First Touch": ("first touch", "fir", "1st"),
+    "Free Kick Taking": ("free kick taking", "fre", "fk"),
+    "Heading": ("heading", "hea"),
+    "Long Shots": ("long shots", "lon", "lngsh"),
+    "Long Throws": ("long throws", "l th", "lth", "lngth"),
+    "Marking": ("marking", "mar"),
+    "Passing": ("passing", "pas"),
+    "Penalty Taking": ("penalty taking", "pen"),
+    "Tackling": ("tackling", "tck"),
+    "Technique": ("technique", "tec"),
+    "Aggression": ("aggression", "agg"),
+    "Anticipation": ("anticipation", "ant"),
+    "Bravery": ("bravery", "bra"),
+    "Composure": ("composure", "cmp"),
+    "Concentration": ("concentration", "cnt"),
+    "Decisions": ("decisions", "dec"),
+    "Determination": ("determination", "det"),
+    "Flair": ("flair", "fla"),
+    "Leadership": ("leadership", "ldr"),
+    "Off the Ball": ("off the ball", "otb"),
+    "Positioning": ("positioning", "pos"),
+    "Teamwork": ("teamwork", "tea"),
+    "Vision": ("vision", "vis"),
+    "Work Rate": ("work rate", "wor"),
+    "Acceleration": ("acceleration", "acc"),
+    "Agility": ("agility", "agi"),
+    "Balance": ("balance", "bal"),
+    "Jumping Reach": ("jumping reach", "jum", "jmp"),
+    "Natural Fitness": ("natural fitness", "nat", "natfit"),
+    "Pace": ("pace", "pac"),
+    "Stamina": ("stamina", "sta"),
+    "Strength": ("strength", "str"),
+    "Aerial Reach": ("aerial reach", "aer"),
+    "Command of Area": ("command of area", "cmd"),
+    "Communication": ("communication", "com", "comm"),
+    "Eccentricity": ("eccentricity", "ecc"),
+    "Handling": ("handling", "han"),
+    "Kicking": ("kicking", "kic"),
+    "One vs One": ("one vs one", "one on ones", "1v1"),
+    "Punching": ("punching", "punching (tendency)", "pun"),
+    "Reflexes": ("reflexes", "ref"),
+    "Rushing Out (Tendency)": ("rushing out (tendency)", "rushing out", "tro", "rush"),
+    "Throwing": ("throwing", "thr"),
+}
+PRIVACY_DEFAULTS: dict[str, Any] = {
+    "hide_ca": False,
+    "hide_pa": False,
+    "hide_gap": False,
+    "hide_dev_pct": False,
+    "hide_proj_ca": False,
+    "hide_reputation": False,
+    "hide_hidden_attrs": [],
+    "exclude_hidden_from_ratings": False,
+    "attribute_masking_mode": "off",
+    "mask_style": "range_tight",
+    "mask_allow_own_club": True,
+    "mask_hide_unscouted_ratings": False,
+}
+
+
+def _normalize_privacy_config(raw: Any) -> dict[str, Any]:
+    out = copy.deepcopy(PRIVACY_DEFAULTS)
+    if not isinstance(raw, dict):
+        return out
+    for bkey in (
+        "hide_ca", "hide_pa", "hide_gap", "hide_dev_pct", "hide_proj_ca",
+        "hide_reputation", "exclude_hidden_from_ratings",
+        "mask_allow_own_club", "mask_hide_unscouted_ratings",
+    ):
+        if bkey in raw:
+            out[bkey] = bool(raw[bkey])
+    mode = str(raw.get("attribute_masking_mode") or "off").strip().lower()
+    out["attribute_masking_mode"] = mode if mode in ("off", "export_only", "band_ranges") else "off"
+    style = str(raw.get("mask_style") or "range_tight").strip().lower()
+    out["mask_style"] = style if style in ("range_tight", "range_wide", "hidden") else "range_tight"
+    raw_ha = raw.get("hide_hidden_attrs")
+    if isinstance(raw_ha, (list, tuple, set)):
+        valid = set(ALL_HIDDEN_ATTR_KEYS)
+        out["hide_hidden_attrs"] = [k for k in ALL_HIDDEN_ATTR_KEYS if k in {str(x).strip() for x in raw_ha} and k in valid]
+    return out
+
+
+def _privacy_hidden_keys(privacy: dict[str, Any]) -> set[str]:
+    hidden: set[str] = set()
+    if privacy.get("hide_ca"):
+        hidden.add("ca")
+    if privacy.get("hide_pa"):
+        hidden.add("pa")
+    if privacy.get("hide_gap"):
+        hidden.add("gap")
+    if privacy.get("hide_dev_pct"):
+        hidden.update(("dev_pct", "ga_dev_pct"))
+    if privacy.get("hide_proj_ca"):
+        hidden.add("proj_ca")
+    if privacy.get("hide_reputation"):
+        hidden.update(_REPUTATION_KEYS)
+    for k in privacy.get("hide_hidden_attrs", ()):
+        if k in _HIDDEN_ATTR_KEY_TO_NAME:
+            hidden.add(k)
+    return hidden
+
+
+def _is_player_masked(
+    club_uid: int | None,
+    loan_parent_uid: int | None,
+    managed_uid: int | None,
+    privacy: dict[str, Any],
+) -> bool:
+    if privacy.get("attribute_masking_mode", "off") == "off":
+        return False
+    if privacy.get("mask_allow_own_club", True) and managed_uid is not None:
+        if club_uid == managed_uid or loan_parent_uid == managed_uid:
+            return False
+    return True
+
+
+def _lookup_export_attr(export_row: dict[str, str] | None, attr_name: str) -> str | None:
+    if not export_row:
+        return None
+    aliases = _EXPORT_ATTR_ALIASES.get(attr_name) or (attr_name.lower(),)
+    lower_map = {k.strip().lower(): v for k, v in export_row.items()}
+    for alias in aliases:
+        val = lower_map.get(alias)
+        if val is not None and str(val).strip() != "":
+            return str(val).strip()
+    return None
+
+
+def _mask_attr_value(
+    uid: int,
+    attr_name: str,
+    true_val: Any,
+    privacy: dict[str, Any],
+    export_row: dict[str, str] | None,
+) -> str:
+    if privacy.get("attribute_masking_mode") == "export_only":
+        exp_val = _lookup_export_attr(export_row, attr_name)
+        if exp_val is not None:
+            return exp_val
+    style = privacy.get("mask_style", "range_tight")
+    if style == "hidden":
+        return "—"
+    try:
+        v = max(1, min(20, int(true_val)))
+    except (TypeError, ValueError):
+        return "—"
+    span = 5 if style == "range_wide" else 3
+    digest = hashlib.blake2b(f"{uid}:{attr_name}".encode("utf-8"), digest_size=2).digest()
+    off = int.from_bytes(digest, "little") % (span + 1)
+    lo = max(1, min(20 - span, v - off))
+    hi = min(20, lo + span)
+    if v < lo:
+        lo = v
+    elif v > hi:
+        hi = v
+    return f"{lo}-{hi}"
+
+
+def _apply_privacy_to_row(
+    row: dict[str, Any],
+    *,
+    club_uid: int | None,
+    loan_parent_uid: int | None,
+    managed_uid: int | None,
+    privacy: dict[str, Any],
+    export_row: dict[str, str] | None,
+) -> dict[str, Any]:
+    hidden_keys = _privacy_hidden_keys(privacy)
+    for k in hidden_keys:
+        if k in row:
+            row[k] = None
+    hidden_attr_names = {_HIDDEN_ATTR_KEY_TO_NAME[k] for k in privacy.get("hide_hidden_attrs", ()) if k in _HIDDEN_ATTR_KEY_TO_NAME}
+    attrs = row.get("attrs")
+    if isinstance(attrs, dict) and hidden_attr_names:
+        for aname in hidden_attr_names:
+            attrs.pop(aname, None)
+
+    masked = _is_player_masked(club_uid, loan_parent_uid, managed_uid, privacy)
+    row["is_masked"] = masked
+    if masked:
+        uid = int(row.get("uid") or 0)
+        if isinstance(attrs, dict):
+            for aname, aval in list(attrs.items()):
+                if aname in hidden_attr_names:
+                    continue
+                attrs[aname] = _mask_attr_value(uid, aname, aval, privacy, export_row)
+        for short_k, full_n in (("pace", "Pace"), ("acc", "Acceleration"), ("sta", "Stamina"), ("jmp", "Jumping Reach"), ("det", "Determination"), ("work_rate", "Work Rate"), ("nat_fit", "Natural Fitness")):
+            if short_k in row and row[short_k] is not None and short_k not in hidden_keys:
+                row[short_k] = _mask_attr_value(uid, full_n, row[short_k], privacy, export_row)
+        if privacy.get("mask_hide_unscouted_ratings"):
+            row["ratings_masked"] = True
+            for rk in ("best_ip_score", "best_oop_score", "pure_ip_score", "pure_oop_score", "target_score"):
+                if rk in row:
+                    row[rk] = None
+            for rk in ("best_ip_role", "best_oop_role", "pure_ip_role", "pure_oop_role"):
+                if rk in row:
+                    row[rk] = ""
+            if "role_scores" in row:
+                row["role_scores"] = {}
+            if "all_scores" in row:
+                row["all_scores"] = {}
+            if "strict_scores" in row:
+                row["strict_scores"] = {}
+    return row
+DEFAULT_AGE_FACTORS = {
+    "15": 1, "16": 1, "17": 1, "18": 1, "19": 0.95, "20": 0.88,
+    "21": 0.78, "22": 0.66, "23": 0.52, "24": 0.38, "25": 0.25,
+    "26": 0.14, "27": 0.07, "28": 0.03,
+}
+_ROLE_CACHE_MAX = 6
+_PARALLEL_GROUP_THRESHOLD = 2000
+_PARALLEL_ROLE_THRESHOLD = 2500
+VIEW_KEYS = (
+    "visible", "widths", "col_widths", "fitMode", "width_mode", "freeze", "freeze_first",
+    "zoom", "currency", "sortKey", "sortKeys", "sort_bys", "sortDir", "sortDirs", "sort_dirs",
+    "col_filters", "adv_filters", "qf_fields", "query", "simplify_roles",
+)
+_SESSION_CHOICE_KEYS = frozenset({
+    "save", "save_path", "save_name",
+    "export", "exports", "export_path", "export_paths",
+    "active_export", "active_export_paths", "use_export",
+})
+PROFILES_DIR = LOGIC_DIR / "profiles"
+PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+QUICK_FILTERS_DIR = LOGIC_DIR / "quick_filters"
+QUICK_FILTERS_DIR.mkdir(parents=True, exist_ok=True)
+EXPORTED_WEIGHINGS_DIR = LOGIC_DIR.parent / "exported_weighings"
+EXPORTED_WEIGHINGS_DIR.mkdir(parents=True, exist_ok=True)
+FLAGS_PATH = LOGIC_DIR / "data" / "flags.json"
+_FLAGS_LOCK = threading.Lock()
+_FLAGS_BYTES: dict[str, bytes] | None = None
+SAVE_DB_PATH = LOGIC_DIR / "save.db"
+_PACK_DEV_14H = struct.Struct("<14h").pack
+
+
+_EXTRA_FLAG_SVGS: dict[str, bytes] = {
+    "ES-PV": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480">'
+        '<rect width="640" height="480" fill="#d52b1e"/>'
+        '<path d="M0 0L640 480M640 0L0 480" stroke="#009b48" stroke-width="88"/>'
+        '<path d="M320 0v480M0 240h640" stroke="#ffffff" stroke-width="88"/>'
+        '</svg>'
+    ).encode("utf-8"),
+    "MC": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480">'
+        '<rect width="640" height="240" fill="#ce1126"/>'
+        '<rect y="240" width="640" height="240" fill="#ffffff"/>'
+        '</svg>'
+    ).encode("utf-8"),
+    "TZ-ZN": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480">'
+        '<rect width="640" height="160" fill="#00a3dd"/>'
+        '<rect y="160" width="640" height="160" fill="#000000"/>'
+        '<rect y="320" width="640" height="160" fill="#1eb53a"/>'
+        '<rect width="220" height="160" fill="#1eb53a"/>'
+        '<polygon points="0,160 220,0 220,160" fill="#00a3dd"/>'
+        '<path d="M0 160L220 0" stroke="#fcd116" stroke-width="34"/>'
+        '<path d="M0 160L220 0" stroke="#000000" stroke-width="20"/>'
+        '</svg>'
+    ).encode("utf-8"),
+}
+
+
+def _get_flag_svg_bytes(code: str) -> bytes:
+    """Lazy-load flag SVGs as pre-encoded UTF-8 bytes on first /flag/ request (saves ~4 MB startup RAM)."""
+    if code in _EXTRA_FLAG_SVGS:
+        return _EXTRA_FLAG_SVGS[code]
+    global _FLAGS_BYTES
+    cache = _FLAGS_BYTES
+    if cache is None:
+        with _FLAGS_LOCK:
+            cache = _FLAGS_BYTES
+            if cache is None:
+                raw = json.loads(FLAGS_PATH.read_text(encoding="utf-8")) if FLAGS_PATH.is_file() else {}
+                cache = {str(k): str(v).encode("utf-8") for k, v in raw.items()}
+                cache.update(_EXTRA_FLAG_SVGS)
+                _FLAGS_BYTES = cache
+    return cache.get(code) or cache.get("XX", b"")
+
+
+_SAVE_DB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS players (
+    row_id INTEGER PRIMARY KEY,
+    uid INTEGER, save_uid INTEGER UNIQUE, name TEXT, name_l TEXT, age INTEGER,
+    birth_date TEXT, club TEXT, club_l TEXT, club_uid INTEGER, is_free INTEGER, gender INTEGER,
+    nation_flags TEXT, nation_code TEXT, nation_keys TEXT, nation_search TEXT,
+    nation_ids TEXT, hg_nation_ids TEXT, hg_club_uids TEXT, height_num INTEGER,
+    left_foot INTEGER, right_foot INTEGER, on_loan INTEGER, loan_parent_club_uid INTEGER,
+    value_num INTEGER, release_clause_num INTEGER, release_clause_info TEXT, wage_wk_num INTEGER, wage_yr_num INTEGER,
+    contract_end_str TEXT, squad_status TEXT,
+    caps INTEGER, apps INTEGER, goals INTEGER, assists INTEGER, avg_rating REAL,
+    ca INTEGER, pa INTEGER, gap INTEGER, dev_pct REAL, ga_dev_pct REAL, proj_ca REAL,
+    prof INTEGER, amb INTEGER, pres INTEGER, det INTEGER, work_rate INTEGER,
+    nat_fit INTEGER, inj INTEGER, cons INTEGER, imp_m INTEGER,
+    loyalty INTEGER, adaptability INTEGER, sportsmanship INTEGER,
+    temperament INTEGER, controversy INTEGER, versatility INTEGER, dirtiness INTEGER,
+    rep_current INTEGER, rep_home INTEGER, rep_world INTEGER, rep_bucket INTEGER, club_reputation INTEGER,
+    best_ip_role TEXT, best_ip_score REAL, best_oop_role TEXT, best_oop_score REAL,
+    pure_ip_role TEXT, pure_ip_score REAL, pure_oop_role TEXT, pure_oop_score REAL,
+    positions TEXT, is_gk INTEGER,
+    pace INTEGER, acc INTEGER, sta INTEGER, jmp INTEGER,
+    attr_vec BLOB, pos_tuple BLOB, dev_inputs BLOB, skill_ids BLOB
+);
+"""
+
+_SAVE_DB_INDEXES = [
+    "CREATE INDEX IF NOT EXISTS idx_uid ON players(uid)",
+    "CREATE INDEX IF NOT EXISTS idx_ca ON players(ca)",
+    "CREATE INDEX IF NOT EXISTS idx_pa ON players(pa)",
+    "CREATE INDEX IF NOT EXISTS idx_proj_ca ON players(proj_ca)",
+    "CREATE INDEX IF NOT EXISTS idx_dev_pct ON players(dev_pct)",
+    "CREATE INDEX IF NOT EXISTS idx_ga_dev_pct ON players(ga_dev_pct)",
+    "CREATE INDEX IF NOT EXISTS idx_age ON players(age)",
+    "CREATE INDEX IF NOT EXISTS idx_club_uid ON players(club_uid)",
+    "CREATE INDEX IF NOT EXISTS idx_loan_parent_club_uid ON players(loan_parent_club_uid)",
+    "CREATE INDEX IF NOT EXISTS idx_is_free ON players(is_free) WHERE is_free = 1",
+    "CREATE INDEX IF NOT EXISTS idx_gender ON players(gender)",
+    "CREATE INDEX IF NOT EXISTS idx_best_ip_score ON players(best_ip_score)",
+]
+
+_SAVE_DB_INSERT_COLS = (
+    "uid, save_uid, name, name_l, age, birth_date, club, club_l, club_uid, is_free, gender,"
+    " nation_flags, nation_code, nation_keys, nation_search, nation_ids, hg_nation_ids, hg_club_uids,"
+    " height_num, left_foot, right_foot, on_loan, loan_parent_club_uid, value_num, release_clause_num, release_clause_info, wage_wk_num, wage_yr_num,"
+    " contract_end_str, squad_status, caps, apps, goals, assists, avg_rating,"
+    " ca, pa, gap, dev_pct, ga_dev_pct, proj_ca,"
+    " prof, amb, pres, det, work_rate, nat_fit, inj, cons, imp_m,"
+    " loyalty, adaptability, sportsmanship, temperament, controversy, versatility, dirtiness,"
+    " rep_current, rep_home, rep_world, rep_bucket, club_reputation,"
+    " best_ip_role, best_ip_score, best_oop_role, best_oop_score,"
+    " pure_ip_role, pure_ip_score, pure_oop_role, pure_oop_score,"
+    " positions, is_gk, pace, acc, sta, jmp, attr_vec, pos_tuple, dev_inputs, skill_ids"
+)
+_SAVE_DB_INSERT_PH = ",".join("?" for _ in _SAVE_DB_INSERT_COLS.split(","))
+
+
+def _trim_working_set() -> None:
+    """Compact process heap and release freed pages back to the OS on Windows."""
+    _gc.collect()
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetProcessHeap.restype = wintypes.HANDLE
+        k32.HeapCompact.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.HeapCompact.restype = ctypes.c_size_t
+        k32.HeapCompact(k32.GetProcessHeap(), 0)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+        neg1 = ctypes.c_size_t(-1).value
+        k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), neg1, neg1)
+    except Exception:
+        pass
+
+
+# Bump when the imported player layout or rating formulas change.
+_SAVE_DB_VERSION = "13"
+_RATING_DATA_HASH = hashlib.sha256(
+    (LOGIC_DIR / "data" / "definitions_fm27.json").read_bytes()
+    + (LOGIC_DIR / "data" / "harvestgreen-comparison.json").read_bytes()
+    + (LOGIC_DIR / "data" / "fm27_empirical_model.json").read_bytes()
+).hexdigest()
+
+
+def _source_key(path: Path) -> str:
+    st = path.stat()
+    return json.dumps([_SAVE_DB_VERSION, str(path.resolve()), st.st_size, st.st_mtime_ns,
+                       st.st_dev, st.st_ino, getattr(fmsave, "__version__", "")])
+
+
+def _rating_keys(config: dict[str, Any]) -> dict[str, str]:
+    return {
+        "dwrs_key": json.dumps([_SAVE_DB_VERSION, _RATING_DATA_HASH, config["dwrs"]], sort_keys=True),
+        "dev_key": json.dumps([_SAVE_DB_VERSION, config["development"]], sort_keys=True),
+    }
+
+
+_SUMMARY_COLS = (
+    "best_ip_role", "best_ip_score", "best_oop_role", "best_oop_score",
+    "pure_ip_role", "pure_ip_score", "pure_oop_role", "pure_oop_score", "positions", "is_gk",
+)
+_STRICT_CANONICAL_ROLES: tuple[tuple[str, str], ...] = (
+    ("GK-IP", "GK"),
+    ("CB-IP", "CB"),
+    ("FB-IP", "FB/WB"),
+    ("DM-IP", "DM"),
+    ("CM-IP", "CM"),
+    ("WM", "WM"),
+    ("W-IP", "WM/W"),
+    ("AM-IP", "CM/AM"),
+    ("AM-OOP", "AM/W"),
+    ("CFD-IP", "ST"),
+)
+
+
+_EMPTY_SUMMARY = (None,) * len(_SUMMARY_COLS)
+
+
+def _summary_values(ev: dict[str, Any]) -> tuple[Any, ...]:
+    values = []
+    for key in ("best_natural_ip", "best_natural_oop", "best_pure_ip", "best_pure_oop"):
+        role, score = ev[key] or ("", 0.0)
+        values.extend((role, round(score, 1)))
+    return (*values, ", ".join(ev["positions"]), int(ev["is_gk"]))
+
+
+_GROUP_COLUMNS = {
+    "development": ("dev_pct", "proj_ca", "ga_dev_pct"), "position": ("positions", "is_gk"),
+    **{key: (key + "_role", key + "_score") for key in ("best_ip", "best_oop", "pure_ip", "pure_oop")},
+}
+_COLUMN_GROUP = {col: group for group, cols in _GROUP_COLUMNS.items() for col in cols}
+_STAT_COLUMNS = {"caps", "apps", "goals", "assists", "avg_rating"}
+
+
+def _cache_signatures(config):
+    keys = _rating_keys(config)
+    signatures = {"lazy_" + group: keys["dwrs_key"] for group in _GROUP_COLUMNS}
+    signatures["lazy_development"] = keys["dev_key"]
+    signatures["lazy_position"] = str(int(config["dwrs"].get("min_position_rating", 15)))
+    return signatures
+
+
+def _prepare_groups(conn, groups, config, meta):
+    if not groups:
+        return
+    signatures = _cache_signatures(config)
+    for group in groups:
+        key = "lazy_" + group
+        expected = signatures[key]
+        if meta.get(key) == expected:
+            continue
+        # Existing, eagerly computed snapshots can reuse their original columns.
+        legacy_current = (meta.get("dev_key") == expected if group == "development" else
+                          meta.get("dwrs_key") == signatures["lazy_best_ip"])
+        if key in meta or not legacy_current:
+            cols = _GROUP_COLUMNS[group]
+            assignments = ", ".join(f"{c}=NULL" for c in cols)
+            conn.execute(f"UPDATE players SET {assignments} WHERE {cols[0]} IS NOT NULL")
+        conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, expected))
+
+
+def _missing_values(row, groups, engine, config, evaluated=None):
+    missing = {g for g in groups if row[_GROUP_COLUMNS[g][0]] is None}
+    if not missing:
+        return {}
+    values = {}
+    if "development" in missing:
+        missing.remove("development")
+        if row["age"] is not None:
+            dev = compute_development_from_inputs(
+                struct.unpack("<14h", row["dev_inputs"]),
+                config["development"],
+                is_gk=is_gk_pos_tuple(row["pos_tuple"]),
+            )
+            values.update(dev_pct=dev.dev_probability, ga_dev_pct=dev.ga_dev_probability, proj_ca=dev.projected_ca)
+    need_position = "position" in missing
+    missing.discard("position")
+    min_rating = int(config["dwrs"].get("min_position_rating", 15))
+    if missing:
+        ev = evaluated or engine.evaluate_player_vec(row["attr_vec"], row["pos_tuple"], min_rating,
+                                        include_all_roles=False, summaries=missing)
+        summary = dict(zip(_SUMMARY_COLS, _summary_values(ev)))
+        for group in sorted(missing):
+            for col in _GROUP_COLUMNS[group]:
+                values[col] = summary[col]
+        if need_position:
+            values.update(positions=summary["positions"], is_gk=summary["is_gk"])
+    elif need_position:
+        positions, gk, outfield = engine.position_info(row["pos_tuple"], min_rating)
+        values.update(positions=", ".join(positions), is_gk=int(gk and not outfield))
+    return values
+
+
+def _queue_values(pending, row, values):
+    if values:
+        pending.setdefault(tuple(values), []).append((*values.values(), row["row_id"]))
+
+
+def _write_values(conn, pending):
+    for cols, rows in pending.items():
+        assignments = ", ".join(f"{c}=?" for c in cols)
+        conn.executemany(f"UPDATE players SET {assignments} WHERE row_id=?", rows)
+
+
+def _configure_sqlite_conn(conn: sqlite3.Connection) -> None:
+    """Tune transient SQLite connections cleanly: zero 64MB mmap TLB-shootdown churn on Windows."""
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -8192")
+    conn.execute("PRAGMA synchronous = NORMAL")
+
+
+def _fill_candidate_groups(
+    conn,
+    groups,
+    parts,
+    bind,
+    engine,
+    config,
+    parallel: ParallelEvaluator | None = None,
+    slab_loader: Callable[[], PlayerSlab | None] | None = None,
+    cancel: CancelToken | None = None,
+):
+    """Fill uncached candidates needed to filter or rank before LIMIT (zero-copy parallel ONLY when batch >= threshold)."""
+    if not groups:
+        return
+    missing = " OR ".join(
+        "(age IS NOT NULL AND dev_pct IS NULL)" if g == "development" else _GROUP_COLUMNS[g][0] + " IS NULL"
+        for g in sorted(groups)
+    )
+    conditions = " AND ".join([*parts, "(" + missing + ")", "row_id > ?"])
+    can_parallel_slab = slab_loader is not None and parallel is not None and ParallelEvaluator.spawn_supported()
+
+    if can_parallel_slab and slab_loader is not None and parallel is not None:
+        # Check cheap missing row_id list FIRST — skip slab load completely for small pools (e.g. My Club)!
+        sql_ids = f"SELECT row_id FROM players WHERE {conditions} ORDER BY row_id"
+        id_rows = conn.execute(sql_ids, (*bind, 0)).fetchall()
+        if not id_rows:
+            return
+        if cancel is not None and cancel.cancelled:
+            raise InterruptedError("Query cancelled")
+        if len(id_rows) >= _PARALLEL_GROUP_THRESHOLD:
+            slab = slab_loader()
+            if slab is not None:
+                idx_arr = array("I")
+                rids_list: list[int] = []
+                r2i = slab.row_id_to_index
+                for r in id_rows:
+                    rid = int(r[0])
+                    si = r2i(rid)
+                    if si >= 0:
+                        idx_arr.append(si)
+                        rids_list.append(rid)
+                if idx_arr:
+                    min_rating = int(config["dwrs"].get("min_position_rating", 15))
+                    dev_arr, pos_arr, sum_arr = parallel.compute_slab_groups(
+                        slab, idx_arr, engine, config["development"], groups, min_rating, cancel=cancel
+                    )
+                    if cancel is not None and cancel.cancelled:
+                        raise InterruptedError("Query cancelled")
+                    valid_roles = engine.valid_roles
+                    n_roles = len(valid_roles)
+                    need_dev = "development" in groups
+                    need_pos = "position" in groups
+                    need_bip = "best_ip" in groups
+                    need_boop = "best_oop" in groups
+                    need_pip = "pure_ip" in groups
+                    need_poop = "pure_oop" in groups
+                    age_known = slab.age_known
+
+                    non_dev_cols: list[str] = []
+                    if need_pos:
+                        non_dev_cols.extend(("positions", "is_gk"))
+                    if need_bip:
+                        non_dev_cols.extend(("best_ip_role", "best_ip_score"))
+                    if need_boop:
+                        non_dev_cols.extend(("best_oop_role", "best_oop_score"))
+                    if need_pip:
+                        non_dev_cols.extend(("pure_ip_role", "pure_ip_score"))
+                    if need_poop:
+                        non_dev_cols.extend(("pure_oop_role", "pure_oop_score"))
+
+                    full_cols = (["dev_pct", "ga_dev_pct", "proj_ca"] + non_dev_cols) if need_dev else non_dev_cols
+                    rows_with_dev: list[tuple[Any, ...]] = []
+                    rows_no_dev: list[tuple[Any, ...]] = []
+
+                    for k, rid in enumerate(rids_list):
+                        si = idx_arr[k]
+                        nd_vals: list[Any] = []
+                        if need_pos and pos_arr is not None:
+                            j2 = k * 2
+                            nd_vals.append(decode_pos_mask(pos_arr[j2]))
+                            nd_vals.append(int(pos_arr[j2 + 1]))
+                        if sum_arr is not None:
+                            j8 = k * 8
+                            if need_bip:
+                                ri = sum_arr[j8]
+                                nd_vals.append(valid_roles[ri] if ri < n_roles else "")
+                                nd_vals.append(round(sum_arr[j8 + 1] * 0.1, 1) if ri < n_roles else 0.0)
+                            if need_boop:
+                                ri = sum_arr[j8 + 2]
+                                nd_vals.append(valid_roles[ri] if ri < n_roles else "")
+                                nd_vals.append(round(sum_arr[j8 + 3] * 0.1, 1) if ri < n_roles else 0.0)
+                            if need_pip:
+                                ri = sum_arr[j8 + 4]
+                                nd_vals.append(valid_roles[ri] if ri < n_roles else "")
+                                nd_vals.append(round(sum_arr[j8 + 5] * 0.1, 1) if ri < n_roles else 0.0)
+                            if need_poop:
+                                ri = sum_arr[j8 + 6]
+                                nd_vals.append(valid_roles[ri] if ri < n_roles else "")
+                                nd_vals.append(round(sum_arr[j8 + 7] * 0.1, 1) if ri < n_roles else 0.0)
+                        if need_dev and dev_arr is not None and age_known[si]:
+                            j3 = k * 3
+                            dp = dev_arr[j3]
+                            if dp >= 0.0:
+                                rows_with_dev.append((dp, dev_arr[j3 + 1], dev_arr[j3 + 2], *nd_vals, rid))
+                                continue
+                        if non_dev_cols:
+                            rows_no_dev.append((*nd_vals, rid))
+
+                    if rows_with_dev:
+                        asgn = ", ".join(f"{c}=?" for c in full_cols)
+                        conn.executemany(f"UPDATE players SET {asgn} WHERE row_id=?", rows_with_dev)
+                    if rows_no_dev:
+                        asgn = ", ".join(f"{c}=?" for c in non_dev_cols)
+                        conn.executemany(f"UPDATE players SET {asgn} WHERE row_id=?", rows_no_dev)
+                    return
+
+    cols = ["row_id", "age", "attr_vec", "pos_tuple", "dev_inputs", *(_GROUP_COLUMNS[g][0] for g in sorted(groups))]
+    sql = f"SELECT {', '.join(cols)} FROM players WHERE {conditions} ORDER BY row_id LIMIT 2048"
+    last_id = 0
+    while batch := conn.execute(sql, (*bind, last_id)).fetchall():
+        if cancel is not None and cancel.cancelled:
+            raise InterruptedError("Query cancelled")
+        pending: dict[tuple[str, ...], list[tuple[Any, ...]]] = {}
+        for row in batch:
+            _queue_values(pending, row, _missing_values(row, groups, engine, config))
+        _write_values(conn, pending)
+        last_id = batch[-1]["row_id"]
+
+
+def _write_save_db(rows: Iterable[tuple], meta: dict[str, Any], path: Path) -> None:
+    # Only publish the completed snapshot. A failed import leaves the previous save usable.
+    with tempfile.NamedTemporaryFile(dir=SAVE_DB_PATH.parent, prefix="save-", suffix=".db", delete=False) as f:
+        staging = Path(f.name)
+    try:
+        with closing(sqlite3.connect(staging)) as conn:
+            conn.execute("PRAGMA page_size = 8192")
+            conn.execute("PRAGMA cache_size = -65536")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.execute("PRAGMA journal_mode = OFF")
+            conn.execute("PRAGMA synchronous = OFF")
+            conn.executescript(_SAVE_DB_SCHEMA)
+            conn.executemany(f"INSERT INTO players ({_SAVE_DB_INSERT_COLS}) VALUES ({_SAVE_DB_INSERT_PH})", rows)
+            for sql in _SAVE_DB_INDEXES:
+                conn.execute(sql)
+            conn.executemany("INSERT INTO meta VALUES (?, ?)", meta.items())
+            conn.commit()
+        if _source_key(path) != meta["source_key"]:
+            raise OSError(f"Save changed during import: {path}")
+        staging.replace(SAVE_DB_PATH)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+class _ExportDirWatcher:
+    """Zero-CPU Windows directory watcher (FindFirstChangeNotificationW) with lightweight POSIX fallback."""
+
+    def __init__(self, dirs: list[Path], on_change: Any) -> None:
+        self._dirs = [d for d in dirs if d.is_dir()]
+        self._on_change = on_change
+        self._stop_handle: Any = None
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._k32: Any = None
+
+    def start(self) -> None:
+        if not self._dirs or self._thread is not None:
+            return
+        if os.name != "nt":
+            def _poll_loop() -> None:
+                while not self._stop_event.wait(1.5):
+                    try:
+                        self._on_change()
+                    except Exception:
+                        pass
+
+            self._thread = threading.Thread(target=_poll_loop, daemon=True, name="fm27-exp-poll")
+            self._thread.start()
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateEventW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+            k32.CreateEventW.restype = wintypes.HANDLE
+            k32.SetEvent.argtypes = (wintypes.HANDLE,)
+            k32.SetEvent.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.FindFirstChangeNotificationW.argtypes = (wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD)
+            k32.FindFirstChangeNotificationW.restype = wintypes.HANDLE
+            k32.FindNextChangeNotification.argtypes = (wintypes.HANDLE,)
+            k32.FindNextChangeNotification.restype = wintypes.BOOL
+            k32.FindCloseChangeNotification.argtypes = (wintypes.HANDLE,)
+            k32.FindCloseChangeNotification.restype = wintypes.BOOL
+            k32.WaitForMultipleObjects.argtypes = (
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.HANDLE),
+                wintypes.BOOL,
+                wintypes.DWORD,
+            )
+            k32.WaitForMultipleObjects.restype = wintypes.DWORD
+            k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+
+            invalid = ctypes.c_void_p(-1).value
+            stop_h = k32.CreateEventW(None, True, False, None)
+            if not stop_h or ctypes.c_void_p(stop_h).value == invalid:
+                return
+
+            watch_handles: list[Any] = []
+            notify_mask = 0x01 | 0x08 | 0x10  # FILE_NAME | SIZE | LAST_WRITE
+            for d in self._dirs:
+                wh = k32.FindFirstChangeNotificationW(str(d), False, notify_mask)
+                if wh and ctypes.c_void_p(wh).value != invalid:
+                    watch_handles.append(wh)
+
+            if not watch_handles:
+                k32.CloseHandle(stop_h)
+                return
+
+            self._k32 = k32
+            self._stop_handle = stop_h
+            handles = [stop_h, *watch_handles]
+            arr_t = wintypes.HANDLE * len(handles)
+            h_arr = arr_t(*handles)
+
+            def _loop() -> None:
+                try:
+                    while True:
+                        res = k32.WaitForMultipleObjects(len(handles), h_arr, False, 0xFFFFFFFF)
+                        if res == 0 or res == 0xFFFFFFFF:
+                            break
+                        if 1 <= res < len(handles):
+                            k32.FindNextChangeNotification(handles[res])
+                            self._on_change()
+                finally:
+                    for wh in watch_handles:
+                        try:
+                            k32.FindCloseChangeNotification(wh)
+                        except Exception:
+                            pass
+                    try:
+                        k32.CloseHandle(stop_h)
+                    except Exception:
+                        pass
+
+            self._thread = threading.Thread(target=_loop, daemon=True, name="fm27-exp-watch")
+            self._thread.start()
+        except Exception:
+            return
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._k32 is not None and self._stop_handle is not None:
+            try:
+                self._k32.SetEvent(self._stop_handle)
+            except Exception:
+                pass
+            self._stop_handle = None
+
+
+class _DaemonThreadingServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _write_json(path: Path, data: dict) -> None:
+    # Publish only complete JSON, including when Windows refuses a replacement.
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        with tmp:
+            json.dump(data, tmp, ensure_ascii=False, indent=2)
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def _strip_session_choices(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        return {}
+    cleaned = {k: v for k, v in data.items() if k not in _SESSION_CHOICE_KEYS}
+    if isinstance(cleaned.get("query"), dict):
+        cleaned["query"] = {k: v for k, v in cleaned["query"].items() if k not in _SESSION_CHOICE_KEYS}
+    return cleaned
+
+
+def _view_fields(data: dict) -> dict:
+    cleaned = _strip_session_choices(data)
+    return {key: cleaned[key] for key in VIEW_KEYS if key in cleaned}
+
+
+def _view_needs_stats(view: dict) -> bool:
+    filters = view.get("col_filters", {})
+    return bool(_STAT_COLUMNS.intersection(view.get("visible", [])) or
+                any(isinstance(filters.get(key), dict) and any(
+                    _parse_bound(filters[key].get(bound)) is not None for bound in ("min", "max")
+                ) for key in _STAT_COLUMNS))
+
+
+def _safe_profile_name(raw: Any) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(raw or "").strip()).strip(". ")
+    if not cleaned or cleaned in (".", ".."):
+        raise ValueError("Invalid profile name")
+    return cleaned[:80]
+
+
+def _profile_path(name: str) -> Path:
+    safe = _safe_profile_name(name)
+    path = (PROFILES_DIR / f"{safe}.json").resolve()
+    if path.parent != PROFILES_DIR.resolve():
+        raise ValueError("Profile path must stay inside logic/profiles")
+    return path
+
+
+def _weighing_preset_path(name: str) -> Path:
+    safe = _safe_profile_name(name)
+    EXPORTED_WEIGHINGS_DIR.mkdir(parents=True, exist_ok=True)
+    path = (EXPORTED_WEIGHINGS_DIR / f"{safe}.json").resolve()
+    if path.parent != EXPORTED_WEIGHINGS_DIR.resolve():
+        raise ValueError("Weighing preset path must stay inside exported_weighings")
+    return path
+
+
+def _quick_filter_path(name: str) -> Path:
+    safe = _safe_profile_name(name)
+    QUICK_FILTERS_DIR.mkdir(parents=True, exist_ok=True)
+    path = (QUICK_FILTERS_DIR / f"{safe}.json").resolve()
+    if path.parent != QUICK_FILTERS_DIR.resolve():
+        raise ValueError("Quick filter path must stay inside logic/quick_filters")
+    return path
+
+
+TACTICAL_ROLE_ZONES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Goalkeepers", ("GK-IP", "GK-OOP", "SK", "BGK", "NGK", "LHK")),
+    ("Centre-Backs", ("CB-IP", "CB-OOP", "WCB-IP", "WCB-OOP", "BCB", "NCB", "ACB", "OCB", "CCB", "SCB", "CWD", "SWD")),
+    ("Full-Backs & Wing-Backs", ("FB-IP", "FB-OOP", "WB-IP", "WB-OOP", "PWB-IP", "PWB-OOP", "IFB", "IWB", "AWB", "HFB", "PFB", "HWB")),
+    ("Defensive Midfielders", ("DM-IP", "DM-OOP", "DLP", "HB", "BBM", "BBP", "DDM", "PDM", "SDM", "WDM")),
+    ("Central Midfielders", ("CM-IP", "CM-OOP", "WCM-IP", "WCM-OOP", "MPM", "PCM", "SCM")),
+    ("Wide Midfielders & Wingers", ("WM", "WMF", "W-IP", "W-OOP", "IW", "IOW", "PW", "IF", "WFD", "TWM", "OWM", "TW", "WOW")),
+    ("Attacking Midfielders", ("AM-IP", "AM-OOP", "AP", "CHM", "FR", "SS", "OAM", "SAM", "TAM")),
+    ("Forwards & Strikers", ("CFD-IP", "CFD-OOP", "DLF", "CHF", "F9", "P", "TF", "OCF", "SCF", "TCF")),
+)
+
+
+def _ordered_role_entries(engine: DwrsEngine) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    valid = set(engine.valid_roles)
+    for zone_name, role_ids in TACTICAL_ROLE_ZONES:
+        for r in role_ids:
+            if r in valid and r not in seen:
+                seen.add(r)
+                out.append({
+                    "id": r,
+                    "phase": engine.role_phases[r],
+                    "name": engine.role_display.get(r, r),
+                    "zone": zone_name,
+                })
+    for r in engine.valid_roles:
+        if r not in seen:
+            out.append({
+                "id": r,
+                "phase": engine.role_phases[r],
+                "name": engine.role_display.get(r, r),
+                "zone": "Other",
+            })
+    return out
+
+
+def _parse_bound(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+IDX_PACE = ATTR_INDEX["Pace"]
+IDX_ACC = ATTR_INDEX["Acceleration"]
+IDX_STA = ATTR_INDEX["Stamina"]
+IDX_JMP = ATTR_INDEX["Jumping Reach"]
+ATTR_NAMES_ORDERED = tuple(ATTR_LIST)
+
+
+@lru_cache(maxsize=512)
+def _nat_meta(nid: int) -> tuple[str, str, str]:
+    return (
+        core_analyze.nation_flag(nid),
+        core_analyze.nation_label(nid),
+        core_analyze.nation_svg_key(nid),
+    )
+
+
+def _season_stats(save) -> dict[int, dict[str, Any]]:
+    stats_map: dict[int, dict[str, Any]] = {}
+    for st in save.player_season_stats():
+        uid = int(st.player_uid)
+        entry = stats_map.setdefault(
+            uid, {"caps": 0, "apps": 0, "goals": 0, "assists": 0, "avg_rating": None, "_overall": False}
+        )
+        apps_cnt = int(st.starts or 0) + int(st.substitute_appearances or 0)
+        kind_val = str(getattr(st.kind, "value", st.kind)).lower()
+        if kind_val == "international":
+            entry["caps"] += apps_cnt
+        elif kind_val == "overall":
+            entry["apps"] += apps_cnt
+            entry["goals"] += int(st.goals or 0)
+            entry["assists"] += int(st.assists or 0)
+            if st.average_rating is not None:
+                entry["avg_rating"] = float(st.average_rating)
+            entry["_overall"] = True
+        elif not entry["_overall"] and kind_val in ("league", "cup", "continental"):
+            entry["apps"] += apps_cnt
+            entry["goals"] += int(st.goals or 0)
+            entry["assists"] += int(st.assists or 0)
+    return stats_map
+
+
+def _ensure_season_stats(conn: sqlite3.Connection, meta: dict[str, str]) -> None:
+    # Older snapshots already contain the season totals.
+    if meta.get("stats_ready") != "0":
+        return
+    path = Path(meta["save_path"])
+    if not path.is_file() or _source_key(path) != meta["source_key"]:
+        raise ValueError("Reload the save to read season statistics for this version.")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with core_analyze.save_snapshot(path) as snapshot, fmsave.open(snapshot) as save:
+            stats = _season_stats(save)
+    if _source_key(path) != meta["source_key"]:
+        raise ValueError("The save changed while reading season statistics. Reload the save.")
+    conn.executemany(
+        "UPDATE players SET caps=?, apps=?, goals=?, assists=?, avg_rating=? WHERE save_uid=?",
+        ((v["caps"], v["apps"], v["goals"], v["assists"],
+          round(v["avg_rating"], 2) if v["avg_rating"] is not None else None, uid)
+         for uid, v in stats.items()),
+    )
+    conn.execute("UPDATE meta SET value='1' WHERE key='stats_ready'")
+
+
+# FM27 preferred-move bit IDs and their in-game English labels. Bits 48 and 53 have no label.
+_TRAIT_NAMES = {
+    0: "Runs With Ball Down Left",
+    1: "Runs With Ball Down Right",
+    2: "Runs With Ball Through Centre",
+    3: "Gets Into Opposition Area",
+    4: "Moves Into Channels",
+    5: "Gets Forward Whenever Possible",
+    6: "Plays Short Simple Passes",
+    7: "Tries Killer Balls Often",
+    8: "Shoots From Distance",
+    9: "Shoots With Power",
+    10: "Places Shots",
+    11: "Curls Ball",
+    12: "Likes To Round Keeper",
+    13: "Likes To Try To Beat Offside Trap",
+    14: "Uses Outside Of Foot",
+    15: "Marks Opponent Tightly",
+    16: "Winds Up Opponents",
+    17: "Argues With Officials",
+    18: "Plays With Back To Goal",
+    19: "Comes Deep To Get Ball",
+    20: "Plays One-Twos",
+    21: "Likes To Lob Keeper",
+    22: "Dictates Tempo",
+    23: "Attempts Overhead Kicks",
+    24: "Looks For Pass Rather Than Attempting To Score",
+    25: "Plays No Through Balls",
+    26: "Stops Play",
+    27: "Knocks Ball Past Opponent",
+    28: "Moves Ball To Right Foot Before Dribble Attempt",
+    29: "Moves Ball To Left Foot Before Dribble Attempt",
+    30: "Dwells On Ball",
+    31: "Arrives Late In Opponents' Area",
+    32: "Tries To Play Way Out Of Trouble",
+    33: "Stays Back At All Times",
+    34: "Avoids Using Weaker Foot",
+    35: "Tries Tricks",
+    36: "Tries Long Range Free Kicks",
+    37: "Dives Into Tackles",
+    38: "Does Not Dive Into Tackles",
+    39: "Cuts Inside From Both Wings",
+    40: "Hugs Line",
+    41: "Gets Crowd Going",
+    42: "Tries First Time Shots",
+    43: "Tries Long Range Passes",
+    44: "Likes Ball Played Into Feet",
+    45: "Hits Free Kicks With Power",
+    46: "Likes To Beat Opponent Repeatedly",
+    47: "Likes To Switch Ball To Wide Areas",
+    49: "Play Football For as Long as Possible",
+    50: "Possesses Long Flat Throw",
+    51: "Runs With Ball Often",
+    52: "Runs With Ball Rarely",
+    54: "Does not Move Into Channels",
+    55: "Uses Long Throw To Start Counter Attacks",
+    56: "Refrains From Taking Long Shots",
+    57: "Cuts Inside From Left Wing",
+    58: "Cuts Inside From Right Wing",
+    59: "Crosses Early",
+    60: "Brings Ball Out of Defence",
+    61: "Demands to Take Free Kicks",
+    62: "Demands to Take Penalties",
+    63: "Plays Ball With Feet",
+}
+
+
+def _skill_names(ids: bytes | None) -> list[str] | None:
+    if ids is None:
+        return None
+    return [_TRAIT_NAMES.get(i) or f"Unidentified skill (ID {i})" for i in ids]
+
+
+def _club_gender_value(club: Any) -> int | None:
+    """Return fmsave ClubGender int (0=MEN, 1=WOMEN) when known cleanly."""
+    g = getattr(club, "gender", None)
+    if g is None:
+        return None
+    lbl = getattr(getattr(g, "label", None), "name", "")
+    if lbl == "MEN":
+        return 0
+    if lbl == "WOMEN":
+        return 1
+    raw = getattr(g, "raw", g)
+    if not isinstance(raw, bool) and raw in (0, 1):
+        return int(raw)
+    return None
+
+
+def _player_gender_code(p: Any, club_genders: dict[int, int]) -> int:
+    """Infer player gender from fmsave's exposed ClubGender fields (-1 unknown, 0 men, 1 women)."""
+    found_men = False
+    for u in (
+        getattr(p, "club_uid", None),
+        getattr(p, "loan_parent_club_uid", None),
+        getattr(p, "team_club_uid", None),
+    ):
+        if u is not None:
+            g = club_genders.get(u)
+            if g == 1:
+                return 1
+            if g == 0:
+                found_men = True
+    if found_men:
+        return 0
+    for u in (getattr(p, "home_grown_club_uids", ()) or ()):
+        if u is not None:
+            g = club_genders.get(u)
+            if g == 1:
+                return 1
+            if g == 0:
+                found_men = True
+    return 0 if found_men else -1
+
+
+_RELEASE_CLAUSE_LABELS: dict[int, tuple[str, int]] = {
+    # raw ClauseKind -> (display_label, priority: 0=universal min release, 1=scoped min release, 2=conditional info-only)
+    0: ("Min Fee Release", 0),
+    16: ("Foreign Clubs Release", 1),
+    17: ("Higher Division Release", 1),
+    18: ("Domestic Clubs Release", 1),
+    1: ("Relegation Release", 2),
+    2: ("Non-Promotion Release", 2),
+}
+_RELEASE_CLAUSE_NAME_TO_RAW: dict[str, int] = {
+    "MINIMUM_FEE_RELEASE": 0,
+    "RELEGATION_RELEASE": 1,
+    "NON_PROMOTION_RELEASE": 2,
+    "MINIMUM_FEE_RELEASE_FOREIGN": 16,
+    "MINIMUM_FEE_RELEASE_DOMESTIC_HIGHER_DIVISION": 17,
+    "MINIMUM_FEE_RELEASE_DOMESTIC": 18,
+}
+
+
+def _extract_release_clause(contract: Any) -> tuple[int | None, str]:
+    """Extract active minimum fee release clause (GBP int or None) and tooltip breakdown from fmsave Contract."""
+    if contract is None:
+        return None, ""
+    clauses = getattr(contract, "clauses", None)
+    if not clauses:
+        return None, ""
+    universal: list[int] = []
+    scoped: list[int] = []
+    info_entries: list[tuple[int, str, int]] = []
+    for cl in clauses:
+        val = getattr(cl, "value", None)
+        if not isinstance(val, (int, float)) or val <= 0:
+            continue
+        kind = getattr(cl, "kind", None)
+        lbl = getattr(kind, "label", None)
+        lname = getattr(lbl, "name", "") if lbl is not None else ""
+        raw = _RELEASE_CLAUSE_NAME_TO_RAW.get(lname)
+        if raw is None:
+            raw_cand = getattr(kind, "raw", None)
+            if isinstance(raw_cand, int) and raw_cand in _RELEASE_CLAUSE_LABELS:
+                raw = raw_cand
+        if raw is None:
+            continue
+        disp, prio = _RELEASE_CLAUSE_LABELS[raw]
+        ival = int(val)
+        info_entries.append((prio, disp, ival))
+        if prio == 0:
+            universal.append(ival)
+        elif prio == 1:
+            scoped.append(ival)
+    if universal:
+        rc_num: int | None = min(universal)
+    elif scoped:
+        rc_num = min(scoped)
+    else:
+        rc_num = None
+    info_entries.sort(key=lambda t: (t[0], t[2], t[1]))
+    info_str = "|".join(f"{disp}={ival}" for _, disp, ival in info_entries)
+    return rc_num, info_str
+
+
+def _player_db_rows(
+    players: Iterable[Any],
+    stats_by_uid: dict[int, dict[str, Any]],
+    club_genders: dict[int, int] | None = None,
+) -> Iterator[tuple]:
+    player_attr_vec = DwrsEngine.player_attr_vec
+    player_pos_tuple = DwrsEngine.player_pos_tuple
+    genders = club_genders or {}
+    for p in players:
+        save_uid = int(p.uid)
+        uid = player_export_id(p)
+        club_raw = p.club_name or ""
+        club = club_raw or "Free Agent"
+        club_uid = p.club_uid
+        is_free = (not club_raw) or (club_uid is None) or (int(club_uid) < 0)
+
+        prim_id = getattr(p, "nation_id", None)
+        sec_ids = getattr(p, "second_nation_ids", ()) or ()
+        all_nat_ids = ([int(prim_id)] if prim_id is not None else []) + [
+            int(n) for n in sec_ids if n is not None and n != prim_id
+        ]
+        nat_flags: list[str] = []
+        nat_codes: list[str] = []
+        nat_keys: list[str] = []
+        search_parts: list[str] = []
+        for nid in all_nat_ids:
+            flag, lbl, key = _nat_meta(nid)
+            nat_flags.append(flag)
+            nat_codes.append(lbl)
+            nat_keys.append(key)
+            search_parts.append(lbl)
+            search_parts.append(key)
+        nat_code_str = ", ".join(nat_codes)
+
+        contract = p.contract
+        wage_wk = int(contract.wage) if (contract is not None and contract.wage is not None) else 0
+        cend = contract.end if contract is not None else None
+        squad_status = ""
+        if contract is not None and getattr(contract, "squad_status", None) is not None:
+            lbl = getattr(contract.squad_status, "label", None)
+            if lbl is not None and getattr(lbl, "name", "UNKNOWN") != "UNKNOWN":
+                squad_status = lbl.name.replace("_", " ").title()
+
+        raw_val = p.transfer_value
+        val_is_num = isinstance(raw_val, (int, float))
+        val_num = int(raw_val) if val_is_num else -1
+        rc_num, rc_info = _extract_release_clause(contract)
+
+        st = stats_by_uid.get(save_uid)
+        avg_r = round(float(st["avg_rating"]), 2) if (st and st.get("avg_rating") is not None) else None
+        pers = p.personality
+        raw_attrs = p.attributes
+        ab = p.ability
+        bdate = getattr(p, "birth_date", None)
+        age_i = p.age
+        ca_i = max(0, min(65535, int(ab.current)))
+        pa_raw = max(-1, min(32767, int(ab.potential))) if ab.potential is not None else -1
+        pc_raw = max(-32767, min(32767, int(ab.potential_range_code))) if ab.potential_range_code is not None else -32768
+        pers_known = 1 if pers is not None else 0
+        prof_i = max(0, min(255, int(pers.professionalism) if pers is not None else 10))
+        amb_i = max(0, min(255, int(pers.ambition) if pers is not None else 10))
+        pres_i = max(0, min(255, int(pers.pressure) if pers is not None else 10))
+        det_i = max(0, min(255, int(raw_attrs.determination) if raw_attrs is not None else 10))
+        wr_i = max(0, min(255, int(raw_attrs.work_rate) if raw_attrs is not None else 10))
+        nf_i = max(0, min(255, int(raw_attrs.natural_fitness) if raw_attrs is not None else 10))
+        inj_i = max(0, min(255, int(raw_attrs.injury_proneness) if raw_attrs is not None else 10))
+        cons_i = max(0, min(255, int(raw_attrs.consistency) if raw_attrs is not None else 10))
+        imp_i = max(0, min(255, int(raw_attrs.important_matches) if raw_attrs is not None else 10))
+        inputs = (ca_i, pa_raw, pc_raw, age_i if age_i is not None else -1, pers_known,
+                  prof_i, amb_i, pres_i, det_i, wr_i, nf_i, inj_i, cons_i, imp_i)
+        vec = bytes(player_attr_vec(p))
+        pos = bytes(player_pos_tuple(p))
+        name = p.name or ""
+        on_loan = bool(getattr(p, "on_loan", False))
+        loan_parent_raw = getattr(p, "loan_parent_club_uid", None)
+        if loan_parent_raw is None and on_loan and contract is not None:
+            loan_parent_raw = getattr(contract, "club_uid", None)
+        loan_parent_uid = int(loan_parent_raw) if loan_parent_raw is not None else None
+        rep = getattr(p, "reputation", None)
+        rep_curr = int(rep.current) if getattr(rep, "current", None) is not None else None
+        rep_home = int(rep.home) if getattr(rep, "home", None) is not None else None
+        rep_world = int(rep.world) if getattr(rep, "world", None) is not None else None
+        rep_bucket = int(rep.bucket) if getattr(rep, "bucket", None) is not None else None
+        club_rep_raw = getattr(p, "club_reputation", None)
+        club_rep = int(club_rep_raw) if club_rep_raw is not None else None
+        yield (
+            uid, save_uid, name, name.lower(), age_i, bdate.isoformat() if bdate is not None else "",
+            club, club.lower(), club_uid, int(is_free), _player_gender_code(p, genders), ", ".join(nat_flags), nat_code_str,
+            ",".join(nat_keys), " ".join(search_parts).lower(), ",".join(map(str, frozenset(all_nat_ids))),
+            ",".join(map(str, getattr(p, "home_grown_nation_ids", ()) or ())),
+            ",".join(map(str, getattr(p, "home_grown_club_uids", ()) or ())),
+            int(getattr(p, "height_cm", 0) or 0), int(getattr(p, "left_foot", 0) or 0),
+            int(getattr(p, "right_foot", 0) or 0), int(on_loan), loan_parent_uid,
+            val_num, rc_num, rc_info, wage_wk, wage_wk * 52, cend.isoformat() if cend is not None else "", squad_status,
+            int(st["caps"]) if st else 0, int(st["apps"]) if st else 0,
+            int(st["goals"]) if st else 0, int(st["assists"]) if st else 0, avg_r,
+            ca_i, pa_raw, max(0, pa_raw - ca_i), None, None, None,
+            prof_i, amb_i, pres_i, det_i, wr_i, nf_i, inj_i, cons_i, imp_i,
+            int(pers.loyalty) if pers is not None else 10, int(pers.adaptability) if pers is not None else 10,
+            int(pers.sportsmanship) if pers is not None else 10, int(pers.temperament) if pers is not None else 10,
+            int(pers.controversy) if pers is not None else 10, int(raw_attrs.versatility) if raw_attrs is not None else 10,
+            int(raw_attrs.dirtiness) if raw_attrs is not None else 10,
+            rep_curr, rep_home, rep_world, rep_bucket, club_rep,
+            *_EMPTY_SUMMARY,
+            vec[IDX_PACE], vec[IDX_ACC], vec[IDX_STA], vec[IDX_JMP], vec, pos, _PACK_DEV_14H(*inputs),
+            bytes(t.raw for t in p.traits) if getattr(p, "trait_bits", None) is not None else None,
+        )
+
+
+_DB_NUM_COL: dict[str, str] = {
+    "uid": "uid", "age": "age", "ca": "ca", "pa": "pa", "gap": "gap",
+    "dev_pct": "dev_pct", "ga_dev_pct": "ga_dev_pct", "proj_ca": "proj_ca",
+    "prof": "prof", "amb": "amb", "det": "det", "work_rate": "work_rate",
+    "nat_fit": "nat_fit", "pres": "pres", "cons": "cons",
+    "imp_m": "imp_m", "inj": "inj",
+    "loyalty": "loyalty", "adaptability": "adaptability",
+    "sportsmanship": "sportsmanship", "temperament": "temperament",
+    "controversy": "controversy", "versatility": "versatility",
+    "dirtiness": "dirtiness",
+    "rep_current": "rep_current", "rep_home": "rep_home", "rep_world": "rep_world",
+    "rep_bucket": "rep_bucket", "club_reputation": "club_reputation",
+    "pace": "pace", "acc": "acc", "sta": "sta", "jmp": "jmp",
+    "height_cm": "height_num", "left_foot": "left_foot",
+    "right_foot": "right_foot", "skill_count": "length(skill_ids)", "value": "value_num",
+    "release_clause": "release_clause_num",
+    "wage_wk": "wage_wk_num", "wage_mo": "(wage_yr_num / 12.0)", "wage_yr": "wage_yr_num",
+    "caps": "caps", "apps": "apps", "goals": "goals",
+    "assists": "assists", "avg_rating": "avg_rating",
+    "best_ip_score": "best_ip_score", "best_oop_score": "best_oop_score",
+    "pure_ip_score": "pure_ip_score", "pure_oop_score": "pure_oop_score",
+}
+_DB_SUMMABLE_SORT_COL: dict[str, str] = {
+    **_DB_NUM_COL,
+    "best_ip": "best_ip_score", "best_oop": "best_oop_score",
+    "pure_ip": "pure_ip_score", "pure_oop": "pure_oop_score",
+}
+_DB_SORT_COL: dict[str, str] = {
+    **_DB_SUMMABLE_SORT_COL,
+    "name": "name_l", "club": "club_l", "nation": "nation_code",
+    "birth_date": "birth_date", "contract_end": "contract_end_str",
+    "squad_status": "squad_status", "on_loan": "on_loan",
+    "positions": "positions",
+}
+_TEXT_DB_COL: dict[str, str] = {
+    "name": "name_l", "club": "club_l", "nation": "nation_search",
+    "birth_date": "birth_date", "contract_end": "contract_end_str",
+    "squad_status": "squad_status",
+}
+
+
+def _resolve_sort_term(
+    key: str, target_role: str | None, engine: DwrsEngine
+) -> tuple[str, tuple[Any, ...], str | None, str | None, bool]:
+    """Return (sql_expr, bind_args, db_col, role_id, is_numeric_summable) for one sort key."""
+    if key.startswith("role:"):
+        rid = key[5:]
+        if rid in engine.role_weights:
+            return "COALESCE(role_score(row_id, attr_vec, ?), 0)", (rid,), None, rid, True
+        return "(0 + 0)", (), None, None, False
+    if key == "role":
+        if target_role:
+            return "display_score(COALESCE(role_score(row_id, attr_vec, ?), 0))", (target_role,), None, target_role, True
+        return "(0 + 0)", (), None, None, False
+    if key.startswith("attr:"):
+        idx = ATTR_INDEX.get(key[5:])
+        if idx is not None:
+            return f"attribute(attr_vec, {idx})", (), None, None, True
+        return "(0 + 0)", (), None, None, False
+    if key in _DB_SUMMABLE_SORT_COL:
+        col = _DB_SUMMABLE_SORT_COL[key]
+        return col, (), col, None, True
+    if key in _DB_SORT_COL:
+        col = _DB_SORT_COL[key]
+        return col, (), col, None, False
+    return "proj_ca", (), "proj_ca", None, False
+
+
+def _result_row(
+    r: sqlite3.Row | dict[str, Any], scores: dict[str, float], req_roles: Iterable[str],
+    target_role: str | None, extra: dict | None, full_roles: bool, attr_names: tuple[str, ...] | None = None,
+    *, include_skills: bool = True,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "uid": r["uid"],
+        "save_uid": r["save_uid"],
+        "name": r["name"],
+        "age": r["age"],
+        "birth_date": r["birth_date"] or "",
+        "club": r["club"],
+        "nation": r["nation_flags"] or "",
+        "nation_code": r["nation_code"] or "",
+        "nation_keys": [k for k in (r["nation_keys"] or "").split(",") if k],
+        "height_cm": f"{r['height_num']} cm" if r["height_num"] > 0 else "",
+        "height_num": r["height_num"],
+        "left_foot": r["left_foot"],
+        "right_foot": r["right_foot"],
+        "positions": r["positions"] or "",
+        "is_gk": bool(r["is_gk"]),
+        "caps": r["caps"],
+        "apps": r["apps"],
+        "goals": r["goals"],
+        "assists": r["assists"],
+        "avg_rating": r["avg_rating"],
+        "ca": r["ca"],
+        "pa": r["pa"] if r["pa"] >= 0 else "",
+        "gap": r["gap"],
+        "dev_pct": r["dev_pct"],
+        "ga_dev_pct": r["ga_dev_pct"],
+        "proj_ca": r["proj_ca"],
+        "prof": r["prof"],
+        "amb": r["amb"],
+        "det": r["det"],
+        "work_rate": r["work_rate"],
+        "nat_fit": r["nat_fit"],
+        "pres": r["pres"],
+        "cons": r["cons"],
+        "imp_m": r["imp_m"],
+        "inj": r["inj"],
+        "loyalty": r["loyalty"],
+        "adaptability": r["adaptability"],
+        "sportsmanship": r["sportsmanship"],
+        "temperament": r["temperament"],
+        "controversy": r["controversy"],
+        "versatility": r["versatility"],
+        "dirtiness": r["dirtiness"],
+        "rep_current": r["rep_current"],
+        "rep_home": r["rep_home"],
+        "rep_world": r["rep_world"],
+        "rep_bucket": r["rep_bucket"],
+        "club_reputation": r["club_reputation"],
+        "pace": r["pace"],
+        "acc": r["acc"],
+        "sta": r["sta"],
+        "jmp": r["jmp"],
+        "best_ip_role": r["best_ip_role"],
+        "best_ip_score": r["best_ip_score"],
+        "best_oop_role": r["best_oop_role"],
+        "best_oop_score": r["best_oop_score"],
+        "pure_ip_role": r["pure_ip_role"],
+        "pure_ip_score": r["pure_ip_score"],
+        "pure_oop_role": r["pure_oop_role"],
+        "pure_oop_score": r["pure_oop_score"],
+        "target_role": target_role or "",
+        "target_score": round(scores.get(target_role, 0.0), 1) if target_role else None,
+        "value": core_analyze.format_money(r["value_num"]) if r["value_num"] >= 0 else "",
+        "value_num": r["value_num"],
+        "release_clause": core_analyze.format_money(r["release_clause_num"]) if (r["release_clause_num"] is not None and r["release_clause_num"] > 0) else "",
+        "release_clause_num": r["release_clause_num"],
+        "release_clause_info": r["release_clause_info"] or "",
+        "wage": core_analyze.format_money(r["wage_yr_num"]) if r["wage_wk_num"] > 0 else "",
+        "wage_yr": core_analyze.format_money(r["wage_yr_num"]) if r["wage_wk_num"] > 0 else "",
+        "wage_yr_num": r["wage_yr_num"],
+        "wage_mo": core_analyze.format_money(r["wage_yr_num"] / 12.0) if r["wage_wk_num"] > 0 else "",
+        "wage_mo_num": r["wage_yr_num"] / 12.0,
+        "wage_wk": core_analyze.format_money(r["wage_wk_num"]) if r["wage_wk_num"] > 0 else "",
+        "wage_wk_num": r["wage_wk_num"],
+        "contract_end": r["contract_end_str"] or "",
+        "squad_status": r["squad_status"] or "",
+        "on_loan": "Yes" if r["on_loan"] else "",
+        "attrs": (dict(zip(ATTR_NAMES_ORDERED, r["attr_vec"])) if attr_names is None else
+                  {name: r["attr_vec"][ATTR_INDEX[name]] for name in attr_names}),
+        "extra": extra or {},
+        "role_scores": {rid: scores[rid] for rid in req_roles if rid in scores},
+    }
+    if full_roles:
+        result["all_scores"] = scores
+    if include_skills:
+        skill_ids = r["skill_ids"]
+        result["skill_count"] = len(skill_ids) if skill_ids is not None else None
+        result["skills"] = _skill_names(skill_ids)
+    return result
+
+
+class AnalyzerState:
+    """SQLite-backed player queries for the local UI."""
+
+    def __init__(self, save_override: str | None = None, *, prewarm: bool = True) -> None:
+        self._lock = threading.RLock()
+        PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+        self.config: dict[str, Any] = core_analyze.load_config(CONFIG_PATH)
+        self.config["privacy"] = _normalize_privacy_config(self.config.get("privacy"))
+        self.active_view = _view_fields(self.config.pop("last_view", {}))
+        self.active_profile = ""
+        self.profile_notice = ""
+        self._view_revisions: dict[str, int] = {}
+        auto = self._read_default_profile_data()
+        if auto is not None:
+            self._merge_settings_dict(self.config, auto)
+            self.active_view = _view_fields(auto)
+            self.active_profile = _safe_profile_name(self.config["default_profile"])
+        elif self.config.get("default_profile"):
+            self.profile_notice = f"Could not open auto-load profile {self.config['default_profile']!r}. Using your saved view."
+        self.engine: DwrsEngine = self._build_engine(self.config["dwrs"])
+        self._strict_engines: dict[bool, DwrsEngine] = {}
+        self._empirical_role_engine: DwrsEngine | None = None
+        self._player_count: int = 0
+        self.save_info: Any = None
+        self.save_path: Path | None = None
+        self._loaded_source_key: str | None = None
+        self.managed_club_uid: int | None = None
+        self.managed_club_name: str = ""
+        self.managed_club_nation_id: int | None = None
+        self.active_export: ExportedFilter | None = None
+        self.active_export_paths: list[str] = []
+        self._exp_cond = threading.Condition()
+        self._exp_cache: list[dict[str, Any]] = []
+        self._exp_sig: tuple[tuple[str, int, int], ...] = ()
+        self._exp_ver: int = 0
+        self._exp_closing: bool = False
+        self._exp_watcher: _ExportDirWatcher | None = None
+        self._on_exports_changed: Callable[[], None] | None = None
+        self._parallel: ParallelEvaluator | None = (
+            ParallelEvaluator(idle_release_seconds=2.0, on_idle_release=self._on_parallel_idle_reap)
+            if prewarm
+            else None
+        )
+        self._role_score_cache: OrderedDict[tuple[str, int], array] = OrderedDict()
+        self._slab: PlayerSlab | None = None
+        self._db_verified_sig: tuple[int, int, int] | None = None
+        self._query_cancel_lock = threading.Lock()
+        self._active_query_token: CancelToken | None = None
+        self._meta_lock = threading.RLock()
+        self._facepack = FacepackResolver()
+        self._updater = UpdateManager()
+        if save_override:
+            self.load_save(core_analyze.resolve_save_path(save_override, self.config), include_stats=_view_needs_stats(self.active_view))
+
+    def _invalidate_db_sig(self) -> None:
+        self._db_verified_sig = None
+
+    def _record_db_sig(self) -> None:
+        if SAVE_DB_PATH.is_file():
+            st = SAVE_DB_PATH.stat()
+            self._db_verified_sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        else:
+            self._db_verified_sig = None
+
+    def _ensure_slab(self, conn: sqlite3.Connection) -> PlayerSlab | None:
+        if not self._loaded_source_key:
+            return None
+        if self._slab is not None and self._slab.source_key == self._loaded_source_key:
+            return self._slab
+        rows = conn.execute(
+            "SELECT row_id, age, attr_vec, pos_tuple, dev_inputs FROM players ORDER BY row_id"
+        ).fetchall()
+        compact = [(int(r[0]), r[1], bytes(r[2]), bytes(r[3]), bytes(r[4])) for r in rows]
+        self._slab = PlayerSlab.from_sql_rows(self._loaded_source_key, compact)
+        return self._slab
+
+    def _cancel_inflight_query(self) -> None:
+        with self._query_cancel_lock:
+            tok = self._active_query_token
+            if tok is not None:
+                tok.cancel()
+
+    def _begin_query_token(self) -> CancelToken:
+        tok = CancelToken()
+        with self._query_cancel_lock:
+            prev = self._active_query_token
+            self._active_query_token = tok
+            if prev is not None:
+                prev.cancel()
+        return tok
+
+    def _on_parallel_idle_reap(self) -> None:
+        """Drop transient slab buffers and return freed pages to the OS after parallel workers go idle."""
+        self.trim_memory(drop_role_cache=False)
+
+    def trim_memory(self, *, drop_role_cache: bool = False) -> None:
+        """Release transient query slab / caches and return freed OS pages cleanly."""
+        if self._lock.acquire(blocking=False):
+            try:
+                self._slab = None
+                if drop_role_cache:
+                    self._role_score_cache.clear()
+            finally:
+                self._lock.release()
+        _trim_working_set()
+
+    def prewarm_parallel_pool(self) -> None:
+        if self._parallel is not None:
+            self._parallel.prewarm_async()
+
+    def start_startup_update_check(self) -> None:
+        self._updater.check_once_async()
+
+    def set_on_updates_changed(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
+        self._updater.set_on_status_changed(callback)
+
+    def updates_status(self) -> dict[str, Any]:
+        return self._updater.status()
+
+    def check_updates_now(self) -> dict[str, Any]:
+        return self._updater.check_now()
+
+    def install_app_update(self) -> dict[str, Any]:
+        return self._updater.manual_install_app_update()
+
+    def upgrade_libraries(self, packages: list[str]) -> dict[str, Any]:
+        return self._updater.manual_upgrade_libraries(packages)
+
+    def _clear_role_cache(self) -> None:
+        self._role_score_cache.clear()
+        self._strict_engines.clear()
+        self._empirical_role_engine = None
+
+    def _role_column_engine(self, use_strict_roles: bool) -> tuple[DwrsEngine, str]:
+        """Return engine & cache key for individual role:* columns.
+        When rating_mode == 'strict', role-specific columns use empirical role ratings by default
+        (use_strict_roles=False) unless the user explicitly checks the positional-group toggle."""
+        base_key = _rating_keys(self.config)["dwrs_key"]
+        if use_strict_roles or str(self.config["dwrs"].get("rating_mode", "strict")) != "strict":
+            return self.engine, base_key
+        eng = self._empirical_role_engine
+        if eng is None:
+            dwrs_cfg = {**self.config["dwrs"], "rating_mode": "empirical"}
+            eng = self._build_engine(dwrs_cfg)
+            self._empirical_role_engine = eng
+        return eng, base_key + "|role_emp"
+
+    def resolve_face(self, uid: int) -> Path | None:
+        with self._meta_lock:
+            fp_dir = self.config.get("facepack_dir")
+        return self._facepack.resolve(fp_dir, uid)
+
+    def stop_watches(self) -> None:
+        with self._exp_cond:
+            self._exp_closing = True
+            self._exp_cond.notify_all()
+        if self._exp_watcher is not None:
+            self._exp_watcher.stop()
+            self._exp_watcher = None
+
+    def close(self) -> None:
+        self._cancel_inflight_query()
+        self.stop_watches()
+        self._invalidate_db_sig()
+        self._slab = None
+        self._clear_role_cache()
+        self._facepack.clear()
+        if self._parallel is not None:
+            self._parallel.close()
+            self._parallel = None
+
+    @staticmethod
+    def _merge_settings_dict(config: dict, src: dict) -> None:
+        cur_code = str(src.get("currency", "")).strip().upper()
+        if cur_code in core_analyze.CURRENCIES:
+            config["currency"] = cur_code
+        if "eur_per_gbp" in src and float(src["eur_per_gbp"]) > 0:
+            config["eur_per_gbp"] = float(src["eur_per_gbp"])
+        if isinstance(src.get("ui"), dict):
+            cur_ui = dict(UI_THEME_DEFAULTS)
+            if isinstance(config.get("ui"), dict):
+                cur_ui.update(config["ui"])
+            for k in UI_THEME_DEFAULTS:
+                if k in src["ui"]:
+                    cur_ui[k] = src["ui"][k]
+            config["ui"] = cur_ui
+        if isinstance(src.get("privacy"), dict):
+            cur_priv = _normalize_privacy_config(config.get("privacy"))
+            merged_priv = {**cur_priv, **src["privacy"]}
+            config["privacy"] = _normalize_privacy_config(merged_priv)
+        elif "privacy" not in config:
+            config["privacy"] = _normalize_privacy_config(None)
+        for section in FORMULA_DEFAULTS:
+            if isinstance(src.get(section), dict):
+                target = config.get(section)
+                if not isinstance(target, dict):
+                    target = {}
+                    config[section] = target
+                sec_src = dict(src[section])
+                if section == "dwrs":
+                    if "custom_weights" in sec_src:
+                        sec_src["custom_weights"] = normalize_custom_weights(sec_src["custom_weights"])
+                    if "custom_curves" in sec_src:
+                        sec_src["custom_curves"] = normalize_custom_curves(sec_src["custom_curves"])
+                    if "custom_role_mods" in sec_src:
+                        sec_src["custom_role_mods"] = normalize_custom_role_mods(sec_src["custom_role_mods"])
+                target.update(sec_src)
+        if config.get("privacy", {}).get("exclude_hidden_from_ratings"):
+            if isinstance(config.get("dwrs"), dict):
+                config["dwrs"]["include_hidden_hg"] = False
+
+    def unload_save(self) -> None:
+        self._cancel_inflight_query()
+        with self._lock:
+            self._invalidate_db_sig()
+            self._slab = None
+            self._player_count = 0
+            self.save_info = None
+            self.save_path = None
+            self._loaded_source_key = None
+            self.managed_club_uid = None
+            self.managed_club_name = ""
+            self.managed_club_nation_id = None
+            self._clear_role_cache()
+            for suffix in ("", "-wal", "-shm"):
+                fp = Path(str(SAVE_DB_PATH) + suffix)
+                if fp.exists():
+                    try:
+                        fp.unlink()
+                    except OSError:
+                        pass
+            if self._parallel is not None:
+                self._parallel.release_idle_workers()
+            _trim_working_set()
+
+    @staticmethod
+    def _build_engine(dwrs_cfg: dict[str, Any]) -> DwrsEngine:
+        return DwrsEngine(
+            LOGIC_DIR / "data" / "definitions_fm27.json",
+            LOGIC_DIR / "data" / "harvestgreen-comparison.json",
+            rating_mode=str(dwrs_cfg.get("rating_mode", "strict")),
+            role_share=float(dwrs_cfg.get("role_share", 0.33)),
+            gk_role_share=float(dwrs_cfg.get("gk_role_share", 0.20)),
+            key_factor=float(dwrs_cfg.get("key_factor", 1.5)),
+            preferable_factor=float(dwrs_cfg.get("preferable_factor", 1.2)),
+            cutoff_pp=float(dwrs_cfg.get("cutoff_pp", 4.0)),
+            include_hidden_hg=bool(dwrs_cfg.get("include_hidden_hg", True)),
+            custom_weights=dwrs_cfg.get("custom_weights"),
+            custom_curves=dwrs_cfg.get("custom_curves"),
+            custom_role_mods=dwrs_cfg.get("custom_role_mods"),
+        )
+
+    def load_save(self, path: Path, *, include_stats: bool = True, _cancel_inflight: bool = True) -> None:
+        if _cancel_inflight:
+            self._cancel_inflight_query()
+        with self._lock:
+            p = path.expanduser()
+            if not p.is_file():
+                raise FileNotFoundError(f"Save file not found: {p}")
+            source_key = _source_key(p)
+            cached = {}
+            if SAVE_DB_PATH.is_file():
+                try:
+                    with closing(sqlite3.connect(SAVE_DB_PATH)) as conn:
+                        cached = dict(conn.execute("SELECT key, value FROM meta"))
+                except sqlite3.DatabaseError:
+                    pass  # An incomplete or obsolete cache can be rebuilt from the save.
+            if cached.get("source_key") == source_key and _source_key(p) == source_key:
+                self._invalidate_db_sig()
+                self._slab = None
+                self._clear_role_cache()
+                game_date = cached["game_date"]
+                self.save_info = SimpleNamespace(
+                    game=cached["game"], build=cached["build"],
+                    game_date=dt.date.fromisoformat(game_date) if game_date not in ("", "None") else None,
+                )
+                self.save_path = p
+                self._loaded_source_key = source_key
+                self._player_count = int(cached["player_count"])
+                self.managed_club_uid = int(cached["managed_club_uid"]) if cached["managed_club_uid"] else None
+                self.managed_club_name = cached["managed_club_name"]
+                self.managed_club_nation_id = int(cached["managed_club_nation_id"]) if cached["managed_club_nation_id"] else None
+                self._record_db_sig()
+                return
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                with core_analyze.save_snapshot(p) as snapshot, fmsave.open(snapshot) as save:
+                    info = save.info
+                    managed = save.managed_clubs()
+                    managed_uid = managed[0].club_uid if managed else None
+                    players = save.players()
+                    clubs = list(save.clubs())
+                    club_genders = {
+                        int(c.uid): g for c in clubs if (g := _club_gender_value(c)) is not None
+                    }
+                    club = next((c for c in clubs if c.uid == managed_uid), None)
+                    club_name = club.name if club is not None else ""
+                    nation_id = getattr(club, "nation_id", None)
+                    stats_map = _season_stats(save) if include_stats else {}
+            count = len(players)
+            meta = {
+                "source_key": source_key, "save_path": str(p), "save_name": p.name,
+                "game": info.game, "build": info.build, "game_date": str(info.game_date),
+                "managed_club_uid": "" if managed_uid is None else str(managed_uid),
+                "managed_club_name": club_name,
+                "managed_club_nation_id": "" if nation_id is None else str(nation_id),
+                "player_count": str(count), "stats_ready": "1" if include_stats else "0",
+                **_cache_signatures(self.config),
+            }
+            self._invalidate_db_sig()
+            self._slab = None
+            _write_save_db(_player_db_rows(players, stats_map, club_genders), meta, p)
+            self.save_info = info
+            self.save_path = p
+            self._loaded_source_key = source_key
+            self._player_count = count
+            self.managed_club_uid = managed_uid
+            self.managed_club_name = club_name
+            self.managed_club_nation_id = nation_id
+            self._clear_role_cache()
+            self._record_db_sig()
+            del players, clubs, club_genders, stats_map
+            _trim_working_set()
+
+    def _export_dirs(self) -> list[Path]:
+        return [resolve_exports_dir(self.config)]
+
+    def _scan_exports_uncached(self) -> list[dict[str, Any]]:
+        seen_paths: set[str] = set()
+        all_files: list[Path] = []
+        for edir in self._export_dirs():
+            if edir.is_dir():
+                for f in edir.iterdir():
+                    if f.is_file() and f.suffix.lower() in (".csv", ".html", ".htm"):
+                        key = str(f.resolve()).lower()
+                        if key not in seen_paths:
+                            seen_paths.add(key)
+                            all_files.append(f)
+        out: list[dict[str, Any]] = []
+        with_stat = []
+        for f in all_files:
+            try:
+                st = f.stat()
+                with_stat.append((f, int(st.st_mtime), int(st.st_size)))
+            except OSError:
+                continue
+        for f, mtime, size in sorted(with_stat, key=lambda x: x[1], reverse=True):
+            out.append({"name": f.name, "path": str(f), "mtime": mtime, "size": size})
+        return out
+
+    def set_on_exports_changed(self, callback: Callable[[], None] | None) -> None:
+        self._on_exports_changed = callback
+
+    def _refresh_exports_cache(self) -> tuple[list[dict[str, Any]], int]:
+        changed = False
+        with self._exp_cond:
+            items = self._scan_exports_uncached()
+            sig = tuple((e["path"], e["mtime"], e["size"]) for e in items)
+            if sig != self._exp_sig:
+                self._exp_cache = items
+                self._exp_sig = sig
+                self._exp_ver += 1
+                self._exp_cond.notify_all()
+                changed = True
+            res = (list(self._exp_cache), self._exp_ver)
+        if changed and callable(self._on_exports_changed):
+            try:
+                self._on_exports_changed()
+            except Exception:
+                pass
+        return res
+
+    def start_export_watcher(self) -> None:
+        self._refresh_exports_cache()
+        if self._exp_watcher is None:
+            dirs = self._export_dirs()
+            dirs[0].mkdir(parents=True, exist_ok=True)
+            self._exp_watcher = _ExportDirWatcher(dirs, self._refresh_exports_cache)
+            self._exp_watcher.start()
+
+    def exports_version(self) -> int:
+        with self._exp_cond:
+            return self._exp_ver
+
+    def wait_exports_change(self, since_ver: int, timeout: float = 25.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        with self._exp_cond:
+            while self._exp_ver == since_ver and not self._exp_closing:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._exp_cond.wait(timeout=rem)
+            changed = self._exp_ver != since_ver and not self._exp_closing
+            ver = self._exp_ver
+        if changed:
+            return {"changed": True, **self.exports_payload()}
+        return {"changed": False, "exp_ver": ver}
+
+    def _active_export_payload(self) -> dict[str, Any] | None:
+        if self.active_export is None:
+            return None
+        return {
+            "name": self.active_export.source_path.name,
+            "uids": len(self.active_export.uids),
+            "headers": self.active_export.headers,
+            "paths": list(self.active_export_paths),
+        }
+
+    def exports_payload(self) -> dict[str, Any]:
+        with self._meta_lock:
+            active_exp = self._active_export_payload()
+        exports, version = self._refresh_exports_cache()
+        return {"exports": exports, "exp_ver": version, "active_export": active_exp}
+
+    def list_saves(self) -> list[dict[str, Any]]:
+        with self._meta_lock:
+            cfg_snap = dict(self.config)
+        games_dir = resolve_games_dir(cfg_snap)
+
+        saves = []
+        if games_dir.is_dir():
+            entries: list[tuple[float, int, Path]] = []
+            for f in games_dir.glob("*.fm"):
+                try:
+                    st = f.stat()
+                    entries.append((st.st_mtime, st.st_size, f))
+                except OSError:
+                    continue
+            entries.sort(key=lambda item: item[0], reverse=True)
+            for mtime, size, f in entries:
+                saves.append({"name": f.name, "path": str(f), "mtime": int(mtime), "size": int(size)})
+        return saves
+
+    def setup_payload(self) -> dict[str, Any]:
+        with self._meta_lock:
+            cfg_snap = copy.deepcopy(self.config)
+        return probe_setup_status(cfg_snap)
+
+    def save_setup_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            old_exports = resolve_exports_dir(self.config)
+            old_facepack = str(self.config.get("facepack_dir") or "").strip()
+            disk = core_analyze.load_config(CONFIG_PATH)
+            for key in ("games_dir", "exports_dir", "fm_game_dir", "bepinex_hotkey", "facepack_dir"):
+                if key in payload:
+                    val = str(payload[key] or "").strip()
+                    if key == "exports_dir" and not val:
+                        val = DEFAULT_EXPORTS_REL
+                    if key == "bepinex_hotkey" and not val:
+                        val = "F8"
+                    self.config[key] = val
+                    disk[key] = val
+            if isinstance(payload.get("ui"), dict):
+                self._merge_settings_dict(self.config, {"ui": payload["ui"]})
+                disk["ui"] = self.config["ui"]
+            if "initialized" in payload:
+                init_val = bool(payload["initialized"])
+                self.config["initialized"] = init_val
+                disk["initialized"] = init_val
+            _write_json(CONFIG_PATH, disk)
+            if str(self.config.get("facepack_dir") or "").strip() != old_facepack:
+                self._facepack.clear()
+
+            new_exports = resolve_exports_dir(self.config)
+            new_exports.mkdir(parents=True, exist_ok=True)
+            if payload.get("auto_install_view"):
+                try:
+                    gdir = resolve_games_dir(self.config)
+                    if gdir.is_dir() or gdir.parent.is_dir():
+                        install_uid_view(self.config)
+                except OSError:
+                    pass
+            if self._exp_watcher is not None and new_exports != old_exports:
+                self._exp_watcher.stop()
+                self._exp_watcher = _ExportDirWatcher([new_exports], self._refresh_exports_cache)
+                self._exp_watcher.start()
+            self._refresh_exports_cache()
+            return {"setup": self.setup_payload(), "state": self.status_payload()}
+
+    def write_bepinex_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            raw_game = str(payload.get("fm_game_dir") or self.config.get("fm_game_dir") or "").strip()
+            if not raw_game:
+                raise ValueError("Please select your Football Manager 27 game folder first.")
+            raw_exports = str(payload.get("exports_dir") or self.config.get("exports_dir") or DEFAULT_EXPORTS_REL).strip()
+            hotkey = str(payload.get("hotkey") or self.config.get("bepinex_hotkey") or "F8").strip() or "F8"
+            fm_dir = resolve_app_path(raw_game)
+            exp_dir = resolve_app_path(raw_exports, DEFAULT_EXPORTS_REL)
+            cfg_path = write_bepinex_cfg(fm_dir, exp_dir, hotkey=hotkey)
+
+            disk = core_analyze.load_config(CONFIG_PATH)
+            self.config["fm_game_dir"] = raw_game
+            self.config["exports_dir"] = raw_exports
+            self.config["bepinex_hotkey"] = hotkey
+            disk["fm_game_dir"] = raw_game
+            disk["exports_dir"] = raw_exports
+            disk["bepinex_hotkey"] = hotkey
+            _write_json(CONFIG_PATH, disk)
+            return {"ok": True, "cfg_path": str(cfg_path), "setup": self.setup_payload()}
+
+    def saves_payload(self) -> dict[str, Any]:
+        return {"saves": self.list_saves()}
+
+    def list_available_files(self) -> dict[str, list[dict[str, Any]]]:
+        saves = self.list_saves()
+        exports, _ = self._refresh_exports_cache()
+        return {"saves": saves, "exports": exports}
+
+    def update_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            changes = FORMULA_DEFAULTS if payload.get("reset") else payload
+            updated = copy.deepcopy(self.config)
+            self._merge_settings_dict(updated, changes)
+            engine = self.engine if updated["dwrs"] == self.config["dwrs"] else self._build_engine(updated["dwrs"])
+            if payload.get("persist"):
+                profile = payload.get("profile")
+                if profile is not None and profile != self.active_profile:
+                    raise ValueError("The active profile changed. Reload the analyzer page and try again.")
+                path = _profile_path(profile) if profile else CONFIG_PATH
+                disk = core_analyze.load_config(path)
+                if profile:
+                    # Older profiles may omit formula sections. Save their effective values.
+                    for section in FORMULA_DEFAULTS:
+                        if section in changes:
+                            disk[section] = updated[section]
+                    if isinstance(changes.get("ui"), dict):
+                        disk["ui"] = updated.get("ui", dict(UI_THEME_DEFAULTS))
+                    if isinstance(changes.get("privacy"), dict):
+                        disk["privacy"] = updated.get("privacy", copy.deepcopy(PRIVACY_DEFAULTS))
+                else:
+                    self._merge_settings_dict(disk, changes)
+                _write_json(path, disk)
+            if updated["dwrs"] != self.config["dwrs"]:
+                self._clear_role_cache()
+            self.config, self.engine = updated, engine
+            return self.status_payload()
+
+    def get_drawer_wage_period(self) -> str:
+        val = str(self.config.get("drawer_wage_period") or "yearly").strip().lower()
+        return val if val in ("weekly", "monthly", "yearly") else "yearly"
+
+    def set_drawer_wage_period(self, period: str) -> str:
+        clean = str(period or "yearly").strip().lower()
+        if clean not in ("weekly", "monthly", "yearly"):
+            clean = "yearly"
+        with self._lock:
+            self.config["drawer_wage_period"] = clean
+            disk = core_analyze.load_config(CONFIG_PATH)
+            disk["drawer_wage_period"] = clean
+            _write_json(CONFIG_PATH, disk)
+        return clean
+
+    def remember_view(self, payload: dict) -> None:
+        with self._lock:
+            client, rev = str(payload["client"]), int(payload["revision"])
+            if rev <= self._view_revisions.get(client, -1):
+                return
+            view = _view_fields(payload["view"])
+            if not isinstance(view.get("visible"), list) or not view["visible"]:
+                raise ValueError("A saved view needs at least one column")
+            disk = core_analyze.load_config(CONFIG_PATH)
+            if view != disk.get("last_view"):
+                disk["last_view"] = view
+                _write_json(CONFIG_PATH, disk)
+            self.active_view = view
+            self._view_revisions[client] = rev
+
+    def _persist_default_profile(self, name: str) -> None:
+        disk = core_analyze.load_config(CONFIG_PATH)
+        disk["default_profile"] = name
+        _write_json(CONFIG_PATH, disk)
+        self.config["default_profile"] = name
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+        def_name = str(self.config.get("default_profile", "")).strip()
+        out: list[dict[str, Any]] = []
+        for f in sorted(PROFILES_DIR.glob("*.json"), key=lambda x: x.stem.lower()):
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+                cols = len(data.get("visible", [])) if isinstance(data, dict) else 0
+                cur = str(data.get("currency", "EUR")) if isinstance(data, dict) else "EUR"
+                rs = data.get("dwrs", {}).get("role_share", "") if isinstance(data, dict) else ""
+            except Exception:
+                cols, cur, rs = 0, "EUR", ""
+            out.append(
+                {
+                    "name": f.stem,
+                    "mtime": int(f.stat().st_mtime),
+                    "cols": cols,
+                    "currency": cur,
+                    "role_share": rs,
+                    "auto_load": f.stem == def_name,
+                }
+            )
+        return out
+
+    def save_profile(self, raw_name: str, data: dict[str, Any], *, overwrite: bool = False) -> dict[str, Any]:
+        with self._lock:
+            safe = _safe_profile_name(raw_name)
+            target = _profile_path(safe)
+            if target.exists() and not overwrite:
+                return {"ok": False, "exists": True, "name": safe, "error": f"Profile '{safe}' already exists."}
+            clean = _strip_session_choices(data)
+            clean["profile_name"] = safe
+            # Save full effective formula settings, including config-only fields.
+            for key in FORMULA_DEFAULTS:
+                clean[key] = {**self.config[key], **clean.get(key, {})}
+            clean["privacy"] = _normalize_privacy_config(clean.get("privacy", self.config.get("privacy")))
+            for key in ("currency", "eur_per_gbp"):
+                clean.setdefault(key, self.config[key])
+            _write_json(target, clean)
+            self._activate_profile(safe, clean)
+            return {"ok": True, "name": safe, "profiles": self.list_profiles(), "state": self.status_payload()}
+
+    def load_profile(self, raw_name: str) -> dict[str, Any]:
+        with self._lock:
+            safe = _safe_profile_name(raw_name)
+            target = _profile_path(safe)
+            if not target.is_file():
+                raise FileNotFoundError(f"Profile '{safe}' not found")
+            raw_data = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(raw_data, dict):
+                raise ValueError("Corrupt profile file")
+            data = _strip_session_choices(raw_data)
+            self._activate_profile(safe, data)
+            return {"ok": True, "name": safe, "profile": data, "state": self.status_payload()}
+
+    def _activate_profile(self, name: str, data: dict) -> None:
+        # Legacy profiles omitted settings with no UI control.
+        updated = core_analyze.load_config(CONFIG_PATH)
+        updated.pop("last_view", None)
+        cleaned = _strip_session_choices(data)
+        self._merge_settings_dict(updated, cleaned)
+        engine = self.engine if self.config["dwrs"] == updated["dwrs"] else self._build_engine(updated["dwrs"])
+        self.config, self.engine = updated, engine
+        self.active_view = _view_fields(cleaned)
+        self.active_profile = name
+
+    def rename_profile(self, old_raw: str, new_raw: str, *, overwrite: bool = False) -> dict[str, Any]:
+        with self._lock:
+            old_safe = _safe_profile_name(old_raw)
+            new_safe = _safe_profile_name(new_raw)
+            src = _profile_path(old_safe)
+            dst = _profile_path(new_safe)
+            if not src.is_file():
+                raise FileNotFoundError(f"Profile '{old_safe}' not found")
+            if old_safe == new_safe:
+                return {"ok": True, "name": new_safe, "profiles": self.list_profiles(), "default_profile": self.config.get("default_profile", "")}
+            if dst.exists() and not overwrite:
+                return {"ok": False, "exists": True, "name": new_safe, "error": f"Profile '{new_safe}' already exists."}
+            data = json.loads(src.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data["profile_name"] = new_safe
+                _write_json(dst, data)
+            else:
+                src.replace(dst)
+            if dst.exists() and src.exists() and src != dst:
+                src.unlink()
+            if self.active_profile == old_safe:
+                self.active_profile = new_safe
+            if str(self.config.get("default_profile", "")).strip() == old_safe:
+                self._persist_default_profile(new_safe)
+            return {
+                "ok": True,
+                "name": new_safe,
+                "default_profile": self.config.get("default_profile", ""),
+                "profiles": self.list_profiles(),
+            }
+
+    def delete_profile(self, raw_name: str) -> dict[str, Any]:
+        with self._lock:
+            safe = _safe_profile_name(raw_name)
+            target = _profile_path(safe)
+            if target.is_file():
+                target.unlink()
+            if self.active_profile == safe:
+                self.active_profile = ""
+            if str(self.config.get("default_profile", "")).strip() == safe:
+                self._persist_default_profile("")
+            return {
+                "ok": True,
+                "deleted": safe,
+                "default_profile": self.config.get("default_profile", ""),
+                "profiles": self.list_profiles(),
+            }
+
+    def set_default_profile(self, raw_name: str | None) -> dict[str, Any]:
+        with self._lock:
+            val = str(raw_name or "").strip()
+            if not val:
+                self._persist_default_profile("")
+            else:
+                safe = _safe_profile_name(val)
+                target = _profile_path(safe)
+                if not target.is_file():
+                    raise FileNotFoundError(f"Profile '{safe}' not found")
+                self._persist_default_profile(safe)
+            return {
+                "ok": True,
+                "default_profile": self.config.get("default_profile", ""),
+                "profiles": self.list_profiles(),
+            }
+
+    def set_export_path(self, path_str: str | None) -> dict[str, Any]:
+        return self.set_export_paths([path_str] if path_str else [])
+
+    def set_export_paths(self, path_strs: list[str] | None) -> dict[str, Any]:
+        with self._lock:
+            cleaned = [str(p).strip() for p in (path_strs or []) if str(p or "").strip()]
+            paths = [str(Path(p).expanduser()) for p in cleaned]
+            self.active_export = self._load_export_paths(paths)
+            self.active_export_paths = paths
+            return self.status_payload()
+
+    @staticmethod
+    def _load_export_paths(paths: list[str]) -> ExportedFilter | None:
+        if not paths:
+            return None
+        loaded = [load_export(Path(p)) for p in paths]
+        label = f"Merged {len(loaded)} files" if len(loaded) > 1 else None
+        return merge_exports(loaded, label=label)
+
+    def delete_export_csv(self, path: str) -> dict[str, Any]:
+        with self._lock:
+            # Only unlink an entry supplied by the export directory listing.
+            entries = self._scan_exports_uncached()
+            target = next((Path(e["path"]) for e in entries if e["path"] == path), None)
+            if target is None or target.suffix.lower() != ".csv":
+                raise ValueError("Choose a CSV file currently listed in Import CSV.")
+            remaining = [p for p in self.active_export_paths if Path(p).absolute() != target.absolute()]
+            active_changed = len(remaining) != len(self.active_export_paths)
+            if active_changed:
+                # A failed reload or unlink must leave the active filter intact.
+                replacement = self._load_export_paths(remaining)
+            target.unlink()
+            if active_changed:
+                self.active_export = replacement
+                self.active_export_paths = remaining
+            return {"active_changed": active_changed, **self.exports_payload()}
+
+    def set_export_upload(self, filename: str, text: str) -> dict[str, Any]:
+        return self.set_export_uploads([(filename, text)])
+
+    def set_export_uploads(self, items: list[tuple[str, str]]) -> dict[str, Any]:
+        with self._lock:
+            if not items:
+                self.active_export = None
+                self.active_export_paths = []
+            else:
+                loaded = [parse_export_text(text, Path(fn).suffix or ".csv", fn) for fn, text in items]
+                label = f"Merged {len(loaded)} uploaded files" if len(loaded) > 1 else None
+                self.active_export = merge_exports(loaded, label=label)
+                self.active_export_paths = []
+            return self.status_payload()
+
+    def _read_default_profile_data(self) -> dict[str, Any] | None:
+        def_name = str(self.config.get("default_profile", "")).strip()
+        if not def_name:
+            return None
+        try:
+            p = _profile_path(def_name)
+            if p.is_file():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return _strip_session_choices(data)
+        except Exception:
+            pass
+        return None
+
+    def list_weighing_presets(self) -> list[dict[str, Any]]:
+        EXPORTED_WEIGHINGS_DIR.mkdir(parents=True, exist_ok=True)
+        out: list[dict[str, Any]] = []
+        for f in sorted(EXPORTED_WEIGHINGS_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+            try:
+                st = f.stat()
+                raw = json.loads(f.read_text(encoding="utf-8"))
+                dwrs_d = raw.get("dwrs", {}) if isinstance(raw, dict) else {}
+                dev_d = raw.get("development", {}) if isinstance(raw, dict) else {}
+                cw = dwrs_d.get("custom_weights", {}) if isinstance(dwrs_d, dict) else {}
+                cc = dwrs_d.get("custom_curves", {}) if isinstance(dwrs_d, dict) else {}
+                cm = dwrs_d.get("custom_role_mods", {}) if isinstance(dwrs_d, dict) else {}
+                w_cnt = sum(len(v) for v in cw.values() if isinstance(v, dict)) if isinstance(cw, dict) else 0
+                c_cnt = sum(len(v) for v in cc.values() if isinstance(v, dict)) if isinstance(cc, dict) else 0
+                m_cnt = sum(len(v) for v in cm.values() if isinstance(v, dict)) if isinstance(cm, dict) else 0
+                out.append({
+                    "name": f.stem,
+                    "filename": f.name,
+                    "path": str(f),
+                    "mtime": int(st.st_mtime),
+                    "size": int(st.st_size),
+                    "rating_mode": str(dwrs_d.get("rating_mode", "strict")) if isinstance(dwrs_d, dict) else "strict",
+                    "dev_mode": str(dev_d.get("dev_mode", "empirical")) if isinstance(dev_d, dict) else "empirical",
+                    "custom_weights_count": w_cnt,
+                    "custom_curves_count": c_cnt,
+                    "custom_role_mods_count": m_cnt,
+                })
+            except Exception:
+                continue
+        return out
+
+    def weighings_payload(self) -> dict[str, Any]:
+        return {
+            "folder": str(EXPORTED_WEIGHINGS_DIR.resolve()),
+            "presets": self.list_weighing_presets(),
+        }
+
+    def export_weighing_preset(
+        self,
+        raw_name: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        overwrite: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock:
+            safe = _safe_profile_name(raw_name)
+            target = _weighing_preset_path(safe)
+            if target.exists() and not overwrite:
+                return {"ok": False, "exists": True, "name": safe, "error": f"Weighing preset '{safe}' already exists."}
+            src = payload if isinstance(payload, dict) else {}
+            dwrs_out = copy.deepcopy(self.config["dwrs"])
+            dev_out = copy.deepcopy(self.config["development"])
+            if isinstance(src.get("dwrs"), dict):
+                dwrs_out.update(src["dwrs"])
+                dwrs_out["custom_weights"] = normalize_custom_weights(dwrs_out.get("custom_weights"))
+                dwrs_out["custom_curves"] = normalize_custom_curves(dwrs_out.get("custom_curves"))
+                dwrs_out["custom_role_mods"] = normalize_custom_role_mods(dwrs_out.get("custom_role_mods"))
+            if isinstance(src.get("development"), dict):
+                dev_out.update(src["development"])
+            bundle = {
+                "format": "fmpythonscout_weighings_v1",
+                "name": safe,
+                "exported_at": dt.datetime.now().isoformat(timespec="seconds"),
+                "dwrs": dwrs_out,
+                "development": dev_out,
+            }
+            _write_json(target, bundle)
+            return {
+                "ok": True,
+                "name": safe,
+                "path": str(target),
+                "weighings": self.weighings_payload(),
+                "quick_filters": self.list_quick_filters(),
+            }
+
+    def import_weighing_preset(
+        self,
+        raw_name: str = "",
+        *,
+        raw_data: dict[str, Any] | None = None,
+        save_copy_as: str = "",
+        persist: bool = True,
+        profile: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if isinstance(raw_data, dict) and ("dwrs" in raw_data or "development" in raw_data):
+                data = raw_data
+                label = save_copy_as.strip() or str(raw_data.get("name") or raw_name or "Imported").strip()
+                if save_copy_as.strip():
+                    self.export_weighing_preset(save_copy_as.strip(), data, overwrite=True)
+            else:
+                safe = _safe_profile_name(raw_name)
+                target = _weighing_preset_path(safe)
+                if not target.is_file():
+                    raise FileNotFoundError(f"Weighing preset '{safe}' not found in exported_weighings")
+                data = json.loads(target.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or ("dwrs" not in data and "development" not in data):
+                    raise ValueError("Invalid weighing preset JSON file (missing dwrs/development sections)")
+                label = safe
+
+            update_payload: dict[str, Any] = {"persist": persist}
+            if profile is not None:
+                update_payload["profile"] = profile
+            if isinstance(data.get("dwrs"), dict):
+                dwrs_clean = {**FORMULA_DEFAULTS["dwrs"], **data["dwrs"]}
+                dwrs_clean["custom_weights"] = normalize_custom_weights(dwrs_clean.get("custom_weights"))
+                dwrs_clean["custom_curves"] = normalize_custom_curves(dwrs_clean.get("custom_curves"))
+                dwrs_clean["custom_role_mods"] = normalize_custom_role_mods(dwrs_clean.get("custom_role_mods"))
+                update_payload["dwrs"] = dwrs_clean
+            if isinstance(data.get("development"), dict):
+                update_payload["development"] = {**FORMULA_DEFAULTS["development"], **data["development"]}
+
+            new_state = self.update_config(update_payload)
+            return {
+                "ok": True,
+                "name": label,
+                "state": new_state,
+                "weighings": self.weighings_payload(),
+                "quick_filters": self.list_quick_filters(),
+            }
+
+    def delete_weighing_preset(self, raw_name: str) -> dict[str, Any]:
+        with self._lock:
+            safe = _safe_profile_name(raw_name)
+            target = _weighing_preset_path(safe)
+            if target.is_file():
+                target.unlink()
+            return {"ok": True, "deleted": safe, "weighings": self.weighings_payload()}
+
+    def list_quick_filters(self) -> list[dict[str, Any]]:
+        QUICK_FILTERS_DIR.mkdir(parents=True, exist_ok=True)
+        out: list[dict[str, Any]] = []
+        for f in sorted(QUICK_FILTERS_DIR.glob("*.json"), key=lambda x: x.stem.lower()):
+            try:
+                st = f.stat()
+                raw = json.loads(f.read_text(encoding="utf-8"))
+                fields = raw.get("fields", {}) if isinstance(raw, dict) else {}
+                adv = raw.get("adv_filters", {}) if isinstance(raw, dict) else {}
+                rule_count = (
+                    sum(1 for v in fields.values() if str(v or "").strip())
+                    + sum(1 for k, v in adv.items() if v and not (k == "gender_mode" and v == "exclude_women") and k != "skill_mode")
+                )
+                out.append({
+                    "name": f.stem,
+                    "mtime": int(st.st_mtime),
+                    "rules": rule_count,
+                })
+            except Exception:
+                continue
+        return out
+
+    def save_quick_filter(self, raw_name: str, data: dict[str, Any], *, overwrite: bool = True) -> dict[str, Any]:
+        with self._lock:
+            safe = _safe_profile_name(raw_name)
+            target = _quick_filter_path(safe)
+            if target.exists() and not overwrite:
+                return {"ok": False, "exists": True, "name": safe, "error": f"Quick filter '{safe}' already exists."}
+            if not isinstance(data, dict):
+                raise ValueError("Invalid quick filter payload")
+            bundle = {
+                "format": "fmpythonscout_quick_filter_v1",
+                "name": safe,
+                "saved_at": dt.datetime.now().isoformat(timespec="seconds"),
+                "adv_filters": data.get("adv_filters") if isinstance(data.get("adv_filters"), dict) else {},
+                "fields": data.get("fields") if isinstance(data.get("fields"), dict) else {},
+                "scope": str(data.get("scope") or "my_club"),
+                "pos": str(data.get("pos") or ""),
+            }
+            _write_json(target, bundle)
+            return {"ok": True, "name": safe, "quick_filters": self.list_quick_filters()}
+
+    def load_quick_filter(self, raw_name: str) -> dict[str, Any]:
+        with self._lock:
+            safe = _safe_profile_name(raw_name)
+            target = _quick_filter_path(safe)
+            if not target.is_file():
+                raise FileNotFoundError(f"Quick filter '{safe}' not found")
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Corrupt quick filter file")
+            return {"ok": True, "name": safe, "filter": data, "quick_filters": self.list_quick_filters()}
+
+    def rename_quick_filter(self, old_raw: str, new_raw: str, *, overwrite: bool = False) -> dict[str, Any]:
+        with self._lock:
+            old_safe = _safe_profile_name(old_raw)
+            new_safe = _safe_profile_name(new_raw)
+            src = _quick_filter_path(old_safe)
+            dst = _quick_filter_path(new_safe)
+            if not src.is_file():
+                raise FileNotFoundError(f"Quick filter '{old_safe}' not found")
+            if old_safe == new_safe:
+                return {"ok": True, "name": new_safe, "quick_filters": self.list_quick_filters()}
+            if dst.exists() and not overwrite:
+                return {"ok": False, "exists": True, "name": new_safe, "error": f"Quick filter '{new_safe}' already exists."}
+            data = json.loads(src.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data["name"] = new_safe
+                _write_json(dst, data)
+            else:
+                src.replace(dst)
+            if dst.exists() and src.exists() and src != dst:
+                src.unlink()
+            return {"ok": True, "name": new_safe, "quick_filters": self.list_quick_filters()}
+
+    def delete_quick_filter(self, raw_name: str) -> dict[str, Any]:
+        with self._lock:
+            safe = _safe_profile_name(raw_name)
+            target = _quick_filter_path(safe)
+            if target.is_file():
+                target.unlink()
+            return {"ok": True, "deleted": safe, "quick_filters": self.list_quick_filters()}
+
+    def status_payload(self, *, include_auto: bool = False) -> dict[str, Any]:
+        with self._lock:
+            files = self.list_available_files()
+            return {
+                "config": self.config,
+                "save": {
+                    "name": self.save_path.name,
+                    "path": str(self.save_path),
+                    "game": self.save_info.game if self.save_info else "FM27",
+                    "build": self.save_info.build if self.save_info else "",
+                    "game_date": str(self.save_info.game_date) if self.save_info else "",
+                    "player_count": self._player_count,
+                    "managed_club": self.managed_club_name,
+                }
+                if self.save_path is not None
+                else None,
+                "active_export": self._active_export_payload(),
+                "files": files,
+                "roles": _ordered_role_entries(self.engine),
+                "positions": list(self.engine.position_to_roles.keys()),
+                "pos_roles": self.engine.position_to_roles,
+                "gk_roles": sorted(self.engine.gk_roles),
+                "skills": [
+                    {"id": tid, "name": name}
+                    for tid, name in sorted(_TRAIT_NAMES.items(), key=lambda item: item[1].lower())
+                ],
+                "nations": core_analyze.nation_catalog(),
+                "currencies": core_analyze.currency_catalog(),
+                "position_weights": self.engine.position_weights_metadata(),
+                "attribute_curves": self.engine.attribute_curves_metadata(),
+                "role_mods": self.engine.role_mods_metadata(),
+                "weighings": self.weighings_payload(),
+                "quick_filters": self.list_quick_filters(),
+                "facepack_enabled": bool(str(self.config.get("facepack_dir") or "").strip()),
+                "cpu_workers": self._parallel.workers if self._parallel is not None else (os.cpu_count() or 4),
+                "default_profile": str(self.config.get("default_profile", "")),
+                "profiles": self.list_profiles(),
+                **({"active_view": self.active_view, "active_profile": self.active_profile,
+                    "profile_notice": self.profile_notice} if include_auto else {}),
+                "exp_ver": self.exports_version(),
+            }
+
+    def _ensure_active_save_db(self, *, include_stats: bool = False) -> None:
+        if self.save_path is None or not self._loaded_source_key:
+            return
+        if not SAVE_DB_PATH.exists():
+            self._invalidate_db_sig()
+            self._slab = None
+            self.load_save(self.save_path, include_stats=include_stats, _cancel_inflight=False)
+            return
+        try:
+            st = SAVE_DB_PATH.stat()
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._invalidate_db_sig()
+            self._slab = None
+            self.load_save(self.save_path, include_stats=include_stats, _cancel_inflight=False)
+            return
+        if self._db_verified_sig == sig:
+            return
+        stale = False
+        try:
+            with closing(sqlite3.connect(SAVE_DB_PATH)) as conn:
+                row = conn.execute("SELECT value FROM meta WHERE key = 'source_key'").fetchone()
+            stale = row is None or row[0] != self._loaded_source_key
+        except sqlite3.DatabaseError:
+            stale = True
+        if stale:
+            self._invalidate_db_sig()
+            self._slab = None
+            self.load_save(self.save_path, include_stats=include_stats, _cancel_inflight=False)
+        else:
+            self._db_verified_sig = sig
+
+    def query(self, params: dict[str, Any], *, full_roles: bool = False) -> dict[str, Any]:
+        cancel_token = self._begin_query_token() if not full_roles else CancelToken()
+        with self._lock:
+            if cancel_token.cancelled:
+                return {"cancelled": True, "total_matched": 0, "returned": 0, "offset": 0, "elapsed_ms": 0.0, "rows": []}
+            if self.save_path is None or (params.get("scope", "my_club") == "my_club" and self.managed_club_uid is None):
+                return {"total_matched": 0, "returned": 0, "offset": 0, "elapsed_ms": 0.0, "rows": []}
+            self._ensure_active_save_db(include_stats=False)
+            if not SAVE_DB_PATH.exists():
+                return {"total_matched": 0, "returned": 0, "offset": 0, "elapsed_ms": 0.0, "rows": []}
+            t0 = time.perf_counter()
+            try:
+                with closing(sqlite3.connect(SAVE_DB_PATH)) as conn, conn:
+                    _configure_sqlite_conn(conn)
+                    conn.row_factory = sqlite3.Row
+                    conn.set_progress_handler((lambda: 1 if cancel_token.cancelled else 0), 4096)
+                    try:
+                        conn.execute("BEGIN")
+                        result = self._query_players(conn, params, full_roles, cancel_token=cancel_token)
+                    finally:
+                        conn.set_progress_handler(None, 0)
+                self._record_db_sig()
+            except (InterruptedError, sqlite3.OperationalError) as exc:
+                if cancel_token.cancelled or "interrupted" in str(exc).lower():
+                    return {"cancelled": True, "total_matched": 0, "returned": 0, "offset": 0, "elapsed_ms": 0.0, "rows": []}
+                raise
+            result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            return result
+
+    def _query_players(
+        self,
+        conn: sqlite3.Connection,
+        params: dict[str, Any],
+        full_roles: bool,
+        *,
+        cancel_token: CancelToken | None = None,
+    ) -> dict[str, Any]:
+        scope = str(params.get("scope", "my_club"))
+        club_q = str(params.get("club", "")).strip().lower()
+        search_q = str(params.get("search", "")).strip().lower()
+        pos_q = str(params.get("pos", "")).strip()
+        target_role = str(params.get("role", "")).strip() or None
+        if target_role and target_role not in self.engine.role_weights:
+            target_role = None
+
+        raw_filters = params.get("col_filters") if isinstance(params.get("col_filters"), dict) else {}
+        adv_filters = params.get("adv_filters") if isinstance(params.get("adv_filters"), dict) else {}
+        ref_date = getattr(self.save_info, "game_date", None) if self.save_info is not None else None
+        num_filters: dict[str, tuple[float | None, float | None]] = {}
+        text_filters: dict[str, str] = {}
+        nation_codes_filter: set[str] = set()
+        for col_key, spec in raw_filters.items():
+            if not isinstance(spec, dict):
+                continue
+            if col_key == "nation" and isinstance(spec.get("codes"), list):
+                nation_codes_filter = {str(x).strip().upper() for x in spec["codes"] if str(x).strip()}
+            bmin = _parse_bound(spec.get("min"))
+            bmax = _parse_bound(spec.get("max"))
+            if bmin is not None or bmax is not None:
+                num_filters[col_key] = (bmin, bmax)
+            txt = str(spec.get("text") or "").strip().lower()
+            if txt:
+                text_filters[col_key] = txt
+
+        legacy_num = (
+            ("age", params.get("min_age"), params.get("max_age")),
+            ("ca", params.get("min_ca"), None),
+            ("pa", params.get("min_pa"), None),
+            ("gap", params.get("min_gap"), None),
+            ("dev_pct", params.get("min_dev"), None),
+        )
+        for lkey, lmin, lmax in legacy_num:
+            if lkey not in num_filters:
+                bmin = _parse_bound(lmin)
+                bmax = _parse_bound(lmax)
+                if bmin is not None and bmin > 0 or bmax is not None:
+                    num_filters[lkey] = (bmin if (bmin is not None and bmin > 0) else None, bmax)
+
+        limit = int(params.get("limit") if params.get("limit") is not None else 200)
+        offset = max(0, int(params.get("offset") or 0)) if limit > 0 else 0
+        sort_by = str(params.get("sort_by") or ("role" if target_role else "proj_ca"))
+        raw_sort_bys = params.get("sort_bys")
+        sort_bys: list[str] = []
+        if isinstance(raw_sort_bys, list):
+            for sk in raw_sort_bys:
+                s = str(sk).strip()
+                if s and s not in sort_bys:
+                    sort_bys.append(s)
+        if not sort_bys:
+            sort_bys = [sort_by]
+        sort_desc = str(params.get("sort_dir", "desc")).lower() != "asc"
+        privacy = _normalize_privacy_config(self.config.get("privacy"))
+        hidden_keys = _privacy_hidden_keys(privacy)
+        masking_active = privacy["attribute_masking_mode"] != "off"
+        mask_blocks_external = masking_active and (scope != "my_club" or not privacy.get("mask_allow_own_club", True))
+        _masked_attr_cols = {"pace", "acc", "sta", "jmp", "det", "work_rate", "nat_fit"}
+        _masked_rating_cols = {"best_ip", "best_ip_score", "best_oop", "best_oop_score", "pure_ip", "pure_ip_score", "pure_oop", "pure_oop_score", "role", "target_score"}
+
+        def _is_blocked_col(ck: str) -> bool:
+            if ck in hidden_keys:
+                return True
+            if mask_blocks_external:
+                if ck.startswith("attr:") or ck in _masked_attr_cols:
+                    return True
+                if privacy.get("mask_hide_unscouted_ratings") and (ck.startswith("role:") or ck in _masked_rating_cols):
+                    return True
+            return False
+
+        for bk in list(num_filters.keys()):
+            if _is_blocked_col(bk):
+                num_filters.pop(bk, None)
+        for bk in list(text_filters.keys()):
+            if _is_blocked_col(bk):
+                text_filters.pop(bk, None)
+        sort_bys = [sk for sk in sort_bys if not _is_blocked_col(sk)]
+        if not sort_bys:
+            sort_bys = ["name"]
+            sort_desc = False
+        sort_by = sort_bys[0]
+        use_export = bool(params.get("use_export", True)) and (scope != "my_club") and (self.active_export is not None)
+        export_uids = self.active_export.uids if (use_export and self.active_export is not None) else None
+        export_rows = self.active_export.rows_by_uid if (use_export and self.active_export is not None) else None
+        managed_uid = self.managed_club_uid
+        managed_nat_id = self.managed_club_nation_id
+        engine = self.engine
+        where_parts: list[str] = []
+        bind: list[Any] = []
+        derived_parts: list[str] = []
+        derived_bind: list[Any] = []
+        filter_groups = set()
+        raw_columns = params.get("columns")
+        columns = {c for c in raw_columns if isinstance(c, str)} if isinstance(raw_columns, list) else None
+        display_groups = set(_GROUP_COLUMNS) if columns is None else {
+            _COLUMN_GROUP[c] for c in columns if c in _COLUMN_GROUP
+        }
+
+        if scope == "my_club":
+            if managed_uid is not None:
+                where_parts.append("(club_uid = ? OR loan_parent_club_uid = ?)")
+                bind.extend([managed_uid, managed_uid])
+            else:
+                where_parts.append("1=0")
+        elif scope == "club" and club_q:
+            where_parts.append("club_l LIKE ?")
+            bind.append(f"%{club_q}%")
+
+        if search_q:
+            where_parts.append("(name_l LIKE ? OR club_l LIKE ? OR CAST(uid AS TEXT) = ?)")
+            bind.extend([f"%{search_q}%", f"%{search_q}%", search_q])
+
+        if export_uids is not None:
+            if len(export_uids) > 500:
+                conn.execute("CREATE TEMP TABLE export_ids (uid INTEGER PRIMARY KEY)")
+                conn.executemany("INSERT INTO export_ids VALUES (?)", ((uid,) for uid in export_uids))
+                where_parts.append("uid IN (SELECT uid FROM export_ids)")
+            elif export_uids:
+                placeholders = ",".join("?" for _ in export_uids)
+                where_parts.append(f"uid IN ({placeholders})")
+                bind.extend(export_uids)
+            else:
+                where_parts.append("0")
+
+        if nation_codes_filter:
+            nation_parts = []
+            for nc in nation_codes_filter:
+                nation_parts.append("(',' || nation_keys || ',' LIKE ?)")
+                bind.append(f"%,{nc},%")
+            where_parts.append("(" + " OR ".join(nation_parts) + ")")
+
+        for tkey, needle in text_filters.items():
+            if tkey in _TEXT_DB_COL:
+                where_parts.append(f"{_TEXT_DB_COL[tkey]} LIKE ?")
+                bind.append(f"%{needle}%")
+            elif tkey == "on_loan":
+                if needle == "yes":
+                    where_parts.append("on_loan = 1")
+                elif needle == "no":
+                    where_parts.append("on_loan = 0")
+            elif tkey == "positions":
+                filter_groups.add("position")
+                derived_parts.append("instr(lower(positions), ?) > 0")
+                derived_bind.append(needle)
+
+        position_filters = []
+        if pos_q:
+            position_filters.append([label for label, _ in POSITION_TO_FMSAVE
+                                     if core_analyze.matches_pos_filter([label], pos_q)])
+        position_spec = raw_filters.get("positions")
+        selected = position_spec.get("codes") if isinstance(position_spec, dict) else None
+        if isinstance(selected, list) and selected:
+            position_filters.append([label for label, _ in POSITION_TO_FMSAVE if label in selected])
+        for labels in position_filters:
+            checks = ["instr(', ' || positions || ', ', ?) > 0"] * len(labels)
+            filter_groups.add("position")
+            derived_parts.append("(" + " OR ".join(checks) + ")" if checks else "0")
+            derived_bind.extend(f", {label}, " for label in labels)
+
+        use_strict_role_cols = bool(params.get("role_col_strict", True))
+        role_engine, role_cache_key = self._role_column_engine(use_strict_role_cols)
+        active_role_cache: dict[str, array] = {}
+        role_to_plan = role_engine.role_to_plan_idx
+        plan_specs = role_engine.plan_specs
+
+        def _ensure_cached_roles(rids: Iterable[str]) -> None:
+            needed = [r for r in dict.fromkeys(rids) if r in role_to_plan]
+            if not needed or self._player_count < _PARALLEL_ROLE_THRESHOLD:
+                return
+            missing_plans: dict[int, tuple[Any, ...]] = {}
+            for r in needed:
+                pidx = role_to_plan[r]
+                ck = (role_cache_key, pidx)
+                arr = self._role_score_cache.get(ck)
+                if arr is not None:
+                    self._role_score_cache.move_to_end(ck)
+                    active_role_cache[r] = arr
+                elif pidx not in missing_plans:
+                    missing_plans[pidx] = plan_specs[pidx]
+            if not missing_plans:
+                return
+            slab = self._ensure_slab(conn)
+            if slab is None or slab.count == 0:
+                return
+            computed_map: dict[int, array] = {}
+            if self._parallel is not None and ParallelEvaluator.spawn_supported():
+                computed_map = self._parallel.compute_slab_plan_scores(
+                    slab, missing_plans, cancel=cancel_token
+                )
+            else:
+                from fast_kernels import compile_plan_offset_eval
+                attr_b = slab.attr_buf
+                dense_b = slab.dense_attr
+                n = slab.count
+                for pidx, spec in missing_plans.items():
+                    fn = compile_plan_offset_eval(spec)
+                    arr = array("d", [-1.0]) * (slab.max_row_id + 1)
+                    rids_arr = slab.row_ids
+                    off = 0
+                    for i in range(n):
+                        arr[rids_arr[i]] = fn(attr_b, off, dense_b[i])
+                        off += ATTR_VEC_LEN
+                    computed_map[pidx] = arr
+            for pidx, arr in computed_map.items():
+                ck = (role_cache_key, pidx)
+                self._role_score_cache[ck] = arr
+                self._role_score_cache.move_to_end(ck)
+                while len(self._role_score_cache) > _ROLE_CACHE_MAX:
+                    self._role_score_cache.popitem(last=False)
+            for r in needed:
+                ck = (role_cache_key, role_to_plan[r])
+                arr = self._role_score_cache.get(ck)
+                if arr is not None:
+                    active_role_cache[r] = arr
+
+        def score(row_id: int, vec: bytes, role: str) -> float | None:
+            arr = active_role_cache.get(role)
+            if arr is not None and 0 <= row_id < len(arr):
+                v = arr[row_id]
+                return round(v, 2) if v >= 0.0 else None
+            value = role_engine.evaluate_vec(vec, role)
+            return round(value, 2) if value is not None else None
+
+        def filter_score(row_id: int, vec: bytes, role: str, is_gk: int, positions: str) -> float | None:
+            arr = active_role_cache.get(role)
+            if arr is not None and 0 <= row_id < len(arr):
+                v = arr[row_id]
+                value = v if v >= 0.0 else None
+            else:
+                value = role_engine.evaluate_vec(vec, role)
+            if value is None:
+                return None
+            # The full-role export rounds every role. Summary queries also allow raw
+            # scores for roles outside a player's natural/pure pool.
+            in_pool = (is_gk or "GK" in positions) if role in role_engine.gk_roles else not is_gk
+            return round(value, 2) if full_roles or in_pool else value
+
+        conn.create_function("role_score", 3, score, deterministic=True)
+        conn.create_function("filter_score", 5, filter_score, deterministic=True)
+        conn.create_function("display_score", 1, lambda v: round(v or 0.0, 1), deterministic=True)
+        conn.create_function("attribute", 2, lambda vec, idx: vec[idx], deterministic=True)
+
+        score_or_attribute_filter = False
+        for nkey, bounds in num_filters.items():
+            col = _DB_NUM_COL.get(nkey)
+            col_bind = ()
+            group = _COLUMN_GROUP.get(col)
+            if nkey.startswith("attr:"):
+                idx = ATTR_INDEX.get(nkey[5:])
+                if idx is not None:
+                    col = f"attribute(attr_vec, {idx})"
+            elif nkey.startswith("role:") or (nkey == "target_score" and target_role):
+                group = "position"
+                col = "filter_score(row_id, attr_vec, ?, is_gk, positions)"
+                col_bind = (target_role if nkey == "target_score" else nkey[5:],)
+            if col is None:
+                continue
+            if nkey.startswith(("attr:", "role:")) or nkey in ("target_score", "best_ip_score", "best_oop_score", "pure_ip_score", "pure_oop_score"):
+                score_or_attribute_filter = True
+            parts, args = where_parts, bind
+            if group:
+                filter_groups.add(group)
+                parts, args = derived_parts, derived_bind
+            low, high = bounds
+            if low is not None and high is not None:
+                parts.append(f"{col} BETWEEN ? AND ?")
+                args.extend((*col_bind, low, high))
+            elif low is not None:
+                parts.append(f"{col} >= ?")
+                args.extend((*col_bind, low))
+            else:
+                parts.append(f"{col} <= ?")
+                args.extend((*col_bind, high))
+
+        gender_mode = str(adv_filters.get("gender_mode") or "exclude_women")
+        if gender_mode == "exclude_women":
+            where_parts.append("COALESCE(gender, -1) != 1")
+        elif gender_mode == "men":
+            where_parts.append("gender = 0")
+        elif gender_mode == "women":
+            where_parts.append("gender = 1")
+
+        if adv_filters:
+            if adv_filters.get("free_transfer"):
+                where_parts.append("is_free = 1")
+            loan_mode = str(adv_filters.get("loan_mode") or "")
+            if loan_mode == "exclude":
+                if managed_uid is not None:
+                    where_parts.append("(on_loan = 0 OR club_uid = ? OR loan_parent_club_uid = ?)")
+                    bind.extend([managed_uid, managed_uid])
+                else:
+                    where_parts.append("on_loan = 0")
+            elif loan_mode == "only":
+                where_parts.append("on_loan = 1")
+            foot_mode = str(adv_filters.get("foot_mode") or "")
+            if foot_mode == "left":
+                where_parts.append("left_foot >= 15")
+            elif foot_mode == "right":
+                where_parts.append("right_foot >= 15")
+            elif foot_mode == "both":
+                where_parts.append("left_foot >= 15 AND right_foot >= 15")
+            elif foot_mode == "left_dom":
+                where_parts.append("left_foot > right_foot")
+            elif foot_mode == "right_dom":
+                where_parts.append("right_foot > left_foot")
+
+            expiry = str(adv_filters.get("contract_expiry") or "")
+            if expiry:
+                months = int(expiry.rsplit("_", 1)[-1]) if "_" in expiry else 0
+                condition = "is_free = 0 AND contract_end_str != '' AND contract_end_str <= ?"
+                cutoff = ref_date + dt.timedelta(days=months * 31) if ref_date is not None else None
+                if expiry.startswith("free_or_"):
+                    condition = "is_free = 1 OR (" + condition + ")"
+                where_parts.append("(" + condition + ")")
+                bind.append(cutoff.isoformat() if cutoff is not None else None)
+
+            hg = {"nation": ("hg_nation_ids", managed_nat_id), "club": ("hg_club_uids", managed_uid),
+                  "domestic": ("nation_ids", managed_nat_id)}.get(adv_filters.get("hg_mode"))
+            if hg:
+                col, uid = hg
+                where_parts.append(f"instr(',' || {col} || ',', ?) > 0")
+                bind.append(f",{uid}," if uid is not None else None)
+            eu_mode = adv_filters.get("eu_mode")
+            if eu_mode in ("eu", "eea", "non_eu"):
+                region = core_analyze.EEA_CH_ISO2 if eu_mode == "eea" else core_analyze.EU_ISO2
+                conn.create_function("in_region", 1, lambda keys: any(k in region for k in keys.upper().split(",")), deterministic=True)
+                where_parts.append("NOT in_region(nation_keys)" if eu_mode == "non_eu" else "in_region(nation_keys)")
+            raw_skill_ids = adv_filters.get("skill_ids")
+            if isinstance(raw_skill_ids, list) and raw_skill_ids:
+                parsed_skill_ids: list[int] = []
+                for raw_id in raw_skill_ids:
+                    if isinstance(raw_id, bool):
+                        continue
+                    try:
+                        tid = int(raw_id)
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= tid <= 255 and tid not in parsed_skill_ids:
+                        parsed_skill_ids.append(tid)
+                if parsed_skill_ids:
+                    joiner = " OR " if str(adv_filters.get("skill_mode") or "").lower() == "any" else " AND "
+                    checks = ["instr(skill_ids, ?) > 0"] * len(parsed_skill_ids)
+                    where_parts.append("(" + joiner.join(checks) + ")")
+                    bind.extend(bytes([tid]) for tid in parsed_skill_ids)
+
+        req_roles: list[str] = []
+        raw_roles = params.get("roles")
+        if isinstance(raw_roles, list):
+            for rr in raw_roles:
+                rs = str(rr).strip()
+                if rs in engine.role_weights and rs not in req_roles:
+                    req_roles.append(rs)
+        if target_role and target_role not in req_roles:
+            req_roles.append(target_role)
+        directions = params.get("sort_dirs")
+        if not isinstance(directions, dict):
+            directions = {}
+        terms = {key: _resolve_sort_term(key, target_role, engine) for key in sort_bys}
+        if len(terms) > 1:
+            terms = {k: t for k, t in terms.items() if t[4]} or {sort_bys[0]: terms[sort_bys[0]]}
+        default_dir = "desc" if sort_desc else "asc"
+        dirs = {k: "ASC" if directions.get(k, default_dir) == "asc" else "DESC" for k in terms}
+        direction = next(iter(dirs.values()))
+        if len(set(dirs.values())) > 1:
+            # Each column casts one equally weighted rank across the filtered pool.
+            # Prices in millions can then be combined with ratings on a 0–100 scale.
+            ranks = []
+            for key, (expr, _, db_col, _, _) in terms.items():
+                if db_col in ("value_num", "pa"):
+                    expr = f"NULLIF({expr}, -1)"
+                ranks.append(f"RANK() OVER (ORDER BY {expr} {dirs[key]} NULLS LAST)")
+            order = " + ".join(ranks)
+            direction = "ASC"
+        elif len(terms) > 1:
+            order = " + ".join(f"COALESCE({t[0]}, 0.0)" for t in terms.values())
+        else:
+            order = next(iter(terms.values()))[0]
+        order_bind = tuple(b for _, binds, *_ in terms.values() for b in binds)
+        sort_db_cols = {col for _, _, col, _, _ in terms.values() if col}
+        sort_role_ids = [rid for _, _, _, rid, _ in terms.values() if rid]
+
+        for rkey in num_filters.keys():
+            if isinstance(rkey, str) and rkey.startswith("role:"):
+                rid = rkey[5:]
+                if rid in engine.role_weights and rid not in req_roles:
+                    req_roles.append(rid)
+        for rid in sort_role_ids:
+            if rid in engine.role_weights and rid not in req_roles:
+                req_roles.append(rid)
+
+        if not full_roles:
+            role_filter_ids = [
+                (target_role if rk == "target_score" else rk[5:])
+                for rk in num_filters.keys()
+                if isinstance(rk, str) and (rk.startswith("role:") or (rk == "target_score" and target_role))
+            ]
+            _ensure_cached_roles([*sort_role_ids, *role_filter_ids])
+
+        meta = dict(conn.execute("SELECT key, value FROM meta"))
+        if columns is None or _STAT_COLUMNS.intersection(columns) or _STAT_COLUMNS.intersection(sort_db_cols) or _STAT_COLUMNS.intersection(num_filters):
+            _ensure_season_stats(conn, meta)
+        sort_groups = {_COLUMN_GROUP[c] for c in sort_db_cols if c in _COLUMN_GROUP}
+        _prepare_groups(conn, filter_groups | sort_groups | display_groups, self.config, meta)
+        before_limit = sort_groups - filter_groups
+        if limit <= 0 and not full_roles:
+            before_limit |= display_groups - filter_groups
+        slab_loader = (lambda: self._ensure_slab(conn)) if self._player_count >= _PARALLEL_GROUP_THRESHOLD else None
+        _fill_candidate_groups(
+            conn, filter_groups, where_parts, bind, engine, self.config,
+            parallel=self._parallel, slab_loader=slab_loader, cancel=cancel_token,
+        )
+        where_parts.extend(derived_parts)
+        bind.extend(derived_bind)
+        _fill_candidate_groups(
+            conn, before_limit, where_parts, bind, engine, self.config,
+            parallel=self._parallel, slab_loader=slab_loader, cancel=cancel_token,
+        )
+        where = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
+        # Include row_id so equal sort keys stay partitioned consistently across pages.
+        nulls_clause = " NULLS LAST" if order in (
+            "length(skill_ids)", "rep_current", "rep_home", "rep_world", "rep_bucket", "club_reputation", "release_clause_num"
+        ) else ""
+        tie_break = ", row_id"
+        if limit > 0:
+            sql = f"SELECT * FROM players{where} ORDER BY {order} {direction}{nulls_clause}{tie_break} LIMIT ? OFFSET ?"
+            cursor = conn.execute(sql, (*bind, *order_bind, limit, offset))
+        else:
+            sql = f"SELECT * FROM players{where} ORDER BY {order} {direction}{nulls_clause}{tie_break}"
+            cursor = conn.execute(sql, (*bind, *order_bind))
+        rows = []
+        attr_names = None if columns is None else tuple(c[5:] for c in columns if c.startswith("attr:") and c[5:] in ATTR_INDEX)
+        pending = {}
+        page_groups = display_groups - filter_groups - before_limit
+        for r in cursor:
+            evaluated = None
+            if full_roles:
+                evaluated = engine.evaluate_player_vec(r["attr_vec"], r["pos_tuple"],
+                    int(self.config["dwrs"].get("min_position_rating", 15)), include_all_roles=True)
+            if page_groups:
+                values = _missing_values(r, page_groups, engine, self.config, evaluated)
+                if values:
+                    _queue_values(pending, r, values)
+                    r = dict(r)
+                    r.update(values)
+            if evaluated is not None:
+                scores = evaluated["all_scores"]
+            else:
+                scores = {}
+                for role in req_roles:
+                    value = score(r["row_id"], r["attr_vec"], role)
+                    if value is not None:
+                        scores[role] = value
+            extra = export_rows.get(r["uid"]) if export_rows is not None else None
+            row = _result_row(r, scores, req_roles, target_role, extra, full_roles, attr_names,
+                              include_skills=columns is None or "skill_count" in columns)
+            if columns is not None:
+                for group in _GROUP_COLUMNS.keys() - display_groups:
+                    for col in _GROUP_COLUMNS[group]:
+                        row.pop(col, None)
+                for col in _STAT_COLUMNS - columns:
+                    row.pop(col, None)
+            _apply_privacy_to_row(
+                row,
+                club_uid=r["club_uid"],
+                loan_parent_uid=r["loan_parent_club_uid"],
+                managed_uid=managed_uid,
+                privacy=privacy,
+                export_row=extra,
+            )
+            rows.append(row)
+        _write_values(conn, pending)
+        skip_count = bool(params.get("skip_count", False))
+        if limit > 0:
+            if skip_count:
+                total = offset + len(rows)
+            elif rows and len(rows) < limit:
+                total = offset + len(rows)
+            elif len(rows) == limit or offset > 0:
+                total = conn.execute(f"SELECT count(*) FROM players{where}", bind).fetchone()[0]
+            else:
+                total = 0
+        else:
+            total = len(rows)
+        return {
+            "total_matched": total,
+            "returned": len(rows),
+            "offset": offset,
+            "rows": rows,
+            "save_path": str(self.save_path) if self.save_path is not None else "",
+        }
+
+    def _strict_engine(self) -> DwrsEngine:
+        inc_hg = bool(self.config["dwrs"].get("include_hidden_hg", True))
+        custom = self.config["dwrs"].get("custom_weights") or {}
+        curves = self.config["dwrs"].get("custom_curves") or {}
+        rmods = self.config["dwrs"].get("custom_role_mods") or {}
+        if str(self.config["dwrs"].get("rating_mode", "strict")) == "strict":
+            return self.engine
+        eng = self._strict_engines.get(inc_hg)
+        if eng is None:
+            eng = DwrsEngine(
+                LOGIC_DIR / "data" / "definitions_fm27.json",
+                LOGIC_DIR / "data" / "harvestgreen-comparison.json",
+                rating_mode="strict",
+                include_hidden_hg=inc_hg,
+                custom_weights=custom,
+                custom_curves=curves,
+                custom_role_mods=rmods,
+            )
+            self._strict_engines[inc_hg] = eng
+        return eng
+
+    def _strict_scores_for_vec(self, vec: tuple[int, ...]) -> dict[str, float]:
+        eng = self._strict_engine()
+        out: dict[str, float] = {}
+        for role_id, pos_label in _STRICT_CANONICAL_ROLES:
+            sc = eng.evaluate_vec(vec, role_id)
+            if sc is not None:
+                out[pos_label] = round(sc, 2)
+        return out
+
+    def player_detail(self, uid: int, *, drawer: str = "") -> dict[str, Any] | None:
+        with self._lock:
+            if self.save_path is None:
+                return None
+            self._ensure_active_save_db(include_stats=not drawer)
+            if not SAVE_DB_PATH.exists():
+                return None
+            with closing(sqlite3.connect(SAVE_DB_PATH)) as conn, conn:
+                _configure_sqlite_conn(conn)
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN")
+                if not drawer:
+                    _ensure_season_stats(conn, dict(conn.execute("SELECT key, value FROM meta")))
+                r = conn.execute("SELECT * FROM players WHERE uid = ? LIMIT 1", (uid,)).fetchone()
+            self._record_db_sig()
+            if r is None:
+                return None
+            vec = tuple(r["attr_vec"])
+            pos_tup = tuple(r["pos_tuple"])
+            strict_scores = self._strict_scores_for_vec(vec)
+            min_pos_rating = int(self.config["dwrs"].get("min_position_rating", 15))
+            privacy = _normalize_privacy_config(self.config.get("privacy"))
+            extra_map = self.active_export.rows_by_uid.get(uid, {}) if self.active_export else {}
+            if drawer:
+                positions, gk, outfield = self.engine.position_info(pos_tup, min_pos_rating)
+                is_gk = gk and not outfield
+                roles = self.engine.valid_roles if drawer == "raw" else (self.engine.gk_roles if is_gk else self.engine.outfield_roles)
+                scores = {}
+                for role in roles:
+                    score = self.engine.evaluate_vec(vec, role)
+                    if score is not None:
+                        scores[role] = round(score, 2)
+                detail = {
+                    **{key: r[key] for key in ("uid", "name", "age", "club", "ca", "pa", "value_num", "release_clause_num", "release_clause_info", "wage_wk_num", "wage_yr_num", "contract_end_str", "height_num", "left_foot", "right_foot", "prof", "amb", "inj", "pres", "cons", "imp_m", "loyalty", "adaptability", "sportsmanship", "temperament", "controversy", "versatility", "dirtiness", "rep_current", "rep_home", "rep_world", "rep_bucket", "club_reputation")},
+                    "has_face": self.resolve_face(uid) is not None,
+                    "skill_count": len(r["skill_ids"]) if r["skill_ids"] is not None else None,
+                    "skills": _skill_names(r["skill_ids"]),
+                    "nation_keys": [k for k in (r["nation_keys"] or "").split(",") if k],
+                    "attrs": dict(zip(ATTR_NAMES_ORDERED, vec)), "all_scores": scores,
+                    "strict_scores": strict_scores,
+                    "is_gk": is_gk, "positions": ", ".join(positions),
+                    "extra": extra_map,
+                }
+                return _apply_privacy_to_row(
+                    detail,
+                    club_uid=r["club_uid"],
+                    loan_parent_uid=r["loan_parent_club_uid"],
+                    managed_uid=self.managed_club_uid,
+                    privacy=privacy,
+                    export_row=extra_map,
+                )
+            dev_inputs = struct.unpack("<14h", r["dev_inputs"])
+            dev = compute_development_from_inputs(dev_inputs, self.config["development"], is_gk=is_gk_pos_tuple(pos_tup))
+            eval_res = self.engine.evaluate_player_vec(
+                vec,
+                pos_tup,
+                min_pos_rating,
+                include_pure=True,
+                include_all_roles=True,
+            )
+            extra = (
+                self.active_export.rows_by_uid.get(r["uid"])
+                if self.active_export is not None
+                else None
+            )
+            values = dict(r)
+            values.update(zip(_SUMMARY_COLS, _summary_values(eval_res)))
+            values.update(dev_pct=dev.dev_probability, ga_dev_pct=dev.ga_dev_probability, proj_ca=dev.projected_ca)
+            result = _result_row(values, eval_res["all_scores"], (), None, extra, True)
+            del result["role_scores"]
+            result["strict_scores"] = strict_scores
+            if not privacy.get("hide_dev_pct"):
+                result["dev_detail"] = {
+                    "attitude_score": dev.attitude_score,
+                    "age_factor": dev.age_factor,
+                    "durability_factor": dev.durability_factor,
+                    "work_rate": dev.work_rate,
+                    "natural_fitness": dev.natural_fitness,
+                    "personality_known": dev.personality_known,
+                }
+            return _apply_privacy_to_row(
+                result,
+                club_uid=r["club_uid"],
+                loan_parent_uid=r["loan_parent_club_uid"],
+                managed_uid=self.managed_club_uid,
+                privacy=privacy,
+                export_row=extra,
+            )
+
+
+def run_parity_tests() -> dict[str, Any]:
+    loader = unittest.TestLoader()
+    suite = loader.discover(str(LOGIC_DIR / "tests"), pattern="test_*.py")
+    buf = io.StringIO()
+    result = unittest.TextTestRunner(stream=buf, verbosity=2).run(suite)
+    return {
+        "ok": result.wasSuccessful(),
+        "run": result.testsRun,
+        "failures": len(result.failures),
+        "errors": len(result.errors),
+        "output": buf.getvalue(),
+    }
+
+
+def render_app_html() -> str:
+    return (UI_DIR / "index.html").read_text(encoding="utf-8")
+
+
+def make_handler(
+    state: AnalyzerState,
+    server_ref: dict[str, Any],
+) -> type[BaseHTTPRequestHandler]:
+    activity_lock = server_ref["lock"]
+    activity = server_ref["activity"]
+
+    def _touch(*, clear_closing: bool = True) -> None:
+        with activity_lock:
+            activity["connected"] = True
+            activity["last_seen"] = time.monotonic()
+            if clear_closing:
+                activity["closing_at"] = None
+
+    def _begin_busy() -> None:
+        with activity_lock:
+            activity["busy"] += 1
+            activity["connected"] = True
+            activity["last_seen"] = time.monotonic()
+            activity["closing_at"] = None
+
+    def _end_busy() -> None:
+        with activity_lock:
+            activity["busy"] = max(0, activity["busy"] - 1)
+            activity["last_seen"] = time.monotonic()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, obj: Any, status: int = 200) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            _touch()
+            try:
+                if parsed.path == "/":
+                    body = render_app_html().encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif parsed.path in ("/assets/app.css", "/assets/app.js"):
+                    asset_name = "app.css" if parsed.path.endswith(".css") else "app.js"
+                    mime = "text/css; charset=utf-8" if asset_name.endswith(".css") else "application/javascript; charset=utf-8"
+                    data = (UI_DIR / asset_name).read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif parsed.path == "/api/ping":
+                    upd = state.updates_status()
+                    self._send_json({
+                        "ok": True,
+                        "exp_ver": state.exports_version(),
+                        "has_updates": bool(upd.get("has_updates", False)),
+                        "update_count": int(upd.get("update_count", 0)),
+                    })
+                elif parsed.path.startswith("/flag/") and parsed.path.endswith(".svg"):
+                    code = parsed.path[len("/flag/") : -len(".svg")].upper()
+                    data = _get_flag_svg_bytes(code)
+                    if not data:
+                        self.send_error(404)
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif parsed.path == "/api/init":
+                    payload = state.status_payload(include_auto=True)
+                    payload["can_pin"] = server_ref.get("win") is not None
+                    payload["pinned"] = bool(server_ref.get("pinned", False))
+                    payload["setup"] = state.setup_payload()
+                    payload["updates"] = state.updates_status()
+                    self._send_json(payload)
+                elif parsed.path == "/api/updates":
+                    self._send_json(state.updates_status())
+                elif parsed.path == "/api/weighings":
+                    self._send_json(state.weighings_payload())
+                elif parsed.path == "/api/quick_filters":
+                    self._send_json({"quick_filters": state.list_quick_filters()})
+                elif parsed.path == "/api/setup":
+                    self._send_json(state.setup_payload())
+                elif parsed.path.startswith("/api/guide_slide/"):
+                    raw_idx = parsed.path[len("/api/guide_slide/"):].strip()
+                    if not raw_idx.isdigit() or not (1 <= int(raw_idx) <= 6):
+                        self._send_json({"error": "Invalid guide slide index"}, 404)
+                        return
+                    slide_path = SLIDES_DIR / f"{int(raw_idx)}.png"
+                    if not slide_path.is_file():
+                        self._send_json({"error": "Guide slide not found"}, 404)
+                        return
+                    data = slide_path.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif parsed.path.startswith("/api/face/"):
+                    raw_uid = parsed.path[len("/api/face/"):].strip()
+                    if not raw_uid.isdigit():
+                        self.send_error(404)
+                        return
+                    face_path = state.resolve_face(int(raw_uid))
+                    if face_path is None or not face_path.is_file():
+                        self.send_error(404)
+                        return
+                    data = face_path.read_bytes()
+                    mime = FACE_MIME.get(face_path.suffix.lower(), "application/octet-stream")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif parsed.path == "/api/saves":
+                    self._send_json(state.saves_payload())
+                elif parsed.path == "/api/exports":
+                    self._send_json(state.exports_payload())
+                elif parsed.path == "/api/exports/watch":
+                    qs = parse_qs(parsed.query)
+                    since_ver = int(qs.get("since", ["0"])[0])
+                    self._send_json(state.wait_exports_change(since_ver, timeout=25.0))
+                elif parsed.path == "/api/player":
+                    qs = parse_qs(parsed.query)
+                    uid = int(qs["uid"][0])
+                    view = qs.get("view", [""])[0]
+                    detail = state.player_detail(uid, drawer=view if view in ("drawer", "raw") else "")
+                    if detail is None:
+                        self._send_json({"error": f"Player {uid} not found"}, 404)
+                    else:
+                        self._send_json(detail)
+                else:
+                    self._send_json({"error": "Not found"}, 404)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 500)
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/tab_closing":
+                try:
+                    final_view = self._read_json()
+                    if final_view:
+                        state.remember_view(final_view)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 500)
+                    return
+                with activity_lock:
+                    activity["closing_at"] = time.monotonic()
+                self._send_json({"ok": True})
+                return
+            _begin_busy()
+            try:
+                payload = self._read_json()
+                if parsed.path == "/api/query":
+                    self._send_json(state.query(payload))
+                elif parsed.path == "/api/view":
+                    state.remember_view(payload)
+                    self._send_json({"ok": True})
+                elif parsed.path == "/api/config":
+                    self._send_json(state.update_config(payload))
+                elif parsed.path == "/api/weighings/export":
+                    try:
+                        res = state.export_weighing_preset(
+                            payload.get("name", ""),
+                            payload,
+                            overwrite=bool(payload.get("overwrite", True)),
+                        )
+                    except (ValueError, OSError) as exc:
+                        self._send_json({"error": str(exc)}, 400)
+                    else:
+                        self._send_json(res, 200 if res.get("ok") else 409)
+                elif parsed.path == "/api/weighings/import":
+                    try:
+                        res = state.import_weighing_preset(
+                            str(payload.get("name") or ""),
+                            raw_data=payload.get("data") if isinstance(payload.get("data"), dict) else None,
+                            save_copy_as=str(payload.get("save_copy_as") or ""),
+                            persist=bool(payload.get("persist", True)),
+                            profile=payload.get("profile"),
+                        )
+                    except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+                        self._send_json({"error": str(exc)}, 400)
+                    else:
+                        self._send_json(res)
+                elif parsed.path == "/api/weighings/delete":
+                    try:
+                        res = state.delete_weighing_preset(str(payload.get("name") or ""))
+                    except (ValueError, OSError) as exc:
+                        self._send_json({"error": str(exc)}, 400)
+                    else:
+                        self._send_json(res)
+                elif parsed.path == "/api/quick_filters/save":
+                    try:
+                        res = state.save_quick_filter(
+                            str(payload.get("name") or ""),
+                            payload.get("data") if isinstance(payload.get("data"), dict) else {},
+                            overwrite=bool(payload.get("overwrite", True)),
+                        )
+                    except (ValueError, OSError) as exc:
+                        self._send_json({"error": str(exc)}, 400)
+                    else:
+                        self._send_json(res, 200 if res.get("ok") else 409)
+                elif parsed.path == "/api/quick_filters/load":
+                    try:
+                        res = state.load_quick_filter(str(payload.get("name") or ""))
+                    except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+                        self._send_json({"error": str(exc)}, 400)
+                    else:
+                        self._send_json(res)
+                elif parsed.path == "/api/quick_filters/rename":
+                    try:
+                        res = state.rename_quick_filter(
+                            str(payload.get("old_name") or ""),
+                            str(payload.get("new_name") or ""),
+                            overwrite=bool(payload.get("overwrite", False)),
+                        )
+                    except (ValueError, FileNotFoundError, OSError) as exc:
+                        self._send_json({"error": str(exc)}, 400)
+                    else:
+                        self._send_json(res, 200 if res.get("ok") else 409)
+                elif parsed.path == "/api/quick_filters/delete":
+                    try:
+                        res = state.delete_quick_filter(str(payload.get("name") or ""))
+                    except (ValueError, OSError) as exc:
+                        self._send_json({"error": str(exc)}, 400)
+                    else:
+                        self._send_json(res)
+                elif parsed.path == "/api/setup/save":
+                    self._send_json(state.save_setup_config(payload))
+                elif parsed.path == "/api/updates/check":
+                    self._send_json(state.check_updates_now())
+                elif parsed.path == "/api/updates/upgrade_libs":
+                    pkgs = payload.get("packages")
+                    if not isinstance(pkgs, list):
+                        self._send_json({"error": "Expected packages list."}, 400)
+                    else:
+                        try:
+                            res = state.upgrade_libraries(pkgs)
+                        except ValueError as exc:
+                            self._send_json({"error": str(exc)}, 400)
+                        except Exception as exc:
+                            self._send_json({"error": str(exc)}, 500)
+                        else:
+                            self._send_json(res)
+                elif parsed.path == "/api/setup/browse_dir":
+                    kind = str(payload.get("kind") or "games_dir")
+                    titles = {
+                        "games_dir": "Select Football Manager 27 Saves Folder (games)",
+                        "fm_game_dir": "Select Football Manager 27 Install Folder",
+                        "exports_dir": "Select CSV Exports Folder",
+                        "facepack_dir": "Select Optional Player Facepack Folder",
+                    }
+                    initial = str(payload.get("initial_dir") or "").strip()
+                    chosen = pick_folder(titles.get(kind, "Select Folder"), initial)
+                    self._send_json({"path": chosen})
+                elif parsed.path == "/api/setup/write_bepinex_cfg":
+                    try:
+                        res = state.write_bepinex_config(payload)
+                    except (ValueError, OSError) as exc:
+                        self._send_json({"error": str(exc)}, 400)
+                    else:
+                        self._send_json(res)
+                elif parsed.path == "/api/setup/install_view":
+                    try:
+                        cfg_for_view = dict(state.config)
+                        if str(payload.get("games_dir") or "").strip():
+                            cfg_for_view["games_dir"] = str(payload["games_dir"]).strip()
+                        dst = install_uid_view(cfg_for_view)
+                    except (ValueError, OSError) as exc:
+                        self._send_json({"error": str(exc)}, 400)
+                    else:
+                        self._send_json({"ok": True, "installed_path": str(dst), "setup": state.setup_payload()})
+                elif parsed.path == "/api/setup/open_folder":
+                    target = str(payload.get("target") or "exports")
+                    if target == "guide":
+                        folder = GUIDE_DIR
+                    elif target == "views":
+                        VIEWS_DIR.mkdir(parents=True, exist_ok=True)
+                        folder = VIEWS_DIR
+                    elif target == "weighings":
+                        EXPORTED_WEIGHINGS_DIR.mkdir(parents=True, exist_ok=True)
+                        folder = EXPORTED_WEIGHINGS_DIR
+                    elif target == "games":
+                        folder = resolve_games_dir(state.config)
+                    elif target == "fm_game":
+                        raw = str(payload.get("path") or state.config.get("fm_game_dir") or "").strip()
+                        if not raw:
+                            self._send_json({"error": "No FM27 game folder configured yet."}, 400)
+                            return
+                        folder = resolve_app_path(raw)
+                    else:
+                        folder = resolve_exports_dir(state.config)
+                    try:
+                        open_folder_in_os(folder)
+                    except Exception as exc:
+                        self._send_json({"error": str(exc)}, 500)
+                    else:
+                        self._send_json({"ok": True, "path": str(folder)})
+                elif parsed.path == "/api/load_save":
+                    p_str = str(payload.get("path") or "").strip()
+                    if p_str:
+                        state.load_save(Path(p_str), include_stats=bool(payload.get("include_stats", True)))
+                    else:
+                        state.unload_save()
+                    self._send_json(state.status_payload())
+                elif parsed.path == "/api/set_export":
+                    if isinstance(payload.get("paths"), list):
+                        self._send_json(state.set_export_paths(payload["paths"]))
+                    else:
+                        self._send_json(state.set_export_path(payload.get("path")))
+                elif parsed.path == "/api/delete_export_csv":
+                    if self.headers.get_content_type() != "application/json":
+                        self._send_json({"error": "Expected a JSON request."}, 415)
+                    else:
+                        try:
+                            result = state.delete_export_csv(payload.get("path", ""))
+                        except (ValueError, OSError) as exc:
+                            self._send_json({"error": str(exc)}, 409)
+                        else:
+                            self._send_json(result)
+                elif parsed.path == "/api/upload_export":
+                    if isinstance(payload.get("files"), list):
+                        items = [(str(f["filename"]), str(f["text"])) for f in payload["files"] if isinstance(f, dict)]
+                        self._send_json(state.set_export_uploads(items))
+                    else:
+                        self._send_json(state.set_export_upload(payload["filename"], payload["text"]))
+                elif parsed.path == "/api/verify":
+                    self._send_json(run_parity_tests())
+                elif parsed.path == "/api/export_csv":
+                    all_roles = bool(payload.get("all_roles", False))
+                    payload.pop("columns", None)  # The CSV has its own fixed column set.
+                    res = state.query(payload, full_roles=all_roles)
+                    out_csv = LOGIC_DIR / "out" / "players.csv"
+                    currency = str(payload.get("currency", state.config.get("currency", "EUR")))
+                    eur_rate = float(state.config.get("eur_per_gbp", core_analyze.EUR_PER_GBP))
+                    extra_roles = [str(r).strip() for r in (payload.get("roles") or []) if str(r).strip()] if isinstance(payload.get("roles"), list) else []
+                    core_analyze.write_csv(res["rows"], out_csv, all_roles, state.engine, currency, eur_rate, extra_roles)
+                    data = out_csv.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif parsed.path == "/api/pin":
+                    win = server_ref.get("win")
+                    if win is None:
+                        self._send_json({"error": "Pin window is only available in desktop window mode."}, 409)
+                    else:
+                        pinned = bool(payload.get("pinned", not server_ref.get("pinned", False)))
+                        actual = _apply_window_on_top(win, pinned)
+                        server_ref["pinned"] = actual
+                        self._send_json({"ok": True, "can_pin": True, "pinned": actual})
+                elif parsed.path == "/api/zoom":
+                    win = server_ref.get("win")
+                    if win is None:
+                        self._send_json({"error": "Native zoom is only available in desktop window mode."}, 409)
+                    else:
+                        zoom_pct = _apply_window_zoom(win, server_ref, payload.get("zoom", 100))
+                        self._send_json({"ok": True, "zoom": zoom_pct})
+                elif parsed.path == "/api/shutdown":
+                    state.stop_watches()
+                    self._send_json({"ok": True})
+                    def _stop() -> None:
+                        win = server_ref.get("win")
+                        server_ref["srv"].shutdown()
+                        if win is not None:
+                            try:
+                                win.destroy()
+                            except Exception:
+                                pass
+                    threading.Thread(target=_stop, daemon=True).start()
+                elif parsed.path == "/api/profiles/save":
+                    res = state.save_profile(
+                        payload.get("name", ""),
+                        payload.get("data", {}),
+                        overwrite=bool(payload.get("overwrite", False)),
+                    )
+                    self._send_json(res, 200 if res.get("ok") else 409)
+                elif parsed.path == "/api/profiles/load":
+                    self._send_json(state.load_profile(payload.get("name", "")))
+                elif parsed.path == "/api/profiles/rename":
+                    res = state.rename_profile(
+                        payload.get("old_name", ""),
+                        payload.get("new_name", ""),
+                        overwrite=bool(payload.get("overwrite", False)),
+                    )
+                    self._send_json(res, 200 if res.get("ok") else 409)
+                elif parsed.path == "/api/profiles/delete":
+                    self._send_json(state.delete_profile(payload.get("name", "")))
+                elif parsed.path == "/api/profiles/set_default":
+                    self._send_json(state.set_default_profile(payload.get("name")))
+                else:
+                    self._send_json({"error": "Not found"}, 404)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 500)
+            finally:
+                _end_busy()
+
+    return Handler
+
+
+def _start_auto_exit_watchdog(server_ref: dict[str, Any]) -> threading.Event:
+    stop_evt = threading.Event()
+    activity_lock = server_ref["lock"]
+    activity = server_ref["activity"]
+    started_at = time.monotonic()
+
+    def _watch() -> None:
+        while not stop_evt.wait(0.5):
+            now = time.monotonic()
+            should_stop = False
+            with activity_lock:
+                if activity["busy"] > 0:
+                    continue
+                if activity["closing_at"] is not None and (now - activity["closing_at"]) >= 3.5:
+                    should_stop = True
+                elif activity["connected"] and (now - activity["last_seen"]) >= 25.0:
+                    should_stop = True
+                elif (not activity["connected"]) and (now - started_at) >= 60.0:
+                    should_stop = True
+            if should_stop:
+                server_ref["srv"].shutdown()
+                return
+
+    threading.Thread(target=_watch, daemon=True).start()
+    return stop_evt
+
+
+def _clamp_zoom(val: Any) -> int:
+    try:
+        return max(25, min(300, int(round(float(val)))))
+    except (TypeError, ValueError):
+        return 100
+
+
+def _invoke_on_window(win: Any, fn: Callable[[Any], None]) -> bool:
+    """Run fn(form) on the WinForms UI thread when pywebview BrowserView exists."""
+    gui = getattr(win, "gui", None)
+    uid = getattr(win, "uid", None)
+    if gui is None or not uid or not hasattr(gui, "BrowserView"):
+        return False
+    form = gui.BrowserView.instances.get(uid)
+    if form is None:
+        return False
+    if getattr(form, "InvokeRequired", False):
+        from System import Func, Type
+
+        form.Invoke(Func[Type](lambda: fn(form)))
+    else:
+        fn(form)
+    return True
+
+
+def _apply_window_on_top(win: Any, pinned: bool) -> bool:
+    """Marshal pywebview on_top changes onto the WinForms UI thread when needed."""
+    def _set(_form: Any) -> None:
+        win.on_top = pinned
+
+    if not _invoke_on_window(win, _set):
+        win.on_top = pinned
+    return bool(win.on_top)
+
+
+def _prune_zoom_echoes(server_ref: dict[str, Any], now: float) -> list[tuple[int, float]]:
+    echoes = [item for item in server_ref.get("_zoom_echoes", ()) if item[1] >= now]
+    server_ref["_zoom_echoes"] = echoes
+    return echoes
+
+
+def _apply_window_zoom(win: Any, server_ref: dict[str, Any], zoom_pct: Any) -> int:
+    """Apply WebView2 ZoomFactor (%) cleanly on the WinForms UI thread."""
+    clamped = _clamp_zoom(zoom_pct)
+    factor = clamped / 100.0
+    server_ref["zoom_pct"] = clamped
+
+    def _set(form: Any) -> None:
+        wv = getattr(form, "webview", None)
+        if wv is not None:
+            echoes = _prune_zoom_echoes(server_ref, time.monotonic())
+            echoes.append((clamped, time.monotonic() + 0.5))
+            wv.ZoomFactor = factor
+
+    _invoke_on_window(win, _set)
+    return clamped
+
+
+def _apply_webview2_low_memory(wv: Any) -> None:
+    """Switch Edge WebView2 into Microsoft's built-in Low memory target level & disable unused Edge services."""
+    try:
+        cwv = getattr(wv, "CoreWebView2", None)
+        if cwv is None:
+            return
+        from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel
+
+        if hasattr(cwv, "MemoryUsageTargetLevel"):
+            cwv.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low
+        settings = getattr(cwv, "Settings", None)
+        if settings is not None:
+            for prop in (
+                "IsGeneralAutofillEnabled",
+                "IsPasswordAutosaveEnabled",
+                "IsPinchZoomEnabled",
+                "IsReputationCheckingRequired",
+            ):
+                if hasattr(settings, prop):
+                    try:
+                        setattr(settings, prop, False)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+
+def _attach_zoom_listener(win: Any, server_ref: dict[str, Any]) -> None:
+    """Sync native Ctrl+Wheel / Ctrl+± WebView2 zoom and enable WebView2 Low-Memory mode on WinForms UI thread."""
+    def _bind(form: Any) -> None:
+        wv = getattr(form, "webview", None)
+        if wv is None:
+            return
+        _apply_webview2_low_memory(wv)
+        if hasattr(wv, "CoreWebView2InitializationCompleted"):
+            try:
+                wv.CoreWebView2InitializationCompleted += lambda _s, _a: _apply_webview2_low_memory(wv)
+            except Exception:
+                pass
+        if hasattr(form, "Deactivate"):
+            try:
+                def _on_deactivate(_sender: Any, _args: Any) -> None:
+                    _apply_webview2_low_memory(wv)
+                    threading.Thread(target=_trim_working_set, daemon=True).start()
+
+                form.Deactivate += _on_deactivate
+            except Exception:
+                pass
+        if not hasattr(wv, "ZoomFactorChanged"):
+            return
+        init_pct = _clamp_zoom(server_ref.get("zoom_pct", 100))
+        if init_pct != 100:
+            _prune_zoom_echoes(server_ref, time.monotonic()).append((init_pct, time.monotonic() + 0.5))
+            wv.ZoomFactor = init_pct / 100.0
+
+        def _on_zoom_changed(sender: Any, _args: Any) -> None:
+            try:
+                pct = _clamp_zoom(round(float(sender.ZoomFactor) * 100))
+            except Exception:
+                return
+            echoes = _prune_zoom_echoes(server_ref, time.monotonic())
+            for idx, (epct, _) in enumerate(echoes):
+                if epct == pct:
+                    server_ref["_zoom_echoes"] = echoes[idx + 1 :]
+                    return
+            if pct == server_ref.get("zoom_pct"):
+                return
+            server_ref["zoom_pct"] = pct
+
+            def _push() -> None:
+                try:
+                    win.evaluate_js(f"window.__syncNativeZoom && window.__syncNativeZoom({pct})")
+                except Exception:
+                    pass
+
+            threading.Thread(target=_push, daemon=True).start()
+
+        wv.ZoomFactorChanged += _on_zoom_changed
+
+    _invoke_on_window(win, _bind)
+
+
+def _run_desktop_window(
+    state: AnalyzerState,
+    srv: _DaemonThreadingServer,
+    server_ref: dict[str, Any],
+    url: str,
+) -> bool:
+    """Open the UI in a pywebview window; return False if pywebview fails before showing."""
+    if os.name == "nt":
+        os.environ.setdefault(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--disable-extensions --disable-component-update --disable-background-networking "
+            "--disable-sync --disable-gpu-shader-disk-cache --renderer-process-limit=1 "
+            "--js-flags=--max-old-space-size=128",
+        )
+    try:
+        import webview
+    except ImportError:
+        return False
+
+    opened = threading.Event()
+    try:
+        webview.settings["ALLOW_DOWNLOADS"] = True
+        win = webview.create_window(
+            "FMPYTHONSCOUT",
+            url=url,
+            width=1400,
+            height=860,
+            min_size=(840, 560),
+            background_color="#040608",
+            text_select=True,
+            zoomable=True,
+        )
+    except Exception:
+        return False
+    if win is None:
+        return False
+
+    server_ref["win"] = win
+    server_ref["pinned"] = False
+    server_ref["zoom_pct"] = _clamp_zoom((state.active_view or {}).get("zoom", 100))
+
+    def _on_shown() -> None:
+        opened.set()
+        _attach_zoom_listener(win, server_ref)
+
+    if hasattr(win, "events") and hasattr(win.events, "shown"):
+        win.events.shown += _on_shown
+
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    server_ref["srv_thread"] = srv_thread
+    srv_thread.start()
+    gui = "edgechromium" if os.name == "nt" else None
+    keep_serving = False
+    try:
+        webview.start(gui=gui, private_mode=True)
+    except Exception:
+        if not opened.is_set():
+            keep_serving = True
+            return False
+        raise
+    finally:
+        server_ref.pop("win", None)
+        if not keep_serving:
+            state.stop_watches()
+            srv.shutdown()
+            srv_thread.join(timeout=2.0)
+            server_ref.pop("srv_thread", None)
+    return True
+
+
+def _run_qt_desktop(state: AnalyzerState) -> bool:
+    """Launch the native PySide6 desktop window directly against AnalyzerState (no browser / no WebView2)."""
+    try:
+        from qt_ui import run_qt_app
+    except ImportError:
+        return False
+    run_qt_app(state)
+    return True
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="FM27 Self-Contained Analyzer UI")
+    parser.add_argument("--save", help="Optional .fm save file override")
+    parser.add_argument("--port", type=int, default=0, help="Local port (0 = auto free port)")
+    parser.add_argument("--no-browser", action="store_true", help="Run headless HTTP server without opening any UI window")
+    parser.add_argument("--foreground", action="store_true", help="Run attached to terminal without auto-exit")
+    parser.add_argument("--auto-exit", action="store_true", help="Close cleanly when the desktop window exits")
+    args = parser.parse_args(argv)
+
+    if args.save and not args.auto_exit:
+        print("Loading FM27 save into memory...")
+    state = AnalyzerState(save_override=args.save)
+    state.start_export_watcher()
+    state.start_startup_update_check()
+
+    if not args.no_browser:
+        try:
+            if _run_qt_desktop(state):
+                return 0
+            print(
+                "[FMPYTHONSCOUT] Native PySide6 desktop UI is not installed in logic/.venv. "
+                "Run app.py to install required libraries (PySide6-Essentials, fmsave).",
+                file=sys.stderr,
+            )
+            return 1
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            state.stop_watches()
+            state.close()
+
+    server_ref: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "activity": {
+            "connected": False,
+            "last_seen": time.monotonic(),
+            "closing_at": None,
+            "busy": 0,
+        },
+    }
+    srv = _DaemonThreadingServer(("127.0.0.1", args.port), make_handler(state, server_ref))
+    server_ref["srv"] = srv
+    actual_port = srv.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/"
+    if not args.auto_exit:
+        loaded_msg = f"{state._player_count:,} players loaded" if state.save_path else "no save loaded yet"
+        print(f"UI ready at {url} ({loaded_msg}).")
+
+    watchdog_stop: threading.Event | None = None
+    try:
+        if args.auto_exit and not args.foreground:
+            watchdog_stop = _start_auto_exit_watchdog(server_ref)
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if watchdog_stop is not None:
+            watchdog_stop.set()
+        srv.server_close()
+        state.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

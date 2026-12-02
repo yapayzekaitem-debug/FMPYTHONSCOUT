@@ -1,0 +1,32 @@
+# Python & virtual environment
+__pycache__/
+*.py[cod]
+*$py.class
+logic/.venv/
+
+# User-specific runtime data, caches, exports & personal configs
+logic/config.json
+logic/.update_meta.json
+logic/save.db
+logic/save.db-wal
+logic/save.db-shm
+logic/exports/*.csv
+logic/exports/*.html
+logic/exports/*.htm
+logic/exports/*.txt
+logic/out/
+logic/profiles/*.json
+logic/quick_filters/*.json
+exported_weighings/*.json
+
+# Release archives & temporary / OS files
+*.rar
+*.zip
+*.upd_tmp
+*.tmp
+*.bak
+*.log
+*.etl
+.DS_Store
+Thumbs.db
+

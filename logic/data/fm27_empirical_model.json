@@ -1,0 +1,2324 @@
+{
+  "version": "fm27_empirical_2026_11_28",
+  "sources": [
+    "harvestgreen22 ver4 (256,500 matches, 2026-11-22)",
+    "caiograco Fm-Match-Lab Studies 12, 13b, 27, 28, 30 (+ post-1494 Strength retest)",
+    "Purity 200k outfield + 200k GK + 484k composite",
+    "Randy Olson 98,202-player longitudinal consistency study"
+  ],
+  "hidden_empirical_attrs": [
+    "Pressure",
+    "Consistency",
+    "Important Matches",
+    "Professionalism",
+    "Sportsmanship"
+  ],
+  "interpolated_strata": [
+    "CM",
+    "WM",
+    "CM_AM",
+    "WM_W"
+  ],
+  "outfield_curves": {
+    "Pace": [
+      0.0,
+      0.055322,
+      0.110643,
+      0.165965,
+      0.222235,
+      0.278506,
+      0.334776,
+      0.391047,
+      0.453592,
+      0.516136,
+      0.578681,
+      0.641227,
+      0.700343,
+      0.748734,
+      0.797123,
+      0.845513,
+      0.884135,
+      0.922756,
+      0.961378,
+      1.0
+    ],
+    "Acceleration": [
+      0.0,
+      0.051438,
+      0.102878,
+      0.154316,
+      0.21052,
+      0.266724,
+      0.322929,
+      0.379133,
+      0.439206,
+      0.499279,
+      0.559352,
+      0.610266,
+      0.659146,
+      0.708027,
+      0.756908,
+      0.805788,
+      0.854341,
+      0.902894,
+      0.951447,
+      1.0
+    ],
+    "Stamina": [
+      0.0,
+      0.069353,
+      0.138707,
+      0.20806,
+      0.259102,
+      0.310143,
+      0.361184,
+      0.412225,
+      0.448473,
+      0.484721,
+      0.520969,
+      0.557217,
+      0.640281,
+      0.723344,
+      0.806407,
+      0.88947,
+      0.917103,
+      0.944735,
+      0.972368,
+      1.0
+    ],
+    "Jumping Reach": [
+      0.0,
+      0.016862,
+      0.033723,
+      0.050585,
+      0.080642,
+      0.1107,
+      0.140758,
+      0.170815,
+      0.221314,
+      0.283766,
+      0.347545,
+      0.41265,
+      0.476217,
+      0.541112,
+      0.607332,
+      0.674879,
+      0.754169,
+      0.834787,
+      0.91673,
+      1.0
+    ],
+    "Anticipation": [
+      0.0,
+      0.045533,
+      0.091067,
+      0.1366,
+      0.218644,
+      0.300689,
+      0.382733,
+      0.464778,
+      0.496349,
+      0.527921,
+      0.559493,
+      0.591065,
+      0.65743,
+      0.723795,
+      0.79016,
+      0.856525,
+      0.892394,
+      0.928263,
+      0.964131,
+      1.0
+    ],
+    "Pressure": [
+      0.0,
+      0.181387,
+      0.362774,
+      0.54416,
+      0.572651,
+      0.601141,
+      0.629631,
+      0.658122,
+      0.688748,
+      0.719375,
+      0.750001,
+      0.780628,
+      0.833335,
+      0.886041,
+      0.938748,
+      0.991455,
+      0.993591,
+      0.995727,
+      0.997864,
+      1.0
+    ],
+    "Strength": [
+      0.0,
+      0.019618,
+      0.039237,
+      0.058855,
+      0.159444,
+      0.260033,
+      0.360622,
+      0.461211,
+      0.497594,
+      0.533977,
+      0.57036,
+      0.606743,
+      0.705057,
+      0.803371,
+      0.901686,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Concentration": [
+      0.0,
+      0.029574,
+      0.059147,
+      0.088721,
+      0.140684,
+      0.192647,
+      0.24461,
+      0.296573,
+      0.354876,
+      0.413178,
+      0.471481,
+      0.529783,
+      0.58555,
+      0.641317,
+      0.697083,
+      0.75285,
+      0.814637,
+      0.876425,
+      0.938212,
+      1.0
+    ],
+    "Dribbling": [
+      0.0,
+      0.079088,
+      0.158177,
+      0.237265,
+      0.29061,
+      0.343955,
+      0.397299,
+      0.450644,
+      0.477315,
+      0.503986,
+      0.530657,
+      0.557328,
+      0.66322,
+      0.769112,
+      0.875004,
+      0.980896,
+      0.985672,
+      0.990448,
+      0.995224,
+      1.0
+    ],
+    "Finishing": [
+      0.0,
+      0.032236,
+      0.064472,
+      0.096709,
+      0.114046,
+      0.131383,
+      0.14872,
+      0.166057,
+      0.228556,
+      0.291056,
+      0.353555,
+      0.416054,
+      0.500908,
+      0.585762,
+      0.670616,
+      0.75547,
+      0.816603,
+      0.877735,
+      0.938868,
+      1.0
+    ],
+    "Balance": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.084712,
+      0.169423,
+      0.254135,
+      0.338847,
+      0.389259,
+      0.439672,
+      0.490085,
+      0.540497,
+      0.588844,
+      0.637191,
+      0.685537,
+      0.733884,
+      0.800413,
+      0.866942,
+      0.933471,
+      1.0
+    ],
+    "Work Rate": [
+      0.0,
+      0.27,
+      0.54,
+      0.81,
+      0.86,
+      0.91,
+      0.95,
+      0.98,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Agility": [
+      0.0,
+      0.049677,
+      0.099355,
+      0.149032,
+      0.289054,
+      0.429076,
+      0.569098,
+      0.709121,
+      0.740973,
+      0.772826,
+      0.804679,
+      0.836531,
+      0.871989,
+      0.907447,
+      0.942904,
+      0.978362,
+      0.983772,
+      0.989181,
+      0.994591,
+      1.0
+    ],
+    "Consistency": [
+      0.0,
+      0.026316,
+      0.052632,
+      0.078947,
+      0.166122,
+      0.253297,
+      0.340472,
+      0.427647,
+      0.453962,
+      0.480278,
+      0.506594,
+      0.53291,
+      0.596611,
+      0.660313,
+      0.724014,
+      0.787715,
+      0.840787,
+      0.893858,
+      0.946929,
+      1.0
+    ],
+    "Vision": [
+      0.0,
+      0.148811,
+      0.297621,
+      0.446432,
+      0.455998,
+      0.465564,
+      0.475131,
+      0.484697,
+      0.51276,
+      0.540822,
+      0.568884,
+      0.596946,
+      0.603961,
+      0.610975,
+      0.61799,
+      0.625004,
+      0.718753,
+      0.812502,
+      0.906251,
+      1.0
+    ],
+    "Long Shots": [
+      0.0,
+      0.067016,
+      0.134032,
+      0.201048,
+      0.201048,
+      0.201048,
+      0.201048,
+      0.201048,
+      0.312013,
+      0.422978,
+      0.533943,
+      0.644908,
+      0.720626,
+      0.796344,
+      0.872062,
+      0.94778,
+      0.960835,
+      0.97389,
+      0.986945,
+      1.0
+    ],
+    "Determination": [
+      0.0,
+      0.103664,
+      0.207328,
+      0.310992,
+      0.36662,
+      0.422247,
+      0.477875,
+      0.533503,
+      0.573049,
+      0.612594,
+      0.65214,
+      0.691686,
+      0.768764,
+      0.845843,
+      0.922921,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Weak Foot": [
+      0.0,
+      0.015503,
+      0.031006,
+      0.046508,
+      0.154065,
+      0.261622,
+      0.369179,
+      0.476736,
+      0.607552,
+      0.738368,
+      0.869184,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Decisions": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.16276,
+      0.32552,
+      0.48828,
+      0.651039,
+      0.651039,
+      0.651039,
+      0.651039,
+      0.651039,
+      0.651044,
+      0.651048,
+      0.651053,
+      0.651057,
+      0.738293,
+      0.825529,
+      0.912764,
+      1.0
+    ],
+    "Composure": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.146032,
+      0.292063,
+      0.438095,
+      0.584127,
+      0.6,
+      0.615873,
+      0.631746,
+      0.64762,
+      0.71032,
+      0.77302,
+      0.83572,
+      0.89842,
+      0.923815,
+      0.94921,
+      0.974605,
+      1.0
+    ],
+    "Heading": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.216198,
+      0.432396,
+      0.648593,
+      0.864791,
+      0.864791,
+      0.864791,
+      0.864791,
+      0.864791,
+      0.898593,
+      0.932396,
+      0.966198,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Marking": [
+      0.0,
+      0.240193,
+      0.480386,
+      0.720579,
+      0.720579,
+      0.720579,
+      0.720579,
+      0.720579,
+      0.721803,
+      0.723027,
+      0.724251,
+      0.725474,
+      0.764685,
+      0.803896,
+      0.843107,
+      0.882317,
+      0.911738,
+      0.941159,
+      0.970579,
+      1.0
+    ],
+    "Important Matches": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.196584,
+      0.393167,
+      0.589751,
+      0.786334,
+      0.786334,
+      0.786334,
+      0.786334,
+      0.786334,
+      0.839751,
+      0.893167,
+      0.946584,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Bravery": [
+      0.0,
+      0.054473,
+      0.108947,
+      0.16342,
+      0.16342,
+      0.16342,
+      0.16342,
+      0.16342,
+      0.16342,
+      0.16342,
+      0.16342,
+      0.16342,
+      0.372565,
+      0.58171,
+      0.790855,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Positioning": [
+      0.0,
+      0.078442,
+      0.156884,
+      0.235326,
+      0.410155,
+      0.584984,
+      0.759813,
+      0.934642,
+      0.934642,
+      0.934642,
+      0.934642,
+      0.934642,
+      0.950981,
+      0.967321,
+      0.98366,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Passing": [
+      0.0,
+      0.189307,
+      0.378615,
+      0.567922,
+      0.617294,
+      0.666667,
+      0.716039,
+      0.765411,
+      0.812743,
+      0.860074,
+      0.907406,
+      0.954737,
+      0.966053,
+      0.977369,
+      0.988684,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Tackling": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.25,
+      0.5,
+      0.75,
+      1.0
+    ],
+    "Aggression": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.25,
+      0.5,
+      0.75,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Technique": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.25,
+      0.5,
+      0.75,
+      1.0
+    ],
+    "Teamwork": [
+      0.0,
+      0.333333,
+      0.666667,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "First Touch": [
+      0.0,
+      0.16181,
+      0.32362,
+      0.48543,
+      0.48543,
+      0.48543,
+      0.48543,
+      0.48543,
+      0.48543,
+      0.48543,
+      0.48543,
+      0.48543,
+      0.614073,
+      0.742715,
+      0.871358,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Crossing": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.25,
+      0.5,
+      0.75,
+      1.0
+    ],
+    "Off the Ball": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Flair": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Professionalism": [
+      0.0,
+      0.186265,
+      0.355835,
+      0.508141,
+      0.642502,
+      0.758075,
+      0.85377,
+      0.928075,
+      0.978617,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Sportsmanship": [
+      0.0,
+      0.186265,
+      0.355835,
+      0.508141,
+      0.642502,
+      0.758075,
+      0.85377,
+      0.928075,
+      0.978617,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ]
+  },
+  "gk_curves": {
+    "Agility": [
+      0.0,
+      0.161129,
+      0.247635,
+      0.318411,
+      0.380584,
+      0.437053,
+      0.489358,
+      0.538435,
+      0.584909,
+      0.629221,
+      0.671696,
+      0.712584,
+      0.752082,
+      0.790347,
+      0.827508,
+      0.863673,
+      0.898933,
+      0.933364,
+      0.967034,
+      1.0
+    ],
+    "Reflexes": [
+      0.0,
+      0.161129,
+      0.247635,
+      0.318411,
+      0.380584,
+      0.437053,
+      0.489358,
+      0.538435,
+      0.584909,
+      0.629221,
+      0.671696,
+      0.712584,
+      0.752082,
+      0.790347,
+      0.827508,
+      0.863673,
+      0.898933,
+      0.933364,
+      0.967034,
+      1.0
+    ],
+    "Aerial Reach": [
+      0.0,
+      0.04,
+      0.08,
+      0.12,
+      0.165,
+      0.21,
+      0.255,
+      0.3,
+      0.36,
+      0.42,
+      0.48,
+      0.54,
+      0.62,
+      0.7,
+      0.78,
+      0.86,
+      0.895,
+      0.93,
+      0.965,
+      1.0
+    ],
+    "Acceleration": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Concentration": [
+      0.0,
+      0.053333,
+      0.106667,
+      0.16,
+      0.225,
+      0.29,
+      0.355,
+      0.42,
+      0.495,
+      0.57,
+      0.645,
+      0.72,
+      0.76,
+      0.8,
+      0.84,
+      0.88,
+      0.91,
+      0.94,
+      0.97,
+      1.0
+    ],
+    "Handling": [
+      0.0,
+      0.126667,
+      0.253333,
+      0.38,
+      0.465,
+      0.55,
+      0.635,
+      0.72,
+      0.755,
+      0.79,
+      0.825,
+      0.86,
+      0.8825,
+      0.905,
+      0.9275,
+      0.95,
+      0.9625,
+      0.975,
+      0.9875,
+      1.0
+    ],
+    "Command of Area": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Anticipation": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Important Matches": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Consistency": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Pressure": [
+      0.0,
+      0.186265,
+      0.355835,
+      0.508141,
+      0.642502,
+      0.758075,
+      0.85377,
+      0.928075,
+      0.978617,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Professionalism": [
+      0.0,
+      0.186265,
+      0.355835,
+      0.508141,
+      0.642502,
+      0.758075,
+      0.85377,
+      0.928075,
+      0.978617,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Sportsmanship": [
+      0.0,
+      0.186265,
+      0.355835,
+      0.508141,
+      0.642502,
+      0.758075,
+      0.85377,
+      0.928075,
+      0.978617,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "Pace": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Jumping Reach": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Composure": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Decisions": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Vision": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "First Touch": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Determination": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ],
+    "Strength": [
+      0.0,
+      0.052632,
+      0.105263,
+      0.157895,
+      0.210526,
+      0.263158,
+      0.315789,
+      0.368421,
+      0.421053,
+      0.473684,
+      0.526316,
+      0.578947,
+      0.631579,
+      0.684211,
+      0.736842,
+      0.789474,
+      0.842105,
+      0.894737,
+      0.947368,
+      1.0
+    ]
+  },
+  "strata": {
+    "ST": {
+      "Pace": 100.0,
+      "Acceleration": 92.0,
+      "PacAccSynergy": 13.5,
+      "Jumping Reach": 79.0,
+      "Anticipation": 46.0,
+      "Stamina": 43.0,
+      "Finishing": 37.0,
+      "Balance": 32.0,
+      "Strength": 30.0,
+      "Concentration": 23.0,
+      "Dribbling": 20.0,
+      "Pressure": 16.0,
+      "Heading": 14.0,
+      "Consistency": 14.0,
+      "Agility": 10.0,
+      "Work Rate": 10.0,
+      "Professionalism": 8.0,
+      "Weak Foot": 7.0,
+      "Determination": 5.0,
+      "Sportsmanship": 4.0,
+      "Important Matches": 3.0,
+      "Composure": 3.0,
+      "Decisions": 2.0
+    },
+    "AM": {
+      "Pace": 100.0,
+      "Acceleration": 80.0,
+      "PacAccSynergy": 12.5,
+      "Jumping Reach": 50.0,
+      "Strength": 30.0,
+      "Stamina": 45.0,
+      "Anticipation": 36.0,
+      "Dribbling": 35.0,
+      "Finishing": 33.0,
+      "Concentration": 27.0,
+      "Long Shots": 22.0,
+      "Pressure": 20.0,
+      "Balance": 19.0,
+      "Heading": 14.0,
+      "Consistency": 14.0,
+      "Agility": 12.0,
+      "Work Rate": 10.0,
+      "Professionalism": 8.0,
+      "Weak Foot": 8.0,
+      "Determination": 8.0,
+      "Vision": 6.0,
+      "Sportsmanship": 4.0,
+      "Important Matches": 3.0,
+      "Composure": 3.0,
+      "Decisions": 2.0
+    },
+    "FB": {
+      "Pace": 100.0,
+      "Acceleration": 83.0,
+      "PacAccSynergy": 12.5,
+      "Stamina": 61.0,
+      "Dribbling": 41.0,
+      "Anticipation": 34.0,
+      "Jumping Reach": 33.0,
+      "Concentration": 30.0,
+      "Strength": 28.0,
+      "Balance": 19.0,
+      "Agility": 12.0,
+      "Consistency": 12.0,
+      "Pressure": 11.0,
+      "Work Rate": 11.0,
+      "Long Shots": 10.0,
+      "Professionalism": 8.0,
+      "Weak Foot": 7.0,
+      "Sportsmanship": 5.0,
+      "Finishing": 5.0,
+      "Determination": 4.0,
+      "Important Matches": 4.0,
+      "Vision": 3.0
+    },
+    "DM": {
+      "Acceleration": 100.0,
+      "Pace": 64.0,
+      "PacAccSynergy": 11.5,
+      "Stamina": 49.0,
+      "Jumping Reach": 38.0,
+      "Strength": 33.0,
+      "Agility": 24.0,
+      "Anticipation": 24.0,
+      "Concentration": 20.0,
+      "Dribbling": 20.0,
+      "Balance": 18.0,
+      "Work Rate": 12.0,
+      "Consistency": 12.0,
+      "Pressure": 11.0,
+      "Vision": 10.0,
+      "Professionalism": 8.0,
+      "Weak Foot": 6.0,
+      "Long Shots": 6.0,
+      "Sportsmanship": 5.0,
+      "Determination": 4.0,
+      "Important Matches": 3.0,
+      "Decisions": 2.0
+    },
+    "CB": {
+      "Jumping Reach": 100.0,
+      "Acceleration": 86.0,
+      "Pace": 62.0,
+      "PacAccSynergy": 10.5,
+      "Balance": 34.0,
+      "Stamina": 33.0,
+      "Anticipation": 30.0,
+      "Concentration": 20.0,
+      "Strength": 20.0,
+      "Heading": 12.0,
+      "Consistency": 12.0,
+      "Work Rate": 12.0,
+      "Pressure": 11.0,
+      "Agility": 10.0,
+      "Professionalism": 8.0,
+      "Sportsmanship": 5.0,
+      "Weak Foot": 4.0,
+      "Determination": 4.0,
+      "Important Matches": 4.0
+    },
+    "GK": {
+      "Agility": 100.0,
+      "Reflexes": 91.0,
+      "Aerial Reach": 30.0,
+      "Acceleration": 21.0,
+      "Concentration": 18.0,
+      "Handling": 11.0,
+      "Command of Area": 9.0,
+      "Anticipation": 9.0,
+      "Consistency": 10.0,
+      "Important Matches": 8.0,
+      "Pressure": 8.0,
+      "Professionalism": 6.0,
+      "Sportsmanship": 3.0
+    },
+    "CM": {
+      "Acceleration": 90.0,
+      "Agility": 18.0,
+      "Anticipation": 30.0,
+      "Balance": 18.5,
+      "Composure": 1.5,
+      "Concentration": 23.5,
+      "Consistency": 13.0,
+      "Decisions": 2.0,
+      "Determination": 6.0,
+      "Dribbling": 27.5,
+      "Finishing": 16.5,
+      "Heading": 7.0,
+      "Important Matches": 3.0,
+      "Jumping Reach": 44.0,
+      "Long Shots": 14.0,
+      "PacAccSynergy": 12.0,
+      "Pace": 82.0,
+      "Pressure": 15.5,
+      "Professionalism": 8.0,
+      "Sportsmanship": 4.5,
+      "Stamina": 47.0,
+      "Strength": 31.5,
+      "Vision": 8.0,
+      "Weak Foot": 7.0,
+      "Work Rate": 11.0
+    },
+    "WM": {
+      "Acceleration": 81.5,
+      "Agility": 12.0,
+      "Anticipation": 35.0,
+      "Balance": 19.0,
+      "Composure": 1.5,
+      "Concentration": 28.5,
+      "Consistency": 13.0,
+      "Decisions": 1.0,
+      "Determination": 6.0,
+      "Dribbling": 38.0,
+      "Finishing": 19.0,
+      "Heading": 7.0,
+      "Important Matches": 3.5,
+      "Jumping Reach": 41.5,
+      "Long Shots": 16.0,
+      "PacAccSynergy": 12.5,
+      "Pace": 100.0,
+      "Pressure": 15.5,
+      "Professionalism": 8.0,
+      "Sportsmanship": 4.5,
+      "Stamina": 53.0,
+      "Strength": 29.0,
+      "Vision": 4.5,
+      "Weak Foot": 7.5,
+      "Work Rate": 10.5
+    },
+    "WB": {
+      "Pace": 100.0,
+      "Acceleration": 83.0,
+      "PacAccSynergy": 12.5,
+      "Stamina": 61.0,
+      "Dribbling": 41.0,
+      "Anticipation": 34.0,
+      "Jumping Reach": 33.0,
+      "Concentration": 30.0,
+      "Strength": 28.0,
+      "Balance": 19.0,
+      "Agility": 12.0,
+      "Consistency": 12.0,
+      "Pressure": 11.0,
+      "Work Rate": 11.0,
+      "Long Shots": 10.0,
+      "Professionalism": 8.0,
+      "Weak Foot": 7.0,
+      "Sportsmanship": 5.0,
+      "Finishing": 5.0,
+      "Determination": 4.0,
+      "Important Matches": 4.0,
+      "Vision": 3.0
+    },
+    "W": {
+      "Pace": 100.0,
+      "Acceleration": 80.0,
+      "PacAccSynergy": 12.5,
+      "Jumping Reach": 50.0,
+      "Strength": 30.0,
+      "Stamina": 45.0,
+      "Anticipation": 36.0,
+      "Dribbling": 35.0,
+      "Finishing": 33.0,
+      "Concentration": 27.0,
+      "Long Shots": 22.0,
+      "Pressure": 20.0,
+      "Balance": 19.0,
+      "Heading": 14.0,
+      "Consistency": 14.0,
+      "Agility": 12.0,
+      "Work Rate": 10.0,
+      "Professionalism": 8.0,
+      "Weak Foot": 8.0,
+      "Determination": 8.0,
+      "Vision": 6.0,
+      "Sportsmanship": 4.0,
+      "Important Matches": 3.0,
+      "Composure": 3.0,
+      "Decisions": 2.0
+    },
+    "FB_WB": {
+      "Pace": 100.0,
+      "Acceleration": 83.0,
+      "PacAccSynergy": 12.5,
+      "Stamina": 61.0,
+      "Dribbling": 41.0,
+      "Anticipation": 34.0,
+      "Jumping Reach": 33.0,
+      "Concentration": 30.0,
+      "Strength": 28.0,
+      "Balance": 19.0,
+      "Agility": 12.0,
+      "Consistency": 12.0,
+      "Pressure": 11.0,
+      "Work Rate": 11.0,
+      "Long Shots": 10.0,
+      "Professionalism": 8.0,
+      "Weak Foot": 7.0,
+      "Sportsmanship": 5.0,
+      "Finishing": 5.0,
+      "Determination": 4.0,
+      "Important Matches": 4.0,
+      "Vision": 3.0
+    },
+    "CM_AM": {
+      "Acceleration": 85.0,
+      "Agility": 15.0,
+      "Anticipation": 33.0,
+      "Balance": 18.75,
+      "Composure": 2.25,
+      "Concentration": 25.25,
+      "Consistency": 13.5,
+      "Decisions": 2.0,
+      "Determination": 7.0,
+      "Dribbling": 31.25,
+      "Finishing": 24.75,
+      "Heading": 10.5,
+      "Important Matches": 3.0,
+      "Jumping Reach": 47.0,
+      "Long Shots": 18.0,
+      "PacAccSynergy": 12.25,
+      "Pace": 91.0,
+      "Pressure": 17.75,
+      "Professionalism": 8.0,
+      "Sportsmanship": 4.25,
+      "Stamina": 46.0,
+      "Strength": 30.75,
+      "Vision": 7.0,
+      "Weak Foot": 7.5,
+      "Work Rate": 10.5
+    },
+    "WM_W": {
+      "Acceleration": 80.75,
+      "Agility": 12.0,
+      "Anticipation": 35.5,
+      "Balance": 19.0,
+      "Composure": 2.25,
+      "Concentration": 27.75,
+      "Consistency": 13.5,
+      "Decisions": 1.5,
+      "Determination": 7.0,
+      "Dribbling": 36.5,
+      "Finishing": 26.0,
+      "Heading": 10.5,
+      "Important Matches": 3.25,
+      "Jumping Reach": 45.75,
+      "Long Shots": 19.0,
+      "PacAccSynergy": 12.5,
+      "Pace": 100.0,
+      "Pressure": 17.75,
+      "Professionalism": 8.0,
+      "Sportsmanship": 4.25,
+      "Stamina": 49.0,
+      "Strength": 29.5,
+      "Vision": 5.25,
+      "Weak Foot": 7.75,
+      "Work Rate": 10.25
+    }
+  },
+  "roles": {
+    "ACB": {
+      "stratum": "CB",
+      "mods": {
+        "Pace": 0.18,
+        "Acceleration": 0.15,
+        "Dribbling": 0.25,
+        "Stamina": 0.15
+      }
+    },
+    "AM-IP": {
+      "stratum": "CM_AM",
+      "mods": {
+        "Finishing": 0.14,
+        "Dribbling": 0.15,
+        "Long Shots": 0.15,
+        "Pressure": 0.15
+      }
+    },
+    "AM-OOP": {
+      "stratum": "AM",
+      "mods": {
+        "Anticipation": 0.14,
+        "Stamina": 0.14,
+        "Concentration": 0.14
+      }
+    },
+    "AP": {
+      "stratum": "CM_AM",
+      "mods": {
+        "Vision": 0.28,
+        "Dribbling": 0.22,
+        "Anticipation": 0.18,
+        "Long Shots": 0.15,
+        "Pressure": 0.14
+      }
+    },
+    "AWB": {
+      "stratum": "WB",
+      "mods": {
+        "Pace": 0.22,
+        "Acceleration": 0.16,
+        "Stamina": 0.22,
+        "Dribbling": 0.25,
+        "Finishing": 0.18
+      }
+    },
+    "BBM": {
+      "stratum": "DM",
+      "mods": {
+        "Stamina": 0.28,
+        "Pace": 0.2,
+        "Acceleration": 0.14,
+        "Finishing": 0.22,
+        "Jumping Reach": 0.15,
+        "Work Rate": 0.18
+      }
+    },
+    "BBP": {
+      "stratum": "DM",
+      "mods": {
+        "Stamina": 0.24,
+        "Dribbling": 0.22,
+        "Vision": 0.24,
+        "Long Shots": 0.18,
+        "Work Rate": 0.16
+      }
+    },
+    "BCB": {
+      "stratum": "CB",
+      "mods": {
+        "Anticipation": 0.18,
+        "Vision": 0.22,
+        "Concentration": 0.12,
+        "Weak Foot": 0.15
+      }
+    },
+    "BGK": {
+      "stratum": "GK",
+      "mods": {
+        "Acceleration": 0.18,
+        "Anticipation": 0.15,
+        "Composure": 0.12,
+        "Decisions": 0.1,
+        "Vision": 0.1,
+        "First Touch": 0.08
+      }
+    },
+    "CB-IP": {
+      "stratum": "CB",
+      "mods": {
+        "Jumping Reach": 0.1,
+        "Balance": 0.08,
+        "Strength": 0.08
+      }
+    },
+    "CB-OOP": {
+      "stratum": "CB",
+      "mods": {
+        "Jumping Reach": 0.1,
+        "Acceleration": 0.1,
+        "Anticipation": 0.1
+      }
+    },
+    "CCB": {
+      "stratum": "CB",
+      "mods": {
+        "Pace": 0.3,
+        "Acceleration": 0.24,
+        "Anticipation": 0.2,
+        "Concentration": 0.15
+      }
+    },
+    "CFD-IP": {
+      "stratum": "ST",
+      "mods": {
+        "Pace": 0.12,
+        "Acceleration": 0.12,
+        "Finishing": 0.16,
+        "Jumping Reach": 0.12
+      }
+    },
+    "CFD-OOP": {
+      "stratum": "ST",
+      "mods": {
+        "Stamina": 0.14,
+        "Anticipation": 0.14,
+        "Pace": 0.12
+      }
+    },
+    "CHF": {
+      "stratum": "ST",
+      "mods": {
+        "Pace": 0.2,
+        "Acceleration": 0.2,
+        "Stamina": 0.22,
+        "Dribbling": 0.18
+      }
+    },
+    "CHM": {
+      "stratum": "CM_AM",
+      "mods": {
+        "Pace": 0.16,
+        "Acceleration": 0.16,
+        "Stamina": 0.2,
+        "Finishing": 0.18,
+        "Work Rate": 0.15
+      }
+    },
+    "CM-IP": {
+      "stratum": "CM",
+      "mods": {
+        "Stamina": 0.1,
+        "Balance": 0.1,
+        "Anticipation": 0.1
+      }
+    },
+    "CM-OOP": {
+      "stratum": "CM",
+      "mods": {
+        "Stamina": 0.15,
+        "Anticipation": 0.14,
+        "Concentration": 0.12
+      }
+    },
+    "CWD": {
+      "stratum": "CB",
+      "mods": {
+        "Pace": 0.3,
+        "Acceleration": 0.24,
+        "Anticipation": 0.18,
+        "Stamina": 0.12
+      }
+    },
+    "DDM": {
+      "stratum": "DM",
+      "mods": {
+        "Jumping Reach": 0.24,
+        "Strength": 0.22,
+        "Concentration": 0.18,
+        "Anticipation": 0.16
+      }
+    },
+    "DLF": {
+      "stratum": "ST",
+      "mods": {
+        "Strength": 0.22,
+        "Balance": 0.2,
+        "Dribbling": 0.24,
+        "Vision": 0.22,
+        "Anticipation": 0.16
+      }
+    },
+    "DLP": {
+      "stratum": "DM",
+      "mods": {
+        "Vision": 0.3,
+        "Anticipation": 0.18,
+        "Composure": 0.15,
+        "Weak Foot": 0.18
+      }
+    },
+    "DM-IP": {
+      "stratum": "DM",
+      "mods": {
+        "Balance": 0.1,
+        "Strength": 0.1,
+        "Concentration": 0.1
+      }
+    },
+    "DM-OOP": {
+      "stratum": "DM",
+      "mods": {
+        "Anticipation": 0.14,
+        "Concentration": 0.14,
+        "Stamina": 0.12
+      }
+    },
+    "F9": {
+      "stratum": "ST",
+      "mods": {
+        "Dribbling": 0.3,
+        "Acceleration": 0.18,
+        "Vision": 0.25,
+        "Finishing": 0.18,
+        "Long Shots": 0.15,
+        "Jumping Reach": -0.18
+      }
+    },
+    "FB-IP": {
+      "stratum": "FB",
+      "mods": {
+        "Concentration": 0.1,
+        "Anticipation": 0.1,
+        "Balance": 0.08
+      }
+    },
+    "FB-OOP": {
+      "stratum": "FB",
+      "mods": {
+        "Acceleration": 0.12,
+        "Concentration": 0.15,
+        "Anticipation": 0.12
+      }
+    },
+    "FR": {
+      "stratum": "AM",
+      "mods": {
+        "Dribbling": 0.26,
+        "Pace": 0.14,
+        "Acceleration": 0.14,
+        "Vision": 0.2,
+        "Long Shots": 0.15
+      }
+    },
+    "GK-IP": {
+      "stratum": "GK",
+      "mods": {
+        "Aerial Reach": 0.1,
+        "Handling": 0.1,
+        "Command of Area": 0.1
+      }
+    },
+    "GK-OOP": {
+      "stratum": "GK",
+      "mods": {
+        "Agility": 0.08,
+        "Reflexes": 0.08,
+        "Aerial Reach": 0.1
+      }
+    },
+    "HB": {
+      "stratum": "DM",
+      "mods": {
+        "Jumping Reach": 0.32,
+        "Strength": 0.25,
+        "Balance": 0.18,
+        "Concentration": 0.15,
+        "Dribbling": -0.15
+      }
+    },
+    "HFB": {
+      "stratum": "FB",
+      "mods": {
+        "Jumping Reach": 0.22,
+        "Strength": 0.2,
+        "Concentration": 0.22,
+        "Balance": 0.14,
+        "Dribbling": -0.15
+      }
+    },
+    "HWB": {
+      "stratum": "WB",
+      "mods": {
+        "Jumping Reach": 0.18,
+        "Concentration": 0.2,
+        "Anticipation": 0.15,
+        "Stamina": 0.12
+      }
+    },
+    "IF": {
+      "stratum": "W",
+      "mods": {
+        "Finishing": 0.32,
+        "Pace": 0.18,
+        "Acceleration": 0.18,
+        "Dribbling": 0.22,
+        "Jumping Reach": 0.14
+      }
+    },
+    "IFB": {
+      "stratum": "FB",
+      "mods": {
+        "Jumping Reach": 0.3,
+        "Strength": 0.24,
+        "Balance": 0.18,
+        "Dribbling": -0.18
+      }
+    },
+    "IOW": {
+      "stratum": "W",
+      "mods": {
+        "Pace": 0.25,
+        "Acceleration": 0.2,
+        "Finishing": 0.2,
+        "Dribbling": 0.18,
+        "Stamina": -0.15
+      }
+    },
+    "IW": {
+      "stratum": "WM_W",
+      "mods": {
+        "Dribbling": 0.24,
+        "Finishing": 0.26,
+        "Long Shots": 0.22,
+        "Weak Foot": 0.2,
+        "Acceleration": 0.15
+      }
+    },
+    "IWB": {
+      "stratum": "FB_WB",
+      "mods": {
+        "Acceleration": 0.12,
+        "Anticipation": 0.18,
+        "Vision": 0.22,
+        "Weak Foot": 0.25,
+        "Long Shots": 0.15
+      }
+    },
+    "LHK": {
+      "stratum": "GK",
+      "mods": {
+        "Reflexes": 0.22,
+        "Agility": 0.2,
+        "Aerial Reach": 0.2,
+        "Concentration": 0.15,
+        "Acceleration": -0.35
+      }
+    },
+    "MPM": {
+      "stratum": "CM",
+      "mods": {
+        "Vision": 0.26,
+        "Dribbling": 0.18,
+        "Anticipation": 0.18,
+        "Weak Foot": 0.15,
+        "Long Shots": 0.14
+      }
+    },
+    "NCB": {
+      "stratum": "CB",
+      "mods": {
+        "Jumping Reach": 0.22,
+        "Strength": 0.25,
+        "Balance": 0.15,
+        "Heading": 0.18
+      }
+    },
+    "NGK": {
+      "stratum": "GK",
+      "mods": {
+        "Aerial Reach": 0.22,
+        "Handling": 0.16,
+        "Command of Area": 0.16,
+        "Strength": 0.1,
+        "Acceleration": -0.15
+      }
+    },
+    "OAM": {
+      "stratum": "AM",
+      "mods": {
+        "Pace": 0.24,
+        "Acceleration": 0.2,
+        "Dribbling": 0.16,
+        "Finishing": 0.15,
+        "Stamina": -0.15
+      }
+    },
+    "OCB": {
+      "stratum": "CB",
+      "mods": {
+        "Pace": 0.25,
+        "Acceleration": 0.2,
+        "Stamina": 0.25,
+        "Dribbling": 0.22
+      }
+    },
+    "OCF": {
+      "stratum": "ST",
+      "mods": {
+        "Pace": 0.26,
+        "Acceleration": 0.22,
+        "Finishing": 0.16,
+        "Jumping Reach": 0.12,
+        "Stamina": -0.16
+      }
+    },
+    "OWM": {
+      "stratum": "WM",
+      "mods": {
+        "Pace": 0.25,
+        "Acceleration": 0.2,
+        "Dribbling": 0.18,
+        "Stamina": -0.14
+      }
+    },
+    "P": {
+      "stratum": "ST",
+      "mods": {
+        "Acceleration": 0.2,
+        "Finishing": 0.34,
+        "Anticipation": 0.24,
+        "Composure": 0.15
+      }
+    },
+    "PCM": {
+      "stratum": "CM",
+      "mods": {
+        "Stamina": 0.28,
+        "Acceleration": 0.18,
+        "Work Rate": 0.24,
+        "Anticipation": 0.16
+      }
+    },
+    "PDM": {
+      "stratum": "DM",
+      "mods": {
+        "Stamina": 0.28,
+        "Acceleration": 0.18,
+        "Work Rate": 0.24,
+        "Anticipation": 0.16
+      }
+    },
+    "PFB": {
+      "stratum": "FB",
+      "mods": {
+        "Stamina": 0.26,
+        "Acceleration": 0.18,
+        "Work Rate": 0.22,
+        "Anticipation": 0.14
+      }
+    },
+    "PW": {
+      "stratum": "WM_W",
+      "mods": {
+        "Dribbling": 0.24,
+        "Vision": 0.26,
+        "Anticipation": 0.18,
+        "Weak Foot": 0.16
+      }
+    },
+    "PWB-IP": {
+      "stratum": "FB_WB",
+      "mods": {
+        "Anticipation": 0.18,
+        "Dribbling": 0.15,
+        "Vision": 0.24,
+        "Stamina": 0.12
+      }
+    },
+    "PWB-OOP": {
+      "stratum": "WB",
+      "mods": {
+        "Stamina": 0.28,
+        "Acceleration": 0.18,
+        "Pace": 0.15,
+        "Work Rate": 0.22
+      }
+    },
+    "SAM": {
+      "stratum": "AM",
+      "mods": {
+        "Pace": 0.26,
+        "Acceleration": 0.2,
+        "Dribbling": 0.18,
+        "Stamina": -0.12
+      }
+    },
+    "SCB": {
+      "stratum": "CB",
+      "mods": {
+        "Jumping Reach": 0.2,
+        "Strength": 0.28,
+        "Balance": 0.2,
+        "Anticipation": 0.12
+      }
+    },
+    "SCF": {
+      "stratum": "ST",
+      "mods": {
+        "Pace": 0.28,
+        "Acceleration": 0.24,
+        "Dribbling": 0.16,
+        "Stamina": -0.14
+      }
+    },
+    "SCM": {
+      "stratum": "CM",
+      "mods": {
+        "Anticipation": 0.22,
+        "Concentration": 0.22,
+        "Strength": 0.16,
+        "Balance": 0.14
+      }
+    },
+    "SDM": {
+      "stratum": "DM",
+      "mods": {
+        "Anticipation": 0.22,
+        "Concentration": 0.22,
+        "Balance": 0.14,
+        "Strength": 0.14
+      }
+    },
+    "SK": {
+      "stratum": "GK",
+      "mods": {
+        "Acceleration": 0.65,
+        "Anticipation": 0.4,
+        "Pace": 0.22,
+        "Concentration": 0.12
+      }
+    },
+    "SS": {
+      "stratum": "AM",
+      "mods": {
+        "Finishing": 0.35,
+        "Pace": 0.18,
+        "Acceleration": 0.18,
+        "Jumping Reach": 0.16,
+        "Anticipation": 0.16
+      }
+    },
+    "SWD": {
+      "stratum": "CB",
+      "mods": {
+        "Jumping Reach": 0.18,
+        "Strength": 0.24,
+        "Balance": 0.18,
+        "Acceleration": 0.14
+      }
+    },
+    "TAM": {
+      "stratum": "AM",
+      "mods": {
+        "Stamina": 0.28,
+        "Work Rate": 0.24,
+        "Acceleration": 0.16,
+        "Anticipation": 0.15
+      }
+    },
+    "TCF": {
+      "stratum": "ST",
+      "mods": {
+        "Stamina": 0.32,
+        "Work Rate": 0.26,
+        "Acceleration": 0.16,
+        "Anticipation": 0.14
+      }
+    },
+    "TF": {
+      "stratum": "ST",
+      "mods": {
+        "Jumping Reach": 0.4,
+        "Strength": 0.35,
+        "Balance": 0.28,
+        "Heading": 0.45,
+        "Dribbling": -0.15
+      }
+    },
+    "TW": {
+      "stratum": "W",
+      "mods": {
+        "Stamina": 0.3,
+        "Work Rate": 0.25,
+        "Acceleration": 0.16,
+        "Concentration": 0.12
+      }
+    },
+    "TWM": {
+      "stratum": "WM",
+      "mods": {
+        "Stamina": 0.3,
+        "Work Rate": 0.25,
+        "Acceleration": 0.16,
+        "Anticipation": 0.14
+      }
+    },
+    "W-IP": {
+      "stratum": "WM_W",
+      "mods": {
+        "Pace": 0.2,
+        "Dribbling": 0.22,
+        "Acceleration": 0.16,
+        "Stamina": 0.14
+      }
+    },
+    "W-OOP": {
+      "stratum": "W",
+      "mods": {
+        "Pace": 0.14,
+        "Stamina": 0.16,
+        "Anticipation": 0.14
+      }
+    },
+    "WB-IP": {
+      "stratum": "FB_WB",
+      "mods": {
+        "Pace": 0.15,
+        "Stamina": 0.2,
+        "Dribbling": 0.22
+      }
+    },
+    "WB-OOP": {
+      "stratum": "WB",
+      "mods": {
+        "Pace": 0.15,
+        "Stamina": 0.18,
+        "Anticipation": 0.12,
+        "Concentration": 0.12
+      }
+    },
+    "WCB-IP": {
+      "stratum": "CB",
+      "mods": {
+        "Pace": 0.2,
+        "Acceleration": 0.15,
+        "Stamina": 0.18,
+        "Dribbling": 0.18
+      }
+    },
+    "WCB-OOP": {
+      "stratum": "CB",
+      "mods": {
+        "Pace": 0.18,
+        "Acceleration": 0.16,
+        "Stamina": 0.18,
+        "Jumping Reach": 0.08
+      }
+    },
+    "WCM-IP": {
+      "stratum": "CM",
+      "mods": {
+        "Pace": 0.18,
+        "Stamina": 0.2,
+        "Dribbling": 0.2,
+        "Agility": 0.14
+      }
+    },
+    "WCM-OOP": {
+      "stratum": "CM",
+      "mods": {
+        "Pace": 0.22,
+        "Stamina": 0.24,
+        "Acceleration": 0.16,
+        "Work Rate": 0.16
+      }
+    },
+    "WDM": {
+      "stratum": "DM",
+      "mods": {
+        "Pace": 0.24,
+        "Acceleration": 0.18,
+        "Stamina": 0.22,
+        "Work Rate": 0.15
+      }
+    },
+    "WFD": {
+      "stratum": "W",
+      "mods": {
+        "Pace": 0.22,
+        "Acceleration": 0.2,
+        "Finishing": 0.28,
+        "Jumping Reach": 0.18,
+        "Strength": 0.12
+      }
+    },
+    "WM": {
+      "stratum": "WM",
+      "mods": {
+        "Stamina": 0.15,
+        "Balance": 0.1,
+        "Pace": 0.1
+      }
+    },
+    "WMF": {
+      "stratum": "WM",
+      "mods": {
+        "Stamina": 0.16,
+        "Concentration": 0.14,
+        "Anticipation": 0.14
+      }
+    },
+    "WOW": {
+      "stratum": "W",
+      "mods": {
+        "Pace": 0.28,
+        "Acceleration": 0.22,
+        "Dribbling": 0.18,
+        "Stamina": -0.15
+      }
+    }
+  }
+}

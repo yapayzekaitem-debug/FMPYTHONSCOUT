@@ -1,0 +1,1145 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <title>FMPYTHONSCOUT · FM27 Analyzer</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+
+<body>
+
+  <header>
+    <div class="brand">
+      <h1>FMPYTHONSCOUT</h1>
+      <span class="pill" id="saveBadge">Loading save...</span>
+      <span class="pill" id="autoLoadPill" onclick="toggleProfileModal()" style="cursor:pointer"
+        data-tip-title="Auto-Load &amp; Active Config"
+        data-tip-body="Click to open Config Manager. Shows which saved config auto-loads on startup.">Auto-Load:
+        None</span>
+      <span class="pill warn" id="privacyPill" onclick="openPrivacySettings()" style="display:none;cursor:pointer"
+        data-tip-title="Privacy &amp; Attribute Masking Active"
+        data-tip-body="One or more spoilers are hidden or Attribute Masking is enabled. Click to adjust Privacy &amp; Masking settings.">Masked</span>
+    </div>
+    <div class="group header-actions">
+      <button id="btnPin" type="button" onclick="toggleAlwaysOnTop()" hidden data-tip-title="Always on Top"
+        data-tip-body="Pin or unpin this window above other apps (starts unpinned; never saved in configs).">Pin</button>
+      <button id="btnSetup" type="button" onclick="openSetupModal(1)" data-tip-title="Setup, Paths &amp; BepInEx Guide"
+        data-tip-body="Configure Windows/macOS/Linux save, facepack &amp; self-contained CSV paths, set up FM View Exporter (BepInEx), and open the annotated 6-step CSV walkthrough.">Setup</button>
+      <button id="btnUpdates" type="button" onclick="openUpdatesModal()" data-tip-title="Check for Updates (Manual)"
+        data-tip-body="View FMPYTHONSCOUT release status (GitHub) and Python library versions (fmsave, pywebview). Checked once at launch; never forces an update.">Updates<span id="updatesDot" class="upd-dot" hidden></span></button>
+      <button id="btnProfiles" onclick="toggleProfileModal()"
+        data-tip-title="Saved Configs &amp; Layouts (logic/profiles)"
+        data-tip-body="Save, load, overwrite, rename, delete, or set Auto-Load for columns, widths, filters, currency, formulas, and settings.">Configs
+        (<span id="profileCount">0</span>)</button>
+      <button id="btnSettings" onclick="toggleSettings()" data-tip-title="Formulas, Weights, Theme &amp; Facepack"
+        data-tip-body="Customize rating formulas, individual attribute weights for all 10 positions, development age curves, color themes, readability, and optional facepack folder.">Settings &amp; Formulas</button>
+      <button class="primary" onclick="downloadCsv(false)" data-tip-title="Export Filtered CSV"
+        data-tip-body="Downloads matched players with summary fields as an Excel-ready CSV.">Export CSV</button>
+      <button onclick="downloadCsv(true)" data-tip-title="Export All 79 Roles CSV"
+        data-tip-body="Downloads matched players with all 79 FM27 IP and OOP role ratings.">CSV (79)</button>
+      <button class="danger" onclick="shutdownApp()" data-tip-title="Quit Analyzer"
+        data-tip-body="Stops the local Python server cleanly.">Quit</button>
+    </div>
+  </header>
+
+  <div class="bar">
+    <div class="group">
+      <label>Save</label>
+      <button id="saveDropBtn" type="button" disabled onclick="toggleSavePop(event)"
+        data-tip-title="Select .fm Save (Live Folder Scan)"
+        data-tip-body="Dynamically scans your FM27 games folder every time you open this dropdown — newly saved .fm files appear automatically."
+        data-tip-delay="350"><span id="saveBtnLabel">-- Pick Save (.fm) --</span> ▾</button>
+      <button id="btnReloadSave" onclick="reloadCurrentSave()" disabled data-tip-title="Reload Save"
+        data-tip-body="Re-reads the active .fm file from disk after saving in FM27.">Reload</button>
+    </div>
+    <div class="group">
+      <label>Import CSV</label>
+      <button id="exportDropBtn" type="button" onclick="toggleExportPop(event)"
+        data-tip-title="Self-Contained Exports Dropdown (Live)"
+        data-tip-body="Lists CSV/HTML files directly from FMPYTHONSCOUT's self-contained logic/exports subfolder — no File Explorer popup. Updates live on F8/F9. Click a row to load 1 file, or use checkboxes / Ctrl / Shift to merge multiple slices."><span
+          id="exportBtnLabel">None (Full Save)</span> ▾</button>
+    </div>
+
+    <div class="sep"></div>
+
+    <div class="group">
+      <select id="currencySelect" onchange="changeCurrency()" style="width:78px" data-tip-title="Display Currency"
+        data-tip-body="Switch transfer values and wages to any Football Manager world currency (converted from raw GBP save values).">
+        <option value="EUR">€ EUR</option>
+        <option value="GBP">£ GBP</option>
+        <option value="USD">$ USD</option>
+      </select>
+      <button id="btnColModal" onclick="toggleColModal()" data-tip-title="Customize Top-Bar Columns"
+        data-tip-body="Open popup menu to add, remove, or reorder ANY columns shown in the table.">Edit Columns (<span
+          id="colCount">14</span>)</button>
+      <div class="seg-group" role="group" aria-label="Column Sizing Mode">
+        <button id="btnFit" onclick="setLayoutMode('fit')" data-tip-title="Smart Fit to Screen"
+          data-tip-body="Keeps numeric columns crisp and readable while smoothly stretching/shrinking text columns (Name, Club) to fill 100% of your window at any resolution. Double-click any column divider to auto-fit that column.">Fit</button>
+        <button id="btnCompact" onclick="setLayoutMode('compact')" data-tip-title="Compact Fit (Max Columns)"
+          data-tip-body="Tightest readable spacing so 20+ stat columns stay visible without wasted gaps. Double-click any column divider to auto-fit that column.">Compact</button>
+        <button id="btnAuto" onclick="setLayoutMode('auto')" data-tip-title="Auto-Size Columns to Content"
+          data-tip-body="Measures real text width of every column at the active font size with horizontal scroll and frozen Name column.">Auto</button>
+      </div>
+      <button id="btnFreeze" onclick="toggleFreeze()" data-tip-title="Freeze Name Column"
+        data-tip-body="Pins the first column on the left while scrolling sideways.">Freeze</button>
+      <button onclick="resetWidths()" data-tip-title="Reset Column Widths"
+        data-tip-body="Clears manually dragged column widths back to automatic sizing.">Reset Widths</button>
+    </div>
+
+    <div class="sep"></div>
+
+    <div class="group zoom-ctl" data-tip-title="UI Zoom (Saved in Config)"
+      data-tip-body="Zoom in or out (25%–300%). Drag slider, enter %, or use Ctrl+Scroll. Double-click Zoom to reset to 100%. Saved automatically and per config.">
+      <label for="zoomInput" ondblclick="applyZoom(100)" style="cursor:pointer">Zoom</label>
+      <input id="zoomSlider" type="range" min="50" max="200" step="5" value="100" oninput="onZoomSlider(this.value)">
+      <input id="zoomInput" type="number" min="25" max="300" step="5" value="100" onchange="onZoomBox(this.value)"
+        onkeydown="if(event.key==='Enter'){this.blur();}">
+      <span class="zoom-pct">%</span>
+    </div>
+
+    <span id="statusLine">Ready</span>
+  </div>
+
+  <!-- Full Settings, Formulas, Position & Role Weights, Curves & Appearance Modal -->
+  <div id="settingsPanel" onclick="if (event.target === this) closeSettingsModal()">
+    <div id="settingsModal" role="dialog" aria-label="Formulas, Weights, Curves and Settings">
+      <div class="modal-head setup-modal-head">
+        <div class="group" style="gap:10px;min-width:0;flex:1;flex-wrap:wrap">
+          <h2>Formulas, Weights, Curves &amp; Appearance</h2>
+          <span class="formula-status-pill is-default" id="formulaStatusPill">Using default FM27 Positional — no custom changes made</span>
+        </div>
+        <button type="button" class="close-x" onclick="closeSettingsModal()" title="Close Settings" aria-label="Close Settings">✕</button>
+      </div>
+
+      <div class="settings-tabs">
+        <button type="button" class="stab active" id="stabFormulas" onclick="setSettingsTab('formulas')">Formulas</button>
+        <button type="button" class="stab" id="stabWeights" onclick="setSettingsTab('weights')">Position &amp; Role Weights <span class="pill" id="customWeightBadge" style="display:none;margin-left:4px">Custom</span></button>
+        <button type="button" class="stab" id="stabCurves" onclick="setSettingsTab('curves')">Attribute Curves (1–20) <span class="pill" id="customCurveBadge" style="display:none;margin-left:4px">Custom</span></button>
+        <button type="button" class="stab" id="stabDevCurve" onclick="setSettingsTab('devcurve')">Dev Age Curve</button>
+        <button type="button" class="stab" id="stabPrivacy" onclick="setSettingsTab('privacy')">Privacy &amp; Masking <span class="pill warn" id="privacyActiveBadge" style="display:none;margin-left:4px">On</span></button>
+        <button type="button" class="stab" id="stabAppearance" onclick="setSettingsTab('appearance')">Theme &amp; Facepack</button>
+      </div>
+
+      <div class="settings-body">
+        <!-- TAB 1: CORE FORMULAS -->
+        <div class="settings-pane active" id="spaneFormulas">
+          <div class="sgrid">
+            <div class="scard stg-card">
+              <h3>Player Rating Formula</h3>
+              <div class="srow" data-tip-title="Player Rating Model"
+                data-tip-body="Choose how player ratings are calculated across the table and player profile drawer.">
+                <label for="cfgRatingMode">Rating Model</label>
+                <select id="cfgRatingMode" onchange="syncFormulaModeUI()">
+                  <option value="strict">FM27 Positional (Default · 10 Positions)</option>
+                  <option value="empirical">FM27 Role-Adjusted (79 Roles)</option>
+                  <option value="legacy">Classic (FM26 / ElectroHugin)</option>
+                </select>
+              </div>
+              <div class="model-explainer" id="ratingModelInfo"></div>
+              <div class="srow" data-tip-title="Include Hidden Match Attributes"
+                data-tip-body="Factors Pressure, Consistency, Important Matches (GK), Professionalism &amp; Sportsmanship floors into ratings.">
+                <label for="cfgHidden">Hidden Match Stats (Pres / Cons / Prof / Sport)</label>
+                <input type="checkbox" id="cfgHidden">
+              </div>
+              <div class="srow" id="rowRoleShare" hidden data-tip-title="Outfield Role Tilt Share (0.00 - 0.60)"
+                data-tip-body="Controls how strongly individual outfield role traits tilt scores away from the base position weights (default 0.33).">
+                <label for="cfgRoleShare">Outfield Role Tilt Share</label>
+                <input type="number" step="0.01" min="0" max="0.6" id="cfgRoleShare">
+              </div>
+              <div class="srow" id="rowGkRoleShare" hidden data-tip-title="GK Role Tilt Share (0.00 - 0.60)"
+                data-tip-body="Controls how strongly goalkeeper role traits separate Sweeper Keeper vs Line Keeper (default 0.20).">
+                <label for="cfgGkRoleShare">GK Role Tilt Share</label>
+                <input type="number" step="0.01" min="0" max="0.6" id="cfgGkRoleShare">
+              </div>
+              <div class="srow" id="rowKeyPref" hidden data-tip-title="Classic Key / Preferable Multipliers"
+                data-tip-body="Used only in Classic (FM26 / ElectroHugin) mode (default Key 1.5, Preferable 1.2).">
+                <label>Key / Preferable Multipliers <span class="stg-tag">Classic</span></label>
+                <div class="group"><input type="number" step="0.1" id="cfgKey"> <input type="number" step="0.1" id="cfgPref"></div>
+              </div>
+              <div class="srow" data-tip-title="Minimum Playable Position Rating"
+                data-tip-body="Threshold for playable positions (15 = Accomplished, 20 = Natural).">
+                <label for="cfgMinPos">Min Playable Position Rating (1–20)</label>
+                <input type="number" min="1" max="20" id="cfgMinPos">
+              </div>
+            </div>
+
+            <div class="scard stg-card">
+              <h3>Development Formula</h3>
+              <div class="srow" data-tip-title="Development Growth Model"
+                data-tip-body="Choose how Dev%, GADev%, and Projected CA are estimated.">
+                <label for="cfgDevMode">Growth Model</label>
+                <select id="cfgDevMode" onchange="syncFormulaModeUI()">
+                  <option value="empirical">FM27 Growth Model (Default)</option>
+                  <option value="legacy">Classic Linear</option>
+                </select>
+              </div>
+              <div class="model-explainer" id="devModelInfo"></div>
+              <div class="srow" data-tip-title="Gap-Aware Dev% (PA - CA)"
+                data-tip-body="Scales Dev% by remaining (PA - CA) headroom for the player's age/position. Off keeps Dev% gap-independent while GADev% shows gap-aware odds.">
+                <label for="cfgDevGap">Gap-Aware Dev% (PA − CA)</label>
+                <input type="checkbox" id="cfgDevGap">
+              </div>
+              <div class="srow" data-tip-title="Professionalism Weight"
+                data-tip-body="Weight of Professionalism inside Dev% (default 0.50).">
+                <label for="cfgProfW">Professionalism Weight</label>
+                <input type="number" step="0.05" min="0" id="cfgProfW">
+              </div>
+              <div class="srow" data-tip-title="Ambition Weight"
+                data-tip-body="Weight of Ambition inside Dev% (default 0.25).">
+                <label for="cfgAmbW">Ambition Weight</label>
+                <input type="number" step="0.05" min="0" id="cfgAmbW">
+              </div>
+              <div class="srow" data-tip-title="Determination Weight"
+                data-tip-body="Weight of Determination inside Dev% (default 0.25).">
+                <label for="cfgDetW">Determination Weight</label>
+                <input type="number" step="0.05" min="0" id="cfgDetW">
+              </div>
+              <div class="srow" data-tip-title="Natural Fitness Bonus"
+                data-tip-body="Bonus factor for high Natural Fitness across both growth models (default 0.06).">
+                <label for="cfgNf">Natural Fitness Bonus</label>
+                <input type="number" step="0.01" id="cfgNf">
+              </div>
+              <div class="srow" id="rowGkShiftScale" data-tip-title="Goalkeeper Age Shift &amp; Annual CA Capacity"
+                data-tip-body="FM27 Growth Model parameters: GK peak age shift in years (default 2.5) and annual CA capacity scale (default 15.0).">
+                <label>GK Age Shift (yrs) / Annual CA Scale</label>
+                <div class="group"><input type="number" step="0.5" min="0" max="6" id="cfgGkShift" oninput="renderDevAgeSvg()"> <input type="number" step="0.5" min="2" max="40" id="cfgCaScale"></div>
+              </div>
+              <div class="srow" id="rowInjPenalty" hidden data-tip-title="Injury Proneness Penalty (Classic Linear Only)"
+                data-tip-body="Penalty applied for high Injury Proneness in Classic Linear mode (ignored in FM27 Growth Model).">
+                <label for="cfgInj">Injury Proneness Penalty <span class="stg-tag">Classic</span></label>
+                <input type="number" step="0.05" min="0" id="cfgInj">
+              </div>
+              <div class="srow" id="rowWrW" hidden data-tip-title="Work Rate Weight (Classic Linear Only)"
+                data-tip-body="Used only in Classic Linear dev mode (ignored in FM27 Growth Model).">
+                <label for="cfgWrW">Work Rate Weight <span class="stg-tag">Classic</span></label>
+                <input type="number" step="0.05" min="0" id="cfgWrW">
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: POSITION BASE WEIGHTS & 79 INDIVIDUAL ROLE TILTS -->
+        <div class="settings-pane" id="spaneWeights">
+          <div class="we-mode-bar">
+            <div class="seg-group" role="group" aria-label="Weight Editor Mode">
+              <button type="button" id="btnWeModePos" class="active" onclick="setWeightsSubmode('positions')">10 Positions (Base Weights)</button>
+              <button type="button" id="btnWeModeRoles" onclick="setWeightsSubmode('roles')">79 Individual Roles (Role Tilts)</button>
+            </div>
+            <div class="group" style="gap:8px;flex-wrap:wrap">
+              <input id="weAttrSearch" type="text" placeholder="Filter attribute..." style="width:180px" oninput="renderActiveWeightsView()">
+              <label class="we-toggle"><input type="checkbox" id="weShowAllAttrs" onchange="renderActiveWeightsView()"> Show 0-weighted</label>
+              <button type="button" onclick="resetCurrentWeightTarget()">Reset Selected</button>
+              <button type="button" class="danger" onclick="resetAllWeightTargets()">Reset All</button>
+            </div>
+          </div>
+
+          <div id="wePositionsWrap">
+            <div class="we-pos-pills" id="wePosPills"></div>
+            <div class="we-summary" id="weSummary"></div>
+            <div class="we-grid" id="weGrid"></div>
+          </div>
+
+          <div id="weRolesWrap" hidden>
+            <div class="we-role-pickbar">
+              <input id="weRoleSearch" type="text" placeholder="Search role (F9, DLF, BBM, IWB, SK...)" style="width:240px" oninput="renderRoleModsSelector()">
+              <select id="weRoleSelect" style="flex:1;min-width:260px" onchange="selectRoleModTarget(this.value)"></select>
+              <span class="stg-hint" style="margin:0">Applies to role-specific columns &amp; Role-Adjusted mode (<code>-2.0</code> to <code>+2.0</code>)</span>
+            </div>
+            <div class="we-summary" id="weRoleSummary"></div>
+            <div class="we-grid" id="weRoleGrid"></div>
+          </div>
+        </div>
+
+        <!-- TAB 3: INTERACTIVE ATTRIBUTE RESPONSE CURVES (1 -> 20) -->
+        <div class="settings-pane" id="spaneCurves">
+          <div class="curve-layout">
+            <div class="curve-sidebar">
+              <div class="seg-group" style="width:100%" role="group" aria-label="Curve Pool">
+                <button type="button" id="btnCurvePoolOut" class="active" style="flex:1" onclick="setCurvePool('outfield')">Outfield</button>
+                <button type="button" id="btnCurvePoolGk" style="flex:1" onclick="setCurvePool('gk')">Goalkeeper</button>
+              </div>
+              <input id="curveAttrSearch" type="text" placeholder="Filter attribute..." oninput="renderCurveAttrList()">
+              <div class="curve-attr-list" id="curveAttrList"></div>
+            </div>
+
+            <div class="curve-main">
+              <div class="setup-card-head">
+                <div>
+                  <h3 id="curveTitle" style="margin:0;font-size:15px;color:var(--text-strong)">Pace · Response Curve (1 → 20)</h3>
+                  <div class="stg-hint" id="curveSubtitle" style="margin:2px 0 0">Click or drag any point on the chart, pick a shape preset, or edit values 1–20 directly.</div>
+                </div>
+                <div class="group" style="gap:6px">
+                  <button type="button" onclick="resetCurrentCurve()">Reset Attribute</button>
+                  <button type="button" class="danger" onclick="resetAllCustomCurves()">Reset All Curves</button>
+                </div>
+              </div>
+
+              <div class="curve-svg-wrap">
+                <svg id="curveSvg" viewBox="0 0 640 215" preserveAspectRatio="none"></svg>
+                <div class="curve-legend">
+                  <span><i class="cl-dot active"></i>Active Curve</span>
+                  <span><i class="cl-dot def"></i>FM27 Default</span>
+                </div>
+              </div>
+
+              <div class="curve-presets-bar">
+                <span class="stg-inline-lbl">Shape Presets:</span>
+                <button type="button" class="mini-btn" onclick="applyCurvePreset('default')">FM27 Default</button>
+                <button type="button" class="mini-btn" onclick="applyCurvePreset('linear')">Linear</button>
+                <button type="button" class="mini-btn" onclick="applyCurvePreset('floor')">Floor (Front-Loaded)</button>
+                <button type="button" class="mini-btn" onclick="applyCurvePreset('elite')">Elite (Top-Heavy)</button>
+                <button type="button" class="mini-btn" onclick="applyCurvePreset('scurve')">S-Curve</button>
+                <button type="button" class="mini-btn" onclick="applyCurvePreset('cliff10')">Cliff @ 10+</button>
+                <div class="curve-pow-wrap">
+                  <label for="curvePowerSlider">Power:</label>
+                  <input id="curvePowerSlider" type="range" min="0.30" max="3.00" step="0.05" value="1.00" oninput="applyCurvePower(this.value)">
+                  <span id="curvePowerVal">1.00</span>
+                </div>
+              </div>
+
+              <div class="curve-pts-grid" id="curvePtsGrid"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: DEV AGE CURVE -->
+        <div class="settings-pane" id="spaneDevCurve">
+          <div class="scard stg-card">
+            <div class="setup-card-head">
+              <div>
+                <h3>Development Age Curve (Ages 15–28 &amp; 29+)</h3>
+                <p class="stg-hint" style="margin:3px 0 0">Adjust how strongly each age drives development odds (<code>0.00</code> to <code>2.00</code>). Applies live to both Growth Model and Classic Linear modes.</p>
+              </div>
+              <button type="button" onclick="resetDevAgeCurve()">Reset Default Age Curve</button>
+            </div>
+            <div class="curve-svg-wrap" style="margin:4px 0 8px">
+              <svg id="devAgeSvg" viewBox="0 0 640 165" preserveAspectRatio="none"></svg>
+              <div class="curve-legend">
+                <span><i class="cl-dot active"></i>Outfield Curve</span>
+                <span><i class="cl-dot gk"></i>GK Shifted Curve</span>
+              </div>
+            </div>
+            <div class="age-curve-grid" id="devAgeCurveGrid"></div>
+          </div>
+        </div>
+
+        <!-- TAB 5: PRIVACY, SPOILER CONTROL & ATTRIBUTE MASKING -->
+        <div class="settings-pane" id="spanePrivacy">
+          <div class="privacy-presets">
+            <span class="stg-inline-lbl">Quick Presets:</span>
+            <button type="button" class="mini-btn" onclick="applyPrivacyPreset('full')">Full Scout (Show All)</button>
+            <button type="button" class="mini-btn" onclick="applyPrivacyPreset('no_capa')">No CA / PA Spoilers</button>
+            <button type="button" class="mini-btn" onclick="applyPrivacyPreset('no_hidden')">Hide CA/PA + Hidden Stats</button>
+            <button type="button" class="mini-btn" onclick="applyPrivacyPreset('realistic')">Realistic Attribute Masking</button>
+            <span class="stg-hint" style="margin:0 0 0 auto">Click <strong>Save &amp; Apply</strong> below to enforce across table, filters, player drawer &amp; CSV exports.</span>
+          </div>
+
+          <div class="sgrid">
+            <div class="scard stg-card">
+              <h3>Ability, Potential, Development &amp; Reputation</h3>
+              <p class="stg-hint">Choose individually which hidden game numbers to conceal from the table, filters, player profile drawer, and CSV exports.</p>
+              <div class="srow"><label for="privHideCa">Hide Current Ability (CA)</label><input type="checkbox" id="privHideCa" onchange="onPrivacyControlChange()"></div>
+              <div class="srow"><label for="privHidePa">Hide Potential Ability (PA)</label><input type="checkbox" id="privHidePa" onchange="onPrivacyControlChange()"></div>
+              <div class="srow"><label for="privHideGap">Hide Headroom Gap (PA − CA)</label><input type="checkbox" id="privHideGap" onchange="onPrivacyControlChange()"></div>
+              <div class="srow"><label for="privHideDev">Hide Development Odds (Dev% &amp; GADev%)</label><input type="checkbox" id="privHideDev" onchange="onPrivacyControlChange()"></div>
+              <div class="srow"><label for="privHideProjCa">Hide Projected CA</label><input type="checkbox" id="privHideProjCa" onchange="onPrivacyControlChange()"></div>
+              <div class="srow"><label for="privHideRep">Hide Reputation (Curr / Home / World / Club / Bkt)</label><input type="checkbox" id="privHideRep" onchange="onPrivacyControlChange()"></div>
+            </div>
+
+            <div class="scard stg-card">
+              <h3>Attribute Masking (Fog of War)</h3>
+              <p class="stg-hint">Raw <code>.fm</code> saves store exact attributes. Enable masking to hide exact numbers for external players using deterministic FM-style ranges or your in-game masked CSV/HTML export values.</p>
+              <div class="srow">
+                <label for="privMaskMode">Attribute Masking Mode</label>
+                <select id="privMaskMode" onchange="onPrivacyControlChange()">
+                  <option value="off">Off (Show Exact Save Attributes)</option>
+                  <option value="band_ranges">FM Scouting Ranges (Mask External Players)</option>
+                  <option value="export_only">Respect In-Game CSV/HTML Export Masking</option>
+                </select>
+              </div>
+              <div class="srow">
+                <label for="privMaskStyle">Masked Display Style</label>
+                <select id="privMaskStyle" onchange="onPrivacyControlChange()">
+                  <option value="range_tight">Tight FM Range (e.g. 12-15)</option>
+                  <option value="range_wide">Wide FM Range (e.g. 10-15)</option>
+                  <option value="hidden">Fully Hidden (—)</option>
+                </select>
+              </div>
+              <div class="srow"><label for="privMaskOwnClub">Always reveal exact attributes for My Club players</label><input type="checkbox" id="privMaskOwnClub" onchange="onPrivacyControlChange()"></div>
+              <div class="srow"><label for="privMaskHideRatings">Hide Role Ratings for masked players</label><input type="checkbox" id="privMaskHideRatings" onchange="onPrivacyControlChange()"></div>
+            </div>
+          </div>
+
+          <div class="scard stg-card">
+            <div class="setup-card-head" style="margin-bottom:8px">
+              <div>
+                <h3>Specific Hidden Attributes (Individual Control)</h3>
+                <p class="stg-hint" style="margin:2px 0 0">Check only the specific hidden attributes you want hidden — leave others visible if you prefer.</p>
+              </div>
+              <div class="group" style="gap:6px">
+                <button type="button" class="mini-btn" onclick="setPrivacyHiddenAttrsPreset('all')">Hide All (13)</button>
+                <button type="button" class="mini-btn" onclick="setPrivacyHiddenAttrsPreset('match')">Hide Match &amp; Growth (6)</button>
+                <button type="button" class="mini-btn" onclick="setPrivacyHiddenAttrsPreset('none')">Show All</button>
+              </div>
+            </div>
+            <div class="srow" style="margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--line-soft)">
+              <label for="privExcludeHiddenRatings"><strong>Also exclude hidden stats from Role Ratings calculation</strong> (turns off Pres / Cons / Prof / Sport inside DWRS)</label>
+              <input type="checkbox" id="privExcludeHiddenRatings" onchange="onPrivacyControlChange()">
+            </div>
+            <div class="privacy-attr-grid" id="privHiddenAttrsGrid"></div>
+          </div>
+        </div>
+
+        <!-- TAB 6: THEME & FACEPACK -->
+        <div class="settings-pane" id="spaneAppearance">
+          <div class="sgrid">
+            <div class="scard stg-card">
+              <h3>Theme, Colors &amp; Readability</h3>
+              <div class="srow">
+                <label for="uiThemeSelect">Color Theme</label>
+                <select id="uiThemeSelect" onchange="onUiAppearanceChange()">
+                  <option value="oled" selected>OLED Pitch Black (Default)</option>
+                  <option value="midnight">Midnight Slate</option>
+                  <option value="nordic">Nordic Cool</option>
+                  <option value="emerald">Emerald Pitch</option>
+                  <option value="daylight">Daylight (Light Mode)</option>
+                </select>
+              </div>
+              <div class="srow">
+                <label for="uiAccentPicker">Accent Color</label>
+                <div class="group">
+                  <input id="uiAccentPicker" type="color" value="#58a6ff" oninput="onUiAppearanceChange()" style="width:42px;height:32px;padding:2px">
+                  <button type="button" onclick="resetUiAccent()">Theme Default</button>
+                </div>
+              </div>
+              <div class="srow">
+                <label for="uiDensitySelect">Text Size &amp; Density</label>
+                <select id="uiDensitySelect" onchange="onUiAppearanceChange()">
+                  <option value="compact">Compact (More Rows)</option>
+                  <option value="comfortable">Comfortable (Default)</option>
+                  <option value="large">Large (High Readability)</option>
+                </select>
+              </div>
+              <div class="srow">
+                <label for="uiHighContrast">High-Contrast Numbers</label>
+                <input type="checkbox" id="uiHighContrast" onchange="onUiAppearanceChange()">
+              </div>
+            </div>
+            <div class="scard stg-card">
+              <h3>Optional Player Facepack Folder</h3>
+              <p class="stg-hint">Optional. Link your FM27 facepack folder to show player portraits in the profile panel (supports <code>&lt;UID&gt;.png</code> and <code>config.xml</code>).</p>
+              <div class="setup-path-row">
+                <input id="settingsFacepackDir" type="text" placeholder="None (Optional — leave empty to disable)" onchange="saveSettingsFacepackText(this.value)">
+                <button type="button" onclick="browseSettingsFacepack()">Browse...</button>
+                <button type="button" onclick="clearSettingsFacepack()">Clear</button>
+              </div>
+              <div class="setup-subpath" id="settingsFacepackStatus">Disabled (Optional)</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- EXPORT / IMPORT WEIGHINGS PRESET BAR (FMPYTHONSCOUT/exported_weighings/) -->
+      <div class="weighings-io-bar">
+        <div class="wio-group">
+          <span class="wio-label">Weighings Folder <span class="setup-code-tag">exported_weighings/</span></span>
+          <input id="weighingExportName" type="text" placeholder="Preset name (e.g. HighPress_v1)..." style="width:205px"
+            onkeydown="if (event.key === 'Enter') exportWeighingPresetAction()">
+          <button type="button" onclick="exportWeighingPresetAction()">Export Weighings</button>
+        </div>
+        <div class="wio-group">
+          <select id="weighingPresetSelect" style="min-width:190px;max-width:250px" onfocus="refreshWeighingsList()" title="Saved JSON presets in FMPYTHONSCOUT/exported_weighings/"></select>
+          <button type="button" onclick="importSelectedWeighingAction()">Import &amp; Apply</button>
+          <button type="button" onclick="document.getElementById('weighingFileInput').click()" title="Import any weighing preset .json file from disk">From File...</button>
+          <input id="weighingFileInput" type="file" accept=".json,application/json" hidden onchange="importWeighingFileAction(this.files); this.value='';">
+          <button type="button" class="danger" onclick="deleteSelectedWeighingAction()" title="Delete selected preset from exported_weighings/">Delete</button>
+          <button type="button" onclick="openSetupFolder('weighings')" title="Open FMPYTHONSCOUT/exported_weighings folder">Open Folder</button>
+        </div>
+      </div>
+
+      <div class="settings-foot">
+        <div class="group" style="gap:8px">
+          <button type="button" onclick="runVerify()" data-tip-title="Verify Engine Math &amp; Tests"
+            data-tip-body="Runs the automated test suite covering rating math, curves, dev calculations, and database queries.">Verify Math</button>
+          <span class="pill" id="parityBadge" style="display:none">Unchecked</span>
+        </div>
+        <div class="group" style="gap:8px;margin-left:auto">
+          <span id="formulaSaveNotice" class="save-notice" role="status" aria-live="polite"></span>
+          <button type="button" onclick="applyConfig({reset: true})">Reset Defaults</button>
+          <button type="button" id="btnSaveGlobalFormulas" hidden onclick="applyConfig({global: true})">Save to config.json</button>
+          <button type="button" class="primary" id="btnSaveFormulas" onclick="applyConfig()">Save &amp; Apply</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="bar">
+    <select id="fScope" onchange="onScopeChange()" data-tip-title="Player Pool Scope"
+      data-tip-body="Switch between your managed squad, all 50,000+ players in the save, or a club name filter.">
+      <option value="my_club">My Club</option>
+      <option value="all">All Players</option>
+      <option value="club">Club Filter</option>
+    </select>
+    <input id="fClub" type="text" placeholder="Club name..." style="display:none; width:135px">
+    <input id="fSearch" type="text" placeholder="Search name / club / UID..."
+      data-tip-title="Quick Search" data-tip-body="Filter by player name, club name, or Unique ID.">
+    <select id="fPos" data-tip-title="Filter by Position"
+      data-tip-body="Keep players with >= Min Position Rating at this position.">
+      <option value="">All Positions</option>
+    </select>
+    <button id="rolePickerBtn" type="button" onclick="toggleSelectionPop(event, 'roles')"
+      data-tip-title="Target Role Columns (Multi-Select)"
+      data-tip-body="Add one or more role score columns. Click: single · Ctrl+Click: toggle · Shift+Click: select range A to B."><span
+        id="roleBtnLabel">Target Roles</span></button>
+    <select id="fLimit" data-tip-title="Rows Per Page"
+      data-tip-body="Players shown per page (filtering and sorting still scan all players in the database).">
+      <option value="100">100 / page</option>
+      <option value="200" selected>200 / page</option>
+      <option value="500">500 / page</option>
+      <option value="1000">1000 / page</option>
+    </select>
+    <div class="group pager" id="pager" style="display:none">
+      <button id="btnPrevPage" type="button" class="pager-btn" onclick="stepPage(-1)" data-tip-title="Previous Page"
+        data-tip-body="Show previous page of matched players.">‹ Prev</button>
+      <span class="pager-info">Page <input id="pageInput" type="number" min="1" value="1"
+          onchange="goToPage(this.value)" onkeydown="if(event.key==='Enter'){this.blur();}" data-tip-title="Go to Page"
+          data-tip-body="Enter a page number and press Enter."> / <span id="pageTotal">1</span></span>
+      <button id="btnNextPage" type="button" class="pager-btn" onclick="stepPage(1)" data-tip-title="Next Page"
+        data-tip-body="Show next page of matched players.">Next ›</button>
+    </div>
+    <button class="primary" onclick="runQuery()">Run</button>
+    <button id="btnQuickFilters" onclick="toggleFilterModal()" data-tip-title="Advanced &amp; Quick Scouting Filters"
+      data-tip-body="Open full filter screen: Free Transfers, Expiring Contracts, Gender, EU Nationals, Home-Grown, Loans, Footedness, Ability &amp; Personality presets.">Filters
+      (<span id="advFilterCount">0</span>)</button>
+    <button id="btnClearFilters" onclick="clearColFilters()" style="display:none" data-tip-title="Clear All Filters"
+      data-tip-body="Clears all inline column filters and advanced filter specifications.">Clear Filters</button>
+    <div class="toolbar-hints">
+      <span class="multisort-hint" id="rowActionHint" title="Player row controls"><kbd>Click</kbd> profile · <kbd>R-Click</kbd> copy</span>
+      <span class="multisort-hint" id="multiSortHint" title="Combine multiple numeric columns into a combined sort"><kbd>Ctrl+Click</kbd> multi-sort · <kbd>Ctrl+R-Click</kbd> clear</span>
+    </div>
+  </div>
+
+  <div class="wrap freeze-col0" id="tableWrap">
+    <table id="grid">
+      <colgroup id="colgroup"></colgroup>
+      <thead>
+        <tr id="thead"></tr>
+        <tr id="theadFilters"></tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+
+  <!-- Popup Column Customizer with top-right X close button -->
+  <div id="colModalBackdrop" onclick="if (event.target === this) closeColModal()">
+    <div id="colModal" role="dialog" aria-label="Edit Table Columns">
+      <div class="modal-head">
+        <h2>Edit Visible Columns &amp; Order</h2>
+        <button class="close-x" onclick="closeColModal()" title="Close" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-presets">
+        <span class="muted">Presets:</span>
+        <button onclick="applyColPreset('default')">Clean Default</button>
+        <button onclick="applyColPreset('scouting')">Roles + Hidden + Dev%</button>
+        <button onclick="applyColPreset('wonderkid')">Wonderkids</button>
+        <button onclick="applyColPreset('compact')">Compact</button>
+        <input id="colSearch" type="text" placeholder="Filter columns..."
+          style="margin-left:auto; width:190px; height:26px;" oninput="renderColModalBody()">
+      </div>
+      <div class="modal-body">
+        <div class="modal-pane">
+          <p class="pane-title">Active Columns (<span id="activeCount">0</span>)</p>
+          <div id="activeColList"></div>
+        </div>
+        <div class="modal-pane" id="allColsPane"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Player Detail Drawer -->
+  <aside id="drawer">
+    <div id="drawerHead">
+      <strong id="dTitle"></strong>
+      <div class="group">
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer" data-tip-title="Show All Raw Fields"
+          data-tip-body="Temporarily reveals unused GK/outfield stats and all 79 roles."><input type="checkbox"
+            id="drawerRawToggle" onchange="toggleDrawerRaw()"> Show All Raw</label>
+        <button class="close-x" onclick="closeDrawer()" title="Close" aria-label="Close">✕</button>
+      </div>
+    </div>
+    <div id="drawerBody"></div>
+  </aside>
+
+  <div id="hoverTip">
+    <div class="tt-title" id="ttTitle"></div>
+    <div class="tt-body" id="ttBody"></div>
+  </div>
+  <div id="colCtxMenu" onclick="event.stopPropagation()"></div>
+  <div id="nationPop" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()">
+    <div class="np-head">
+      <input id="nationPopSearch" type="text" placeholder="Search country (Turkey, Germany, TR...)"
+        oninput="renderNationPopList()">
+      <button class="mini-btn" id="nationPopClear" onclick="clearNationFilter()">Clear</button>
+    </div>
+    <div id="nationPopList"></div>
+  </div>
+  <div id="selectionPop" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()">
+    <div class="np-head">
+      <input id="selectionPopSearch" type="text" placeholder="Search role (TW, OOP, AF, Forward...)"
+        oninput="renderSelectionList()">
+      <button class="mini-btn" id="selectionPopClear" onclick="clearPickerSelection()">Clear</button>
+    </div>
+    <div class="rp-help">
+      <span>Click: single · Ctrl+Click: toggle · Shift+Click: range A→B</span>
+      <span id="skillMatchModeWrap" class="skill-mode-wrap" hidden>
+        <button type="button" id="btnSkillModeAll" class="mini-btn active" onclick="setModalSkillMode('all')"
+          title="Player must have ALL selected special skills">All</button>
+        <button type="button" id="btnSkillModeAny" class="mini-btn" onclick="setModalSkillMode('any')"
+          title="Player has ANY of the selected special skills">Any</button>
+      </span>
+    </div>
+    <div id="roleSimplifyBar" class="rp-simplify" hidden>
+      <label
+        title="Optional: when checked, collapses role columns to the 10 FM27 Positional ratings instead of role-specific ratings">
+        <input type="checkbox" id="chkSimplifyRoles" onchange="toggleSimplifyRoles(this.checked)">
+        <span>Use Positional (10 groups)</span>
+      </label>
+      <span id="roleSimplifyHint" class="rp-simplify-hint"></span>
+    </div>
+    <div id="selectionPopList"></div>
+  </div>
+  <div id="copyToast"></div>
+  <div id="saveToast" role="status" aria-live="polite"></div>
+  <div id="colDragGhost"></div>
+
+  <!-- Self-contained Config / Layout Manager Modal -->
+  <div id="profileModalBackdrop" onclick="if (event.target === this) closeProfileModal()">
+    <div id="profileModal" role="dialog" aria-label="Saved Configs and Layouts">
+      <div class="modal-head">
+        <h2>Saved Configs &amp; Layouts (logic\profiles)</h2>
+        <button class="close-x" onclick="closeProfileModal()" title="Close" aria-label="Close">✕</button>
+      </div>
+      <div class="prof-info-bar">
+        <span>Auto-Load: <strong id="profAutoInfo">None</strong></span>
+        <span>Active: <strong id="profActiveInfo">Custom / Unsaved</strong></span>
+        <span>Selected: <strong id="profSelInfo">None</strong></span>
+      </div>
+      <div class="prof-save-bar">
+        <input id="profNewName" type="text" placeholder="Save current columns, sizes, filters &amp; all settings as..."
+          onkeydown="if (event.key === 'Enter') saveProfileAction(false)">
+        <button class="primary" onclick="saveProfileAction(false)">Save New</button>
+      </div>
+      <div id="profMsg"></div>
+      <div id="profileList"></div>
+      <div class="prof-actions-bar">
+        <button class="primary" id="btnProfLoad" onclick="loadSelectedProfile()" disabled>Load Selected</button>
+        <button id="btnProfOverwrite" onclick="startProfileAction('overwrite')" disabled>Overwrite</button>
+        <button id="btnProfRename" onclick="startProfileAction('rename')" disabled>Rename</button>
+        <button id="btnProfAuto" onclick="toggleAutoLoadSelected()" disabled>Set Auto-Load</button>
+        <button class="danger" id="btnProfDelete" onclick="startProfileAction('delete')" style="margin-left:auto"
+          disabled>Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Quick & Advanced Scouting Filters Modal -->
+  <div id="filterModalBackdrop" onclick="if (event.target === this) closeFilterModal()">
+    <div id="filterModal" role="dialog" aria-label="Advanced Scouting Filters">
+      <div class="modal-head">
+        <h2>Quick &amp; Advanced Filters</h2>
+        <button class="close-x" onclick="closeFilterModal()" title="Close" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-presets">
+        <span class="muted">Quick Specs:</span>
+        <button onclick="applyQuickFilterPreset('free')">Free Transfers</button>
+        <button onclick="applyQuickFilterPreset('bosman')">Bosman (&le;6m)</button>
+        <button onclick="applyQuickFilterPreset('exp12')">Expiring (&le;12m)</button>
+        <button onclick="applyQuickFilterPreset('eu')">EU Nationals</button>
+        <button onclick="applyQuickFilterPreset('wonderkids')">Wonderkids (&le;21, PA &ge;150)</button>
+        <button onclick="applyQuickFilterPreset('model_pros')">Model Pros (Prof &ge;16)</button>
+      </div>
+      <div class="qf-preset-bar">
+        <div class="qf-group">
+          <span class="qf-label">Quick Filter Filters:</span>
+          <select id="qfSelect" onfocus="refreshQuickFiltersList()" title="Saved Quick Filter presets (separate from inline table column filters)"></select>
+          <button type="button" class="mini-btn primary" id="btnQfLoad" onclick="loadSelectedQuickFilter()">Load</button>
+          <button type="button" class="mini-btn" id="btnQfRename" onclick="openQuickFilterRename()">Rename</button>
+          <button type="button" class="mini-btn danger" id="btnQfDelete" onclick="deleteSelectedQuickFilter()">Delete</button>
+        </div>
+        <div class="qf-group">
+          <input id="qfNameInput" type="text" placeholder="Save current quick filters as..." onkeydown="if (event.key === 'Enter') saveQuickFilterAction()">
+          <button type="button" class="mini-btn" onclick="saveQuickFilterAction()">Save</button>
+        </div>
+        <div class="qf-rename-bar" id="qfRenameBar" hidden>
+          <span class="muted">Rename to:</span>
+          <input id="qfRenameInput" type="text" placeholder="New quick filter name..." onkeydown="if (event.key === 'Enter') confirmQuickFilterRename(); if (event.key === 'Escape') cancelQuickFilterRename();">
+          <button type="button" class="mini-btn primary" onclick="confirmQuickFilterRename()">Save Name</button>
+          <button type="button" class="mini-btn" onclick="cancelQuickFilterRename()">Cancel</button>
+        </div>
+        <span id="qfMsg" class="qf-msg" role="status" aria-live="polite"></span>
+      </div>
+      <div class="fm-body">
+        <div class="fm-grid">
+          <div class="scard">
+            <h3>Contract &amp; Financial</h3>
+            <div class="srow"><label>Free Agents Only (Free Transfer)</label><input type="checkbox" id="afFree"></div>
+            <div class="srow"><label>Contract Expiry</label>
+              <select id="afContract" class="fm-wide">
+                <option value="">Any Contract</option>
+                <option value="free_or_6">Free or &le; 6 Months</option>
+                <option value="free_or_12">Free or &le; 12 Months</option>
+                <option value="free_or_24">Free or &le; 24 Months</option>
+                <option value="exp_6">Expiring &le; 6 Months</option>
+                <option value="exp_12">Expiring &le; 12 Months</option>
+                <option value="exp_24">Expiring &le; 24 Months</option>
+              </select>
+            </div>
+            <div class="srow" data-tip-title="Loan Status Filter"
+              data-tip-body="Exclude On Loan hides loaned players from other clubs while still showing your own club's players (including your players loaned out elsewhere).">
+              <label>Loan Status</label>
+              <select id="afLoan" class="fm-wide">
+                <option value="">Any Loan Status</option>
+                <option value="exclude">Exclude On Loan</option>
+                <option value="only">Only On Loan</option>
+              </select>
+            </div>
+            <div class="srow"><label id="afValLbl">Max Value (€)</label><input id="afValMax" type="text"
+                placeholder="e.g. 5M"></div>
+            <div class="srow"><label id="afWageLbl">Max Yearly Wage (€)</label><input id="afWageMax" type="text"
+                placeholder="e.g. 1.5M"></div>
+          </div>
+
+          <div class="scard">
+            <h3>Eligibility, Physical &amp; Pool</h3>
+            <div class="srow" data-tip-title="Gender Filter (fmsave ClubGender)"
+              data-tip-body="Uses fmsave's ClubGender on current, loan parent, team, and home-grown clubs. Unattached free agents without club/HG history stay tagged Unknown.">
+              <label>Gender</label>
+              <select id="afGender" class="fm-wide">
+                <option value="exclude_women" selected>Exclude Women (Default · Men + Unknown FA)</option>
+                <option value="all">All Players (Men &amp; Women)</option>
+                <option value="men">Men Only (Known Men Clubs / HG)</option>
+                <option value="women">Women Only (Women Clubs / HG)</option>
+              </select>
+            </div>
+            <div class="srow"><label>EU Nationality</label>
+              <select id="afEu" class="fm-wide">
+                <option value="">Any Citizenship</option>
+                <option value="eu">EU National (EU-27)</option>
+                <option value="eea">EU + EEA / Swiss</option>
+                <option value="non_eu">Non-EU Only</option>
+              </select>
+            </div>
+            <div class="srow"><label>Home-Grown / Domestic</label>
+              <select id="afHg" class="fm-wide">
+                <option value="">Any Registration</option>
+                <option value="nation">HG in My Club's Nation</option>
+                <option value="club">HG at My Managed Club</option>
+                <option value="domestic">Domestic National (Club Nation)</option>
+              </select>
+            </div>
+            <div class="srow"><label>Strong Foot</label>
+              <select id="afFoot" class="fm-wide">
+                <option value="">Any Foot</option>
+                <option value="left">Left Foot &ge; 15</option>
+                <option value="right">Right Foot &ge; 15</option>
+                <option value="both">Either Foot (Both &ge; 15)</option>
+                <option value="left_dom">Left Stronger than Right</option>
+                <option value="right_dom">Right Stronger than Left</option>
+              </select>
+            </div>
+            <div class="srow"><label>Height (cm)</label>
+              <div class="fm-pair"><input id="afHMin" type="text" placeholder="min"><input id="afHMax" type="text"
+                  placeholder="max"></div>
+            </div>
+            <div class="srow"><label>Pool Scope</label>
+              <select id="afScope" class="fm-wide">
+                <option value="my_club">My Club</option>
+                <option value="all">All Players</option>
+                <option value="club">Club Filter</option>
+              </select>
+            </div>
+            <div class="srow"><label>Position Filter</label><select id="afPos" class="fm-wide">
+                <option value="">All Positions</option>
+              </select></div>
+          </div>
+
+          <div class="scard">
+            <h3>Ability, Dev &amp; Personality</h3>
+            <div class="srow"><label for="afSkillMin">Special skills amount</label>
+              <div class="fm-pair"><input id="afSkillMin" type="number" min="0" step="1" placeholder="min"
+                  aria-label="Minimum player special skills"><input id="afSkillMax" type="number" min="0" step="1"
+                  placeholder="max" aria-label="Maximum player special skills"></div>
+            </div>
+            <div class="srow">
+              <label for="afSkillsBtn">Specific special skills</label>
+              <button id="afSkillsBtn" type="button" class="fm-wide fm-picker-btn" aria-controls="selectionPop"
+                aria-expanded="false" onclick="toggleSelectionPop(event, 'skills')"
+                data-tip-title="Filter by Specific Special Skills"
+                data-tip-body="Pick one or more player special skills. Click: single · Ctrl+Click: toggle · Shift+Click: range A→B."><span
+                  class="fm-picker-lbl" id="afSkillsBtnLabel">Any Skill</span><span
+                  class="fm-picker-caret">▾</span></button>
+            </div>
+            <div class="srow"><label>Age</label>
+              <div class="fm-pair"><input id="afAgeMin" type="text" placeholder="min"><input id="afAgeMax" type="text"
+                  placeholder="max"></div>
+            </div>
+            <div class="srow"><label>CA (1-200)</label>
+              <div class="fm-pair"><input id="afCaMin" type="text" placeholder="min"><input id="afCaMax" type="text"
+                  placeholder="max"></div>
+            </div>
+            <div class="srow"><label>PA (1-200)</label>
+              <div class="fm-pair"><input id="afPaMin" type="text" placeholder="min"><input id="afPaMax" type="text"
+                  placeholder="max"></div>
+            </div>
+            <div class="srow"><label>Min Gap / Min Dev%</label>
+              <div class="fm-pair"><input id="afGapMin" type="text" placeholder="Gap"><input id="afDevMin" type="text"
+                  placeholder="Dev%"></div>
+            </div>
+            <div class="srow"><label>Min Prof / Amb / Det</label>
+              <div class="fm-pair"><input id="afProfMin" type="text" placeholder="Prf" style="width:46px"><input
+                  id="afAmbMin" type="text" placeholder="Amb" style="width:46px"><input id="afDetMin" type="text"
+                  placeholder="Det" style="width:46px"></div>
+            </div>
+            <div class="srow"><label>Min Pres / Cons / ImpM</label>
+              <div class="fm-pair"><input id="afPresMin" type="text" placeholder="Prs" style="width:46px"><input
+                  id="afConsMin" type="text" placeholder="Con" style="width:46px"><input id="afImpMin" type="text"
+                  placeholder="Imp" style="width:46px"></div>
+            </div>
+            <div class="srow"><label>Max Injury Proneness</label><input id="afInjMax" type="text" placeholder="e.g. 8">
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="fm-foot">
+        <button class="danger" onclick="clearColFilters(); syncFilterModalFromState();">Reset All Filters</button>
+        <div class="group">
+          <button onclick="closeFilterModal()">Cancel</button>
+          <button class="primary" onclick="applyFilterModal()">Apply Filters</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="savePop" onclick="event.stopPropagation()">
+    <div class="rp-help" style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+      <span>Live FM27 saves folder (newest first)</span>
+      <span class="pill ok" id="savePopBadge" style="font-size:10px;padding:1px 6px">live</span>
+    </div>
+    <div id="savePopList"></div>
+    <div class="ep-foot" id="savePopFoot" hidden>
+      <button type="button" onclick="selectSavePath('')">Unload Save</button>
+    </div>
+  </div>
+
+  <div id="exportPop" onclick="event.stopPropagation()">
+    <div class="rp-help" style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+      <span>Click: single · Ctrl/Shift/box: multi</span>
+      <span class="pill ok" style="font-size:10px;padding:1px 6px">live</span>
+    </div>
+    <div id="exportPopList"></div>
+    <div class="ep-foot">
+      <button onclick="clearMergedExports()">Full Save (Clear)</button>
+      <button id="btnApplyExports" class="primary" onclick="applyMergedExports()">Apply Selected</button>
+    </div>
+  </div>
+
+  <!-- Initialization, Cross-Platform Paths, BepInEx & Visual Guide Modal -->
+  <div id="setupModalBackdrop" onclick="if (event.target === this) closeSetupModal()">
+    <div id="setupModal" role="dialog" aria-label="FMPYTHONSCOUT Setup and Guide">
+      <div class="modal-head setup-modal-head">
+        <div class="group" style="gap:10px">
+          <h2>FMPYTHONSCOUT Setup</h2>
+          <span class="pill ok" id="setupOsPill">Detecting OS...</span>
+        </div>
+        <button class="close-x" onclick="closeSetupModal()" title="Close" aria-label="Close">✕</button>
+      </div>
+
+      <div class="setup-steps" role="tablist">
+        <button type="button" class="setup-tab active" id="setupTab1" onclick="setSetupStep(1)">
+          <span class="setup-step-num">1</span>
+          <span>Folders &amp; Paths</span>
+        </button>
+        <button type="button" class="setup-tab" id="setupTab2" onclick="setSetupStep(2)">
+          <span class="setup-step-num">2</span>
+          <span>BepInEx Exporter</span>
+        </button>
+        <button type="button" class="setup-tab" id="setupTab3" onclick="setSetupStep(3)">
+          <span class="setup-step-num">3</span>
+          <span>CSV Export Guide (6 Steps)</span>
+        </button>
+      </div>
+
+      <div class="setup-body">
+        <!-- STEP 1: OS & PATHS -->
+        <section class="setup-pane active" id="setupPane1">
+          <div class="setup-top-strip">
+            <p class="setup-lead">Confirm your FM27 folders below — defaults are auto-detected for <strong>Windows</strong>, <strong>macOS</strong>, and <strong>Linux (Steam/Proton)</strong>.</p>
+            <div class="setup-os-pills">
+              <button type="button" class="mini-btn setup-os-btn" data-os="windows" onclick="selectSetupGuideOs('windows')">Windows</button>
+              <button type="button" class="mini-btn setup-os-btn" data-os="macos" onclick="selectSetupGuideOs('macos')">macOS</button>
+              <button type="button" class="mini-btn setup-os-btn" data-os="linux" onclick="selectSetupGuideOs('linux')">Linux</button>
+            </div>
+          </div>
+
+          <details class="setup-tip-details">
+            <summary>Show default FM27 folder locations for this OS</summary>
+            <div class="setup-os-hint" id="setupPathsOsHint"></div>
+          </details>
+
+          <div class="setup-card">
+            <div class="setup-card-head">
+              <h3>FM27 Saves Folder <span class="setup-code-tag">games</span></h3>
+              <span class="pill" id="setupGamesStatus">Checking...</span>
+            </div>
+            <p class="setup-desc">Folder containing your <code>.fm</code> save files. Leave blank to use your OS default.</p>
+            <div class="setup-path-row">
+              <input id="setupGamesDir" type="text" placeholder="Auto-detected FM27 games folder..." onchange="saveSetupPathText('games_dir', this.value)">
+              <button type="button" onclick="autoDetectSetupPath('games_dir')">Auto-Detect</button>
+              <button type="button" onclick="browseSetupFolder('games_dir')">Browse...</button>
+              <button type="button" onclick="openSetupFolder('games')">Open</button>
+            </div>
+            <div class="setup-subpath">Resolved: <code id="setupGamesResolved"></code></div>
+          </div>
+
+          <div class="setup-card">
+            <div class="setup-card-head">
+              <h3>CSV Exports Folder <span class="setup-code-tag">Import CSV</span></h3>
+              <span class="pill ok" id="setupExportsStatus">Self-Contained</span>
+            </div>
+            <p class="setup-desc">Kept self-contained inside <code>logic/exports</code> so moving the app never breaks your setup. Step 2 points BepInEx here automatically.</p>
+            <div class="setup-path-row">
+              <input id="setupExportsDir" type="text" value="logic/exports" placeholder="logic/exports" onchange="saveSetupPathText('exports_dir', this.value)">
+              <button type="button" onclick="resetSetupExportsDefault()">Default</button>
+              <button type="button" onclick="copySetupExportsPath()">Copy Path</button>
+              <button type="button" onclick="openSetupFolder('exports')">Open</button>
+            </div>
+            <div class="setup-subpath">Resolved: <code id="setupExportsResolved"></code></div>
+          </div>
+
+          <div class="setup-card">
+            <div class="setup-card-head">
+              <h3>Player Facepack Folder</h3>
+              <span class="pill" id="setupFacepackStatus">Optional · Disabled</span>
+            </div>
+            <p class="setup-desc">Optional — leave blank if you don't use a facepack. Link your facepack folder to display player portraits in the profile panel.</p>
+            <div class="setup-path-row">
+              <input id="setupFacepackDir" type="text" placeholder="Optional — select your facepack folder (e.g. Sortitoutsi / DF11)" onchange="saveSetupPathText('facepack_dir', this.value)">
+              <button type="button" onclick="browseSetupFolder('facepack_dir')">Browse...</button>
+              <button type="button" onclick="clearSetupFacepack()">Clear</button>
+            </div>
+            <div class="setup-subpath" id="setupFacepackResolvedRow" hidden>Linked: <code id="setupFacepackResolved"></code></div>
+          </div>
+        </section>
+
+        <!-- STEP 2: BEPINEX FM VIEW EXPORTER -->
+        <section class="setup-pane" id="setupPane2">
+          <div class="setup-compare">
+            <div class="setup-compare-col">
+              <div class="setup-compare-title">Other Scout Tools (Save File Only)</div>
+              <p>Read CA/PA and attributes from <code>.fm</code> saves, but <strong>cannot use FM27's live in-game Transferable / Loanable filters</strong> (player interest is calculated live in the FM UI, not stored statically in saves).</p>
+            </div>
+            <div class="setup-compare-col highlight">
+              <div class="setup-compare-title">FMPYTHONSCOUT (Save + BepInEx CSV)</div>
+              <p>Connects both: the read-only <strong>FM View Exporter</strong> mod exports your live in-game <em>Interested in Transfer / Loan</em> <code>Unique ID</code> list into <code>logic/exports</code>, and we merge it with full <code>.fm</code> save data.</p>
+            </div>
+          </div>
+
+          <div class="setup-card">
+            <div class="setup-card-head">
+              <div class="setup-step-title">
+                <span class="setup-badge-num">1</span>
+                <h3>Install FM View Exporter (One-Time Setup)</h3>
+              </div>
+              <div class="group" style="gap:6px;flex-wrap:wrap">
+                <div class="setup-os-pills">
+                  <button type="button" class="mini-btn setup-os-btn" data-os="windows" onclick="selectSetupGuideOs('windows')">Windows</button>
+                  <button type="button" class="mini-btn setup-os-btn" data-os="macos" onclick="selectSetupGuideOs('macos')">macOS</button>
+                  <button type="button" class="mini-btn setup-os-btn" data-os="linux" onclick="selectSetupGuideOs('linux')">Linux</button>
+                </div>
+                <a class="setup-ext-btn" href="https://github.com/ElectroHugin/FM-View-Exporter/releases" target="_blank" rel="noopener noreferrer">Download Mod ↗</a>
+              </div>
+            </div>
+            <div id="setupBepinexOsGuide"></div>
+          </div>
+
+          <div class="setup-card setup-card-auto">
+            <div class="setup-card-head">
+              <div class="setup-step-title">
+                <span class="setup-badge-num auto">2</span>
+                <h3>Auto-Configure Exporter</h3>
+              </div>
+              <span class="pill ok">Automatic · No Manual Editing</span>
+            </div>
+            <p class="setup-desc">You do <strong>not</strong> edit any config file yourself. Select your Football Manager 27 install folder below and click <strong>Auto-Configure Exporter</strong> — FMPYTHONSCOUT writes <code>de.electrohugin.fmviewexporter.cfg</code> automatically so CSVs save straight into <code>logic/exports</code>.</p>
+
+            <div class="setup-status-strip">
+              <span class="pill" id="chkFmDir">FM27 Folder</span>
+              <span class="pill" id="chkBepDir">BepInEx</span>
+              <span class="pill" id="chkPlugin">FMViewExporter.dll</span>
+              <span class="pill" id="chkCfgSync">Config Synced</span>
+            </div>
+
+            <div class="setup-path-row">
+              <input id="setupFmGameDir" type="text" placeholder="Path to Football Manager 27 install folder (where fm.exe sits)..." onchange="saveSetupPathText('fm_game_dir', this.value)">
+              <button type="button" onclick="autoDetectSetupPath('fm_game_dir')">Auto-Detect</button>
+              <button type="button" onclick="browseSetupFolder('fm_game_dir')">Browse...</button>
+            </div>
+
+            <div class="setup-hotkey-row">
+              <label for="setupHotkey" class="setup-inline-lbl">Export Hotkey</label>
+              <input id="setupHotkey" type="text" value="F8" placeholder="F8" style="width:96px;text-align:center;font-weight:600" oninput="updateSetupCfgPreview()">
+              <button type="button" class="primary" style="margin-left:auto" onclick="writeBepinexConfigAction()">Auto-Configure Exporter</button>
+            </div>
+
+            <details class="setup-cfg-details">
+              <summary>Advanced: Preview or copy generated <code>.cfg</code> file (only if configuring manually)</summary>
+              <div style="margin-top:8px;display:flex;justify-content:flex-end">
+                <button type="button" class="mini-btn" onclick="copyRecommendedCfg()">Copy .cfg</button>
+              </div>
+              <pre class="setup-cfg-pre" id="setupCfgPreview"></pre>
+            </details>
+          </div>
+        </section>
+
+        <!-- STEP 3: INTERACTIVE 6-STEP ANNOTATED VISUAL WALKTHROUGH & 1-COLUMN CSV GUIDE -->
+        <section class="setup-pane" id="setupPane3">
+          <div class="setup-card setup-view-bar">
+            <div class="setup-card-head">
+              <div>
+                <h3>1-Column FM27 View <span class="setup-code-tag">FOREXPORTPLAYERDATABASEUIDONLY.fmf</span></h3>
+                <p class="setup-desc" style="margin-top:4px">Installs our ready-made 1-column <strong>Unique ID</strong> view into your FM27 <code>views/</code> folder for Slides 2–3.</p>
+              </div>
+              <div class="group" style="gap:8px;flex-wrap:wrap">
+                <span class="pill" id="setupUidViewStatus">Checking...</span>
+                <button type="button" class="primary" id="btnInstallUidView" onclick="installUidViewAction()">Install 1-Column View</button>
+              </div>
+            </div>
+            <div class="setup-subpath">FM27 Views folder: <code id="setupViewsDir"></code></div>
+          </div>
+
+          <div class="setup-card">
+            <div class="setup-card-head">
+              <h3 id="slideHeaderTitle">Step 1 of 6 · Why You Don't Export the Default View</h3>
+              <div class="group" style="gap:6px">
+                <button type="button" class="mini-btn" id="btnSlidePrev" onclick="stepGuideSlide(-1)">← Prev</button>
+                <button type="button" class="mini-btn" id="btnSlideNext" onclick="stepGuideSlide(1)">Next →</button>
+                <button type="button" class="mini-btn" onclick="openSlideLightbox()" title="Inspect slide fullscreen">⛶ Fullscreen</button>
+              </div>
+            </div>
+
+            <div class="slide-pills" id="slidePills"></div>
+
+            <div class="slide-stage" id="slideStage" onclick="openSlideLightbox()" title="Click to zoom fullscreen">
+              <img id="guideSlideImg" alt="FM27 CSV export guide step" draggable="false">
+              <svg id="guideSlideSvg" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
+            </div>
+
+            <div class="slide-caption" id="slideCaption"></div>
+          </div>
+
+          <details class="setup-tip-details">
+            <summary>Quick Reference · CSV Export Rules &amp; Troubleshooting (1 column · &lt;10k · Merge slices)</summary>
+            <div class="setup-os-hint">
+              <ol class="setup-guide-list">
+                <li><strong>1 column (<code>Unique ID</code>) only:</strong> FMPYTHONSCOUT reads all stats, hidden traits, CA/PA &amp; finances directly from your <code>.fm</code> save. Exporting only <code>Unique ID</code> keeps <code>ScanColumns = false</code>, finishes in seconds, and creates tiny KB files.</li>
+                <li><strong>Keep each export under 10,000 players:</strong> FM27 caps tables at <code>10,000</code> rows. Use <strong>Edit Search</strong> (Position or Age slices) + <strong>Player's interest</strong> until <code>(First 10000 Shown)</code> disappears.</li>
+                <li><strong>Hands off after pressing your hotkey (e.g. <code>F8</code>):</strong> Wait until scrolling stops (or <code>Export fertig</code> appears in <code>BepInEx/LogOutput.log</code>).</li>
+                <li><strong>Live import &amp; merging:</strong> CSVs appear automatically in <strong>Import CSV</strong>. Click 1 file, or check multiple slices (Ctrl/Shift) → <strong>Apply Selected</strong> to merge them.</li>
+                <li><strong>Troubleshooting:</strong> CSV filters pause in <strong>My Club</strong>. On slower PCs, if rows skip, set <code>FramesPerStep = 2</code> and <code>RowsPerStep = 200</code> in <code>de.electrohugin.fmviewexporter.cfg</code>.</li>
+              </ol>
+            </div>
+          </details>
+        </section>
+      </div>
+
+      <div class="fm-foot setup-modal-foot">
+        <div class="group" style="gap:10px;min-width:0;flex:1">
+          <button type="button" onclick="skipSetupWizard()">Skip for Now</button>
+          <span id="setupMsg" class="setup-msg" role="status" aria-live="polite"></span>
+        </div>
+        <div class="group" style="gap:8px">
+          <button type="button" id="btnSetupPrev" onclick="stepSetupWizard(-1)">← Back</button>
+          <button type="button" id="btnSetupNext" onclick="stepSetupWizard(1)">Next →</button>
+          <button type="button" class="primary" id="btnSetupFinish" onclick="finishSetupWizard()">Save &amp; Finish</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Manual Updates Modal (GitHub Release + Python Libraries) -->
+  <div id="updateModalBackdrop" onclick="if (event.target === this) closeUpdatesModal()">
+    <div id="updateModal" role="dialog" aria-label="Check for Updates">
+      <div class="modal-head">
+        <div class="group">
+          <h2>Updates &amp; Library Status</h2>
+          <span class="pill" id="updOverallPill">Manual · Never Forced</span>
+        </div>
+        <button class="close-x" onclick="closeUpdatesModal()" title="Close" aria-label="Close">✕</button>
+      </div>
+      <div class="upd-body">
+        <div class="setup-card">
+          <div class="setup-card-head">
+            <h3>FMPYTHONSCOUT Application (GitHub)</h3>
+            <span class="pill" id="updAppStatus">Checking...</span>
+          </div>
+          <div class="upd-row">
+            <span>Installed: <strong id="updAppCur">-</strong> · Latest: <strong id="updAppLatest">-</strong></span>
+            <a id="updAppLink" class="mini-link-btn" href="#" target="_blank" rel="noopener noreferrer" hidden>Open Release ↗</a>
+          </div>
+          <p class="setup-desc" id="updAppMsg"></p>
+          <pre class="setup-cfg-pre" id="updAppNotes" hidden></pre>
+        </div>
+
+        <div class="setup-card">
+          <div class="setup-card-head">
+            <h3>Python Runtime Libraries (PyPI)</h3>
+            <button type="button" class="mini-btn primary" id="btnUpgradeAllLibs" onclick="upgradeLibrariesAction(null)" hidden>Update Outdated</button>
+          </div>
+          <p class="setup-desc">Checked automatically on startup. Updates are never installed automatically — click update only when you want to upgrade.</p>
+          <div class="upd-lib-list" id="updLibList"></div>
+          <div class="upd-restart-note" id="updRestartNote" hidden>Update complete. Restart FMPYTHONSCOUT whenever convenient to use the new version.</div>
+        </div>
+      </div>
+      <div class="fm-foot">
+        <span class="muted" id="updMetaLine">Checked once on launch</span>
+        <div class="group">
+          <button type="button" id="btnCheckUpdatesNow" onclick="manualCheckUpdates()">Check Again</button>
+          <button type="button" class="primary" onclick="closeUpdatesModal()">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Lightbox for Annotated Guide Slides -->
+  <div id="slideLightbox" onclick="if (event.target === this) closeSlideLightbox()">
+    <div class="slb-shell">
+      <div class="slb-head">
+        <strong id="slbTitle">Step 1 of 6</strong>
+        <div class="group">
+          <button type="button" class="mini-btn" onclick="stepGuideSlide(-1)">← Prev</button>
+          <button type="button" class="mini-btn" onclick="stepGuideSlide(1)">Next →</button>
+          <button type="button" class="close-x" onclick="closeSlideLightbox()" title="Close" aria-label="Close">✕</button>
+        </div>
+      </div>
+      <div class="slide-stage slb-stage">
+        <img id="slbImg" alt="FM27 CSV export guide slide fullscreen" draggable="false">
+        <svg id="slbSvg" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
+      </div>
+      <div class="slide-caption slb-caption" id="slbCaption"></div>
+    </div>
+  </div>
+
+  <!-- Save Loading Dimmed Overlay -->
+  <div id="saveLoadingOverlay" role="status" aria-live="polite" aria-busy="true">
+    <div class="load-card">
+      <div class="load-spinner" aria-hidden="true"></div>
+      <div class="load-title" id="loadOverlayTitle">Loading Save...</div>
+      <div class="load-sub" id="loadOverlaySub">Reading your FM27 save file, please wait...</div>
+    </div>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+
+</html>

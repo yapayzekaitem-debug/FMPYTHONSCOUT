@@ -1,0 +1,2811 @@
+# language: Python 3.11+, file: logic/qt_ui/dialogs.py, target: Native Qt6 dialogs for MultiSelect, Quick & Advanced Filters (with Quick Filter Filters), Edit Columns, Configs Manager, 3-Step Setup Wizard (with Step 2 auto-install UID view + logic/views), and Updates
+from __future__ import annotations
+
+import copy
+import html as _html
+import math
+import os
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QDesktopServices,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QTabWidget,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
+
+from qt_ui.columns import (
+    ALL_ATTR_NAMES,
+    COL_PRESETS,
+    ColDef,
+    PRIVACY_HIDDEN_ATTR_META,
+    STRICT_GROUP_BY_MEMBER,
+    STRICT_ROLE_GROUPS,
+    _attr_cat,
+    col_tooltip_parts,
+    format_tooltip_html,
+    is_col_hidden_by_privacy,
+)
+from setup_helper import SLIDES_DIR, VIEWS_DIR, install_uid_view, open_folder_in_os
+
+_SLIDE_PALETTE: dict[str, dict[str, Any]] = {
+    "red":   {"stroke": QColor("#ff5a65"), "fill": QColor(255, 90, 101, 44), "badge": QColor("#e53945")},
+    "amber": {"stroke": QColor("#f5b83d"), "fill": QColor(245, 184, 61, 38), "badge": QColor("#d99316")},
+    "green": {"stroke": QColor("#3fb950"), "fill": QColor(63, 185, 80, 44),  "badge": QColor("#2ea043")},
+    "blue":  {"stroke": QColor("#58a6ff"), "fill": QColor(88, 166, 255, 44), "badge": QColor("#2f81f7")},
+}
+
+GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
+    {
+        "index": 1,
+        "pill": "1. The Problem",
+        "title": "Step 1 of 6 · Why You Must NOT Export the Default View (>10k & 13 Columns)",
+        "caption": (
+            "<b>Don't press F8 on the default Overview table!</b> Two problems here: "
+            "(1) <b>39,146 Players Found (First 10000 Shown)</b> — FM27 caps the visible table at 10,000 rows, "
+            "so exporting now silently drops ~29,000 players; (2) <b>13 bloated columns</b> slow BepInEx down "
+            "even though FMPYTHONSCOUT already reads every attribute, CA/PA, hidden stat, wage &amp; value directly "
+            "from your <code>.fm</code> save. Start by clicking <b>Overview ▾</b>."
+        ),
+        "boxes": [
+            {"x": 32, "y": 190, "w": 382, "h": 38, "color": "red"},
+            {"x": 86, "y": 229, "w": 1790, "h": 28, "color": "amber"},
+            {"x": 1732, "y": 184, "w": 158, "h": 46, "color": "green"},
+        ],
+        "arrows": [
+            {"x1": 222, "y1": 345, "x2": 222, "y2": 235, "color": "red"},
+            {"x1": 945, "y1": 420, "x2": 945, "y2": 264, "color": "amber"},
+            {"x1": 1805, "y1": 345, "x2": 1810, "y2": 237, "color": "green"},
+        ],
+        "cards": [
+            {
+                "num": 1, "x": 42, "y": 345, "w": 545, "h": 176, "color": "red",
+                "title": "FM27 caps tables at 10,000 rows!",
+                "lines": [
+                    "Exporting while over 10,000 players",
+                    "are listed cuts off everyone past",
+                    "#10,000. We'll slice <10k in Steps 4–6.",
+                ],
+            },
+            {
+                "num": 2, "x": 625, "y": 420, "w": 645, "h": 198, "color": "amber",
+                "title": "Too many columns = slow & bloated",
+                "lines": [
+                    "FMPYTHONSCOUT already reads every stat,",
+                    "hidden trait, CA/PA, wage & value from",
+                    "your .fm save. Exporting 13 columns is",
+                    "slow and risky — we only need 1 (UID)!",
+                ],
+            },
+            {
+                "num": 3, "x": 1315, "y": 345, "w": 560, "h": 156, "color": "green",
+                "title": "Click Overview ▾ first",
+                "lines": [
+                    "Open the view menu to replace all 13",
+                    "columns with a single Unique ID column.",
+                ],
+            },
+        ],
+    },
+    {
+        "index": 2,
+        "pill": "2. Import View",
+        "title": "Step 2 of 6 · Switch to a 1-Column Unique ID View",
+        "caption": (
+            "In the <b>Overview ▾</b> dropdown: click <b>Import View...</b> to load our bundled 1-column view "
+            "(<code>FOREXPORTPLAYERDATABASEUIDONLY.fmf</code> — click <i>Auto-Install View</i> in Step 2 first!), "
+            "OR click <b>Create Copy Of Current View...</b> and remove every column except <b>Unique ID</b>."
+        ),
+        "boxes": [
+            {"x": 1584, "y": 611, "w": 296, "h": 36, "color": "blue", "dashed": True},
+            {"x": 1584, "y": 714, "w": 296, "h": 36, "color": "green"},
+        ],
+        "arrows": [
+            {"x1": 1480, "y1": 545, "x2": 1576, "y2": 626, "color": "blue"},
+            {"x1": 1480, "y1": 732, "x2": 1576, "y2": 732, "color": "green"},
+        ],
+        "cards": [
+            {
+                "num": 1, "x": 775, "y": 435, "w": 705, "h": 185, "color": "blue",
+                "title": "Option B · Build 1-column view manually",
+                "lines": [
+                    "Click 'Create Copy Of Current View...',",
+                    "delete every column except Unique ID,",
+                    "and save. Only 1 column (UID) is needed!",
+                ],
+            },
+            {
+                "num": 2, "x": 775, "y": 655, "w": 705, "h": 195, "color": "green",
+                "title": "Option A · Click Import View... (Fastest)",
+                "lines": [
+                    "Click 'Auto-Install View' in Tab 2 once,",
+                    "then click Import View... here to load",
+                    "our ready-made 1-column UID view!",
+                ],
+            },
+        ],
+    },
+    {
+        "index": 3,
+        "pill": "3. Load UID View",
+        "title": "Step 3 of 6 · Select FOREXPORTPLAYERDATABASEUIDONLY & Click Load",
+        "caption": (
+            "Select <b>FOREXPORTPLAYERDATABASEUIDONLY</b> in your Local views list and click <b>✓ Load</b>. "
+            "This view displays <b>only 1 column (Unique ID)</b> so FM View Exporter runs with "
+            "<code>ScanColumns = false</code> at maximum speed and creates tiny KB files."
+        ),
+        "boxes": [
+            {"x": 418, "y": 361, "w": 522, "h": 49, "color": "green"},
+            {"x": 1412, "y": 920, "w": 96, "h": 48, "color": "green"},
+        ],
+        "arrows": [
+            {"x1": 675, "y1": 520, "x2": 675, "y2": 418, "color": "green"},
+            {"x1": 1455, "y1": 865, "x2": 1460, "y2": 912, "color": "green"},
+        ],
+        "cards": [
+            {
+                "num": 1, "x": 420, "y": 520, "w": 545, "h": 185, "color": "green",
+                "title": "Select FOREXPORTPLAYERDATABASEUIDONLY",
+                "lines": [
+                    "Minimal 1-column Unique ID view.",
+                    "Zero horizontal scrolling, tiny CSV",
+                    "files, and fast, reliable exports.",
+                ],
+            },
+            {
+                "num": 2, "x": 990, "y": 710, "w": 520, "h": 155, "color": "green",
+                "title": "Click ✓ Load",
+                "lines": [
+                    "Applies the 1-column Unique ID view",
+                    "to your Player Database table.",
+                ],
+            },
+        ],
+    },
+    {
+        "index": 4,
+        "pill": "4. Filter <10k",
+        "title": "Step 4 of 6 · 1-Column View Loaded — Now Click Edit Search to Get Under 10,000",
+        "caption": (
+            "Awesome — only the single <b>Unique ID</b> column is shown. However, the search still matches "
+            "<b>39,146 players (First 10000 Shown)</b>. Set <b>Player's interest</b> if desired "
+            "(e.g. Transfer / Loan interest) and click <b>Edit Search</b> to filter the list below <b>10,000</b>."
+        ),
+        "boxes": [
+            {"x": 86, "y": 228, "w": 86, "h": 26, "color": "green"},
+            {"x": 32, "y": 190, "w": 382, "h": 38, "color": "red"},
+            {"x": 1474, "y": 188, "w": 246, "h": 42, "color": "blue", "dashed": True},
+            {"x": 1776, "y": 127, "w": 114, "h": 42, "color": "green"},
+        ],
+        "arrows": [
+            {"x1": 130, "y1": 360, "x2": 128, "y2": 262, "color": "green"},
+            {"x1": 625, "y1": 390, "x2": 408, "y2": 233, "color": "red"},
+            {"x1": 1595, "y1": 360, "x2": 1595, "y2": 238, "color": "blue"},
+            {"x1": 1830, "y1": 360, "x2": 1833, "y2": 177, "color": "green"},
+        ],
+        "cards": [
+            {
+                "num": 1, "x": 46, "y": 360, "w": 540, "h": 176, "color": "green",
+                "title": "1-column Unique ID view active!",
+                "lines": [
+                    "Only numeric player Unique IDs are",
+                    "shown — ready for lightning-fast,",
+                    "zero-cutoff BepInEx CSV exports.",
+                ],
+            },
+            {
+                "num": 2, "x": 625, "y": 360, "w": 575, "h": 176, "color": "red",
+                "title": "Still over 10,000 players!",
+                "lines": [
+                    "Don't export yet — FM27 hides every",
+                    "player past row 10,000 until you",
+                    "narrow the search below 10,000.",
+                ],
+            },
+            {
+                "num": 3, "x": 1240, "y": 360, "w": 635, "h": 198, "color": "green",
+                "title": "Click Edit Search (and Player's interest)",
+                "lines": [
+                    "Set Player's interest (Transfer / Loan)",
+                    "if scouting realistic targets, then click",
+                    "Edit Search to split into <10k slices!",
+                ],
+            },
+        ],
+    },
+    {
+        "index": 5,
+        "pill": "5. Slice Search",
+        "title": "Step 5 of 6 · Slice by Position or Age (<10,000) & Click Apply",
+        "caption": (
+            "Add a clean slice condition — like a <b>Position</b> (e.g. <code>D (C)</code>) or <b>Age</b> range "
+            "(e.g. 15–21, 22–26, 27+) — so the result drops under <b>10,000</b>. Skip attribute filters here so "
+            "FMPYTHONSCOUT can rank everyone from your <code>.fm</code> save, then click <b>✓ Apply</b>."
+        ),
+        "boxes": [
+            {"x": 66, "y": 294, "w": 296, "h": 200, "color": "green"},
+            {"x": 404, "y": 456, "w": 338, "h": 108, "color": "blue", "dashed": True},
+            {"x": 1796, "y": 1006, "w": 96, "h": 46, "color": "green"},
+        ],
+        "arrows": [
+            {"x1": 825, "y1": 425, "x2": 370, "y2": 438, "color": "green"},
+            {"x1": 825, "y1": 505, "x2": 750, "y2": 505, "color": "blue"},
+            {"x1": 1790, "y1": 910, "x2": 1842, "y2": 998, "color": "green"},
+        ],
+        "cards": [
+            {
+                "num": 1, "x": 825, "y": 325, "w": 715, "h": 222, "color": "green",
+                "title": "Slice by Position or Age to stay <10,000",
+                "lines": [
+                    "Example: pick D (C) on the pitch, or split",
+                    "Age into brackets (15–21, 22–26, 27+).",
+                    "Don't add attribute filters here — let",
+                    "FMPYTHONSCOUT score everyone cleanly!",
+                ],
+            },
+            {
+                "num": 2, "x": 1135, "y": 770, "w": 655, "h": 176, "color": "green",
+                "title": "Click ✓ Apply",
+                "lines": [
+                    "Runs this <10,000 slice. Export multiple",
+                    "slices and merge them all together inside",
+                    "FMPYTHONSCOUT's Import CSV dropdown!",
+                ],
+            },
+        ],
+    },
+    {
+        "index": 6,
+        "pill": "6. Press F8 & Merge",
+        "title": "Step 6 of 6 · Under 10,000 & 1 Column — Press F8 to Export!",
+        "caption": (
+            "<b>6,909 Players Found</b> — <code>(First 10000 Shown)</code> is gone, meaning 100% of matching "
+            "players are in the table! Press <b>F8</b> (or <b>F9</b>) and keep <b>hands off mouse &amp; keyboard</b> "
+            "until scrolling stops. Your CSV lands directly inside <code>FMPYTHONSCOUT/logic/exports</code> and "
+            "appears live in <b>Import CSV</b>. Need more slices? Click <b>Edit Search (1)</b>, export the next "
+            "slice, then check multiple files in Import CSV → <b>Apply Selected</b> to merge them!"
+        ),
+        "boxes": [
+            {"x": 32, "y": 190, "w": 412, "h": 38, "color": "green"},
+            {"x": 1756, "y": 127, "w": 134, "h": 42, "color": "blue"},
+        ],
+        "arrows": [
+            {"x1": 235, "y1": 330, "x2": 235, "y2": 235, "color": "green"},
+            {"x1": 1822, "y1": 310, "x2": 1822, "y2": 177, "color": "blue"},
+        ],
+        "cards": [
+            {
+                "num": 1, "x": 46, "y": 330, "w": 575, "h": 176, "color": "green",
+                "title": "Under 10,000 — 100% of players shown!",
+                "lines": [
+                    "'(First 10000 Shown)' is gone, so zero",
+                    "players will be missed when BepInEx",
+                    "exports this 1-column Unique ID list.",
+                ],
+            },
+            {
+                "num": 2, "x": 500, "y": 565, "w": 920, "h": 202, "color": "green",
+                "title": "Press F8 (or F9) now — hands off mouse & keyboard!",
+                "lines": [
+                    "FM View Exporter auto-scrolls from top to bottom and saves a tiny CSV",
+                    "straight into FMPYTHONSCOUT/logic/exports/ (appears live in Import CSV).",
+                    "Wait until scrolling finishes (or 'Export fertig' in BepInEx/LogOutput.log).",
+                ],
+            },
+            {
+                "num": 3, "x": 1245, "y": 310, "w": 630, "h": 198, "color": "blue",
+                "title": "Want more positions or age slices?",
+                "lines": [
+                    "Click Edit Search (1) for the next slice,",
+                    "press F8 again, then check multiple CSVs",
+                    "in Import CSV → Apply Selected to merge",
+                    "all slices into one combined player pool!",
+                ],
+            },
+        ],
+    },
+)
+
+GUIDE_SLIDE_CAPTIONS = tuple(s["title"] for s in GUIDE_SLIDES)
+
+_BEPINEX_OS_GUIDES: dict[str, str] = {
+    "windows": (
+        "<ol style='margin:4px 0 4px 18px; line-height:1.5;'>"
+        "<li>Click <b>Download FM View Exporter ↗</b> above and grab the latest <code>FMViewExporter-&lt;ver&gt;-setup.exe</code> (or full <code>.zip</code>).</li>"
+        "<li>Run the installer pointing to your FM27 folder (or extract the zip next to <code>fm.exe</code> so <code>winhttp.dll</code> and <code>BepInEx/</code> sit beside it).</li>"
+        "<li>Launch FM27 once (first launch initializes BepInEx in ~1–2 min), then click <b>Auto-Configure Exporter</b> below.</li>"
+        "</ol>"
+    ),
+    "linux": (
+        "<ol style='margin:4px 0 4px 18px; line-height:1.5;'>"
+        "<li>Click <b>Download FM View Exporter ↗</b> above, grab the Windows <code>.zip</code>, and extract it next to <code>fm.exe</code> (<code>steamapps/common/Football Manager 27</code>).</li>"
+        "<li>In Steam → FM27 → <i>Properties → General → Launch Options</i>, paste:<br>"
+        "<code>WINEDLLOVERRIDES=\"winhttp=n,b\" %command%</code></li>"
+        "<li>Click <b>Auto-Configure Exporter</b> below — Wine's <code>Z:\\...</code> path to <code>logic/exports</code> is written automatically.</li>"
+        "</ol>"
+    ),
+    "macos": (
+        "<ol style='margin:4px 0 4px 18px; line-height:1.5;'>"
+        "<li><b>Full <code>.fm</code> save scouting works 100% natively on macOS</b> without any mod.</li>"
+        "<li><b>CrossOver / Whisky (Windows FM27):</b> extract the Windows zip beside <code>fm.exe</code>, add <code>winhttp</code> override (<code>native,builtin</code>), then use Auto-Configure below.</li>"
+        "<li><b>Native macOS FM27:</b> use BepInEx 6 IL2CPP (<code>run_bepinex.sh</code> / <code>libdoorstop.dylib</code>) with <code>FMViewExporter.dll</code> in <code>BepInEx/plugins/FMViewExporter/</code>.</li>"
+        "</ol>"
+    ),
+}
+
+
+class _NoWheelFilter(QObject):
+    """Ignore mouse-wheel events on combo boxes inside scroll areas so scrolling never mutates dropdowns."""
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Wheel:
+            event.ignore()
+            return True
+        return False
+
+
+class InstantTipListWidget(QListWidget):
+    """QListWidget that displays item ToolTipRole instantly (0 ms delay) as the cursor hovers rows."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self._hover_row: int = -1
+
+    def _show_instant_tip(self, pos: QPoint, global_pos: QPoint) -> None:
+        item = self.itemAt(pos)
+        row = self.row(item) if item is not None else -1
+        if row == self._hover_row:
+            return
+        self._hover_row = row
+        if item is not None:
+            tip = item.toolTip()
+            if tip:
+                QToolTip.showText(global_pos + QPoint(14, 14), tip, self)
+                return
+        QToolTip.hideText()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        self._show_instant_tip(event.position().toPoint(), event.globalPosition().toPoint())
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hover_row = -1
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+
+class ClickCheckListWidget(InstantTipListWidget):
+    """QListWidget with instant hover tips, optional single-click exclusive mode (Ctrl+Click multi / Shift+Click range), and strong color highlight."""
+
+    exclusiveSelected = Signal(str)  # emitted when single_click_exclusive plain-clicks a key ("" if deselected)
+
+    def __init__(self, parent: QWidget | None = None, *, single_click_exclusive: bool = False) -> None:
+        super().__init__(parent)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.single_click_exclusive = bool(single_click_exclusive)
+        self._last_row: int = -1
+        self.itemChanged.connect(self._style_item)
+
+    def addItem(self, item: Any) -> None:  # type: ignore[override]
+        super().addItem(item)
+        if isinstance(item, QListWidgetItem):
+            self._style_item(item)
+
+    @staticmethod
+    def _style_item(item: QListWidgetItem) -> None:
+        if not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+            return
+        checked = item.checkState() == Qt.CheckState.Checked
+        f = item.font()
+        f.setBold(checked)
+        item.setFont(f)
+        if checked:
+            item.setBackground(QBrush(QColor("#163458")))
+            item.setForeground(QBrush(QColor("#93c5fd")))
+        else:
+            item.setBackground(QBrush())
+            item.setForeground(QBrush())
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            item = self.itemAt(pos)
+            if item is not None and (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                row = self.row(item)
+                mods = QApplication.keyboardModifiers()
+                is_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                is_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+
+                if self.single_click_exclusive and not is_ctrl and not is_shift:
+                    # Plain click: select ONLY this single item (or deselect if it was already the sole checked item)
+                    checked_rows = [
+                        r for r in range(self.count())
+                        if self.item(r) is not None and self.item(r).checkState() == Qt.CheckState.Checked
+                    ]
+                    already_only = len(checked_rows) == 1 and checked_rows[0] == row
+                    self.blockSignals(True)
+                    for r in range(self.count()):
+                        it = self.item(r)
+                        if it is not None and (it.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                            st = Qt.CheckState.Checked if (r == row and not already_only) else Qt.CheckState.Unchecked
+                            if it.checkState() != st:
+                                it.setCheckState(st)
+                            self._style_item(it)
+                    self.blockSignals(False)
+                    chosen_key = "" if already_only else str(item.data(Qt.ItemDataRole.UserRole) or "")
+                    self.exclusiveSelected.emit(chosen_key)
+                    self._last_row = row
+                    event.accept()
+                    return
+
+                new_state = (
+                    Qt.CheckState.Unchecked
+                    if item.checkState() == Qt.CheckState.Checked
+                    else Qt.CheckState.Checked
+                )
+                if is_shift and self._last_row >= 0:
+                    lo, hi = sorted((self._last_row, row))
+                    for r in range(lo, hi + 1):
+                        it = self.item(r)
+                        if it is not None and (it.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                            it.setCheckState(new_state)
+                else:
+                    item.setCheckState(new_state)
+                self._last_row = row
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.mousePressEvent(event)
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+# ─────────────────────────────────────────────────────────────────────
+# 1. Searchable Multi-Select Picker (Roles / Positions / Nations / Skills)
+# ─────────────────────────────────────────────────────────────────────
+class MultiSelectDialog(QDialog):
+    def __init__(
+        self,
+        title: str,
+        items: list[tuple[str, str]],
+        selected: list[str],
+        *,
+        simplify_option: tuple[str, bool] | None = None,
+        single_click_exclusive: bool = False,
+        tooltips: dict[str, tuple[str, str]] | None = None,
+        icons: dict[str, QIcon] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(460, 520)
+        self._all_items = list(items)
+        self._selected: set[str] = set(selected)
+        self._group_ids: set[str] = {str(g["id"]) for g in STRICT_ROLE_GROUPS}
+        self._tooltips: dict[str, tuple[str, str]] = dict(tooltips or {})
+        self._icons: dict[str, QIcon] = dict(icons or {})
+        self.simplify_checked: bool = bool(simplify_option[1]) if simplify_option else False
+        # Track selections per mode so switching Simplified Positional <-> Individual Role preserves both automatically!
+        if simplify_option is not None:
+            if self.simplify_checked:
+                self._sel_group: set[str] = {k for k in selected if k in self._group_ids}
+                self._sel_raw: set[str] = {k for k in selected if k not in self._group_ids}
+            else:
+                self._sel_group = set()
+                self._sel_raw = set(selected)
+        else:
+            self._sel_group = set()
+            self._sel_raw = set(selected)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+
+        hint_txt = (
+            "Click: single (switching Positional ↔ Raw keeps both) · Ctrl+Click: multi · Shift+Click: range · Hover for details."
+            if (single_click_exclusive and simplify_option is not None)
+            else (
+                "Click: select single · Ctrl+Click: toggle multi · Shift+Click: range · Hover for details."
+                if single_click_exclusive
+                else "Click: toggle · Shift+Click: range · Hover item for details."
+            )
+        )
+        hint = QLabel(hint_txt, self)
+        hint.setObjectName("MutedLabel")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        self.chk_simplify: QCheckBox | None = None
+        if simplify_option is not None:
+            self.chk_simplify = QCheckBox(simplify_option[0], self)
+            self.chk_simplify.setChecked(self.simplify_checked)
+            self.chk_simplify.toggled.connect(self._on_simplify_toggled)
+            lay.addWidget(self.chk_simplify)
+
+        self.search = QLineEdit(self)
+        self.search.setPlaceholderText("Search…")
+        self.search.textChanged.connect(self._rebuild)
+        lay.addWidget(self.search)
+
+        self.list_w = ClickCheckListWidget(self, single_click_exclusive=single_click_exclusive)
+        if self._icons:
+            self.list_w.setIconSize(QSize(24, 17))
+        self.list_w.itemChanged.connect(self._on_item_changed)
+        self.list_w.exclusiveSelected.connect(self._on_exclusive_selected)
+        lay.addWidget(self.list_w, 1)
+
+        btns = QHBoxLayout()
+        b_all = QPushButton("Select Visible", self)
+        b_clr = QPushButton("Clear All", self)
+        b_cancel = QPushButton("Cancel", self)
+        b_ok = QPushButton("Apply", self)
+        b_ok.setProperty("variant", "primary")
+        b_all.clicked.connect(self._select_visible)
+        b_clr.clicked.connect(self._clear_all)
+        b_cancel.clicked.connect(self.reject)
+        b_ok.clicked.connect(self.accept)
+        btns.addWidget(b_all)
+        btns.addWidget(b_clr)
+        btns.addStretch(1)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_ok)
+        lay.addLayout(btns)
+
+        self._rebuild()
+
+    def _in_group_mode(self) -> bool:
+        return bool(self.chk_simplify is not None and self.chk_simplify.isChecked())
+
+    def _sync_selected_union(self) -> None:
+        self._selected = self._sel_group | self._sel_raw
+
+    def _sync_list_checkstates(self) -> None:
+        self.list_w.blockSignals(True)
+        for i in range(self.list_w.count()):
+            it = self.list_w.item(i)
+            if it is None:
+                continue
+            k = str(it.data(Qt.ItemDataRole.UserRole) or "")
+            st = Qt.CheckState.Checked if k in self._selected else Qt.CheckState.Unchecked
+            if it.checkState() != st:
+                it.setCheckState(st)
+            self.list_w._style_item(it)
+        self.list_w.blockSignals(False)
+
+    def _on_exclusive_selected(self, key: str) -> None:
+        if self.chk_simplify is not None:
+            # Plain-click replaces only the CURRENT mode's selection while preserving the other mode (Positional <-> Raw)!
+            if self._in_group_mode():
+                if not key:
+                    self._sel_group.clear()
+                elif self._sel_group == {key}:
+                    self._sel_group.clear()
+                else:
+                    self._sel_group = {key}
+            else:
+                if not key:
+                    self._sel_raw.clear()
+                elif self._sel_raw == {key}:
+                    self._sel_raw.clear()
+                else:
+                    self._sel_raw = {key}
+            self._sync_selected_union()
+            self._sync_list_checkstates()
+        else:
+            self._selected.clear()
+            if key:
+                self._selected.add(key)
+            self._sel_raw = set(self._selected)
+
+    def _on_simplify_toggled(self, checked: bool) -> None:
+        self.simplify_checked = checked
+        self._rebuild()
+
+    def set_items(self, items: list[tuple[str, str]]) -> None:
+        self._all_items = list(items)
+        self._rebuild()
+
+    def _active_items(self) -> list[tuple[str, str]]:
+        if self.chk_simplify is not None and self.chk_simplify.isChecked():
+            return [(g["id"], f"{g['display_id']} — {g['name']}") for g in STRICT_ROLE_GROUPS]
+        return self._all_items
+
+    def _tooltip_for(self, key: str) -> str:
+        if self.chk_simplify is not None and self.chk_simplify.isChecked():
+            grp = STRICT_GROUP_BY_MEMBER.get(key)
+            if grp:
+                return format_tooltip_html(
+                    f"{grp['display_id']} · {grp['name']}",
+                    f"FM27 Positional {grp['name']} rating (0-100).\nShared across: {', '.join(grp['members'])}.",
+                )
+        pair = self._tooltips.get(key)
+        if pair:
+            return format_tooltip_html(pair[0], pair[1])
+        return ""
+
+    def _rebuild(self) -> None:
+        q = self.search.text().strip().lower()
+        self.list_w.blockSignals(True)
+        self.list_w.clear()
+        for key, label in self._active_items():
+            if q and q not in label.lower() and q not in key.lower():
+                continue
+            it = QListWidgetItem(label)
+            it.setData(Qt.ItemDataRole.UserRole, key)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked if key in self._selected else Qt.CheckState.Unchecked)
+            if key in self._icons:
+                it.setIcon(self._icons[key])
+            tip = self._tooltip_for(key)
+            if tip:
+                it.setToolTip(tip)
+            self.list_w.addItem(it)
+        self.list_w.blockSignals(False)
+
+    def _on_item_changed(self, item: QListWidgetItem) -> None:
+        k = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if item.checkState() == Qt.CheckState.Checked:
+            if self._in_group_mode():
+                self._sel_group.add(k)
+            else:
+                self._sel_raw.add(k)
+        else:
+            self._sel_group.discard(k)
+            self._sel_raw.discard(k)
+        self._sync_selected_union()
+
+    def _select_visible(self) -> None:
+        self.list_w.blockSignals(True)
+        target_set = self._sel_group if self._in_group_mode() else self._sel_raw
+        for i in range(self.list_w.count()):
+            it = self.list_w.item(i)
+            it.setCheckState(Qt.CheckState.Checked)
+            self.list_w._style_item(it)
+            target_set.add(str(it.data(Qt.ItemDataRole.UserRole) or ""))
+        self.list_w.blockSignals(False)
+        self._sync_selected_union()
+
+    def _clear_all(self) -> None:
+        self._sel_group.clear()
+        self._sel_raw.clear()
+        self._selected.clear()
+        self._rebuild()
+
+    def selected_keys(self) -> list[str]:
+        if self.chk_simplify is not None:
+            ordered: list[str] = []
+            seen: set[str] = set()
+            for g in STRICT_ROLE_GROUPS:
+                gid = str(g["id"])
+                if gid in self._selected and gid not in seen:
+                    ordered.append(gid)
+                    seen.add(gid)
+            for k, _ in self._all_items:
+                if k in self._selected and k not in seen:
+                    ordered.append(k)
+                    seen.add(k)
+            return ordered
+        valid = {k for k, _ in self._active_items()}
+        return [k for k, _ in self._active_items() if k in self._selected and k in valid]
+
+
+# ─────────────────────────────────────────────────────────────────────
+# 2. Quick & Advanced Filters + Saved "Quick Filter Filters"
+# ─────────────────────────────────────────────────────────────────────
+class QuickFiltersDialog(QDialog):
+    """Full Quick & Advanced Filters dialog with saved Quick Filter Filters (logic/quick_filters/)."""
+
+    def __init__(
+        self,
+        state: Any,
+        *,
+        adv_filters: dict[str, Any],
+        qf_fields: dict[str, str],
+        scope: str,
+        pos_str: str,
+        skills_catalog: list[dict[str, Any]],
+        privacy: dict[str, Any],
+        currency: str,
+        height_unit: str = "cm",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Quick & Advanced Filters")
+        screen = parent.screen() if parent is not None else None
+        if screen is not None:
+            av = screen.availableGeometry()
+            self.resize(min(1040, av.width() - 40), min(670, av.height() - 48))
+        else:
+            self.resize(1000, 650)
+        self.state = state
+        self.privacy = dict(privacy or {})
+        self.skills_catalog = list(skills_catalog)
+        self.currency = currency
+        self.height_unit = str(height_unit or "cm")
+        self._scope = scope
+        self._pos_str = pos_str
+        self._selected_skill_ids: list[int] = [int(x) for x in (adv_filters.get("skill_ids") or []) if str(x).isdigit()]
+        self._fields: dict[str, QLineEdit] = {}
+        self._field_groups: list[tuple[str, str, str]] = []
+        self._skill_name_by_id: dict[int, str] = {
+            int(s["id"]): str(s.get("name") or s["id"])
+            for s in self.skills_catalog
+            if str(s.get("id", "")).isdigit()
+        }
+        self._result_data: dict[str, Any] | None = None
+
+        self._build_ui()
+        self._load_values(adv_filters, qf_fields)
+        self._refresh_saved_list()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        # Saved Quick Filter Filters bar
+        sbar = QFrame(self)
+        sbar.setObjectName("Card")
+        sl = QHBoxLayout(sbar)
+        sl.setContentsMargins(10, 6, 10, 6)
+        sl.setSpacing(6)
+        sl.addWidget(QLabel("Quick Filter Filters:", sbar))
+        self.cb_saved = QComboBox(sbar)
+        self.cb_saved.setMinimumWidth(200)
+        sl.addWidget(self.cb_saved, 1)
+        b_load = QPushButton("Load", sbar)
+        b_save = QPushButton("Save…", sbar)
+        b_save.setProperty("variant", "primary")
+        b_ren = QPushButton("Rename…", sbar)
+        b_del = QPushButton("Delete", sbar)
+        b_del.setProperty("variant", "danger")
+        b_load.clicked.connect(self._load_saved_qf)
+        b_save.clicked.connect(self._save_qf)
+        b_ren.clicked.connect(self._rename_qf)
+        b_del.clicked.connect(self._delete_qf)
+        for b in (b_load, b_save, b_ren, b_del):
+            sl.addWidget(b)
+        root.addWidget(sbar)
+
+        # Quick Specs row
+        qrow = QHBoxLayout()
+        qrow.setSpacing(6)
+        qrow.addWidget(QLabel("Quick Specs:", self))
+        for lbl, key in (
+            ("Wonderkids (U21)", "wonderkid"),
+            ("Prime First-Team", "prime"),
+            ("Free / Expiring 6m", "expiring"),
+            ("Physical Monsters", "physical"),
+            ("Reset All", "reset"),
+        ):
+            b = QPushButton(lbl, self)
+            b.clicked.connect(lambda _c=False, k=key: self._apply_spec(k))
+            qrow.addWidget(b)
+        qrow.addStretch(1)
+        root.addLayout(qrow)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = QWidget()
+        body.setMinimumWidth(0)
+        blay = QVBoxLayout(body)
+        blay.setContentsMargins(2, 2, 2, 8)
+        blay.setSpacing(10)
+
+        # Helper: compact paired [Min] – [Max] widget
+        def _make_range_pair(
+            parent_w: QWidget,
+            k_min: str,
+            k_max: str,
+            *,
+            summary_label: str = "",
+            priv_col: str | None = None,
+            ph_min: str = "Min",
+            ph_max: str = "Max",
+        ) -> QWidget:
+            wrap = QWidget(parent_w)
+            hl = QHBoxLayout(wrap)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(4)
+            le_min = QLineEdit(wrap)
+            le_max = QLineEdit(wrap)
+            le_min.setMinimumWidth(46)
+            le_max.setMinimumWidth(46)
+            le_min.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            le_max.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            hidden = bool(priv_col and is_col_hidden_by_privacy(priv_col, self.privacy))
+            if hidden:
+                le_min.setEnabled(False)
+                le_max.setEnabled(False)
+                le_min.setPlaceholderText("Hidden")
+                le_max.setPlaceholderText("Hidden")
+            else:
+                le_min.setPlaceholderText(ph_min)
+                le_max.setPlaceholderText(ph_max)
+            dash = QLabel("–", wrap)
+            dash.setObjectName("MutedLabel")
+            hl.addWidget(le_min, 1)
+            hl.addWidget(dash)
+            hl.addWidget(le_max, 1)
+            self._fields[k_min] = le_min
+            self._fields[k_max] = le_max
+            self._field_groups.append((summary_label or k_min, k_min, k_max))
+            le_min.textChanged.connect(self._update_active_summary)
+            le_max.textChanged.connect(self._update_active_summary)
+            return wrap
+
+        # Card 1: Age, Ability, Potential & Finances (smart paired Min / Max rows!)
+        c1 = QFrame(body)
+        c1.setObjectName("Card")
+        g1 = QGridLayout(c1)
+        g1.setHorizontalSpacing(10)
+        g1.setVerticalSpacing(6)
+        t1 = QLabel("Age, Ability, Potential & Finances (Min – Max)", c1)
+        t1.setObjectName("CardTitle")
+        g1.addWidget(t1, 0, 0, 1, 6)
+
+        ht_lbl = "Height (ft)" if self.height_unit == "ft" else "Height (cm)"
+        ht_ph_min = "6'0\"" if self.height_unit == "ft" else "Min"
+        ht_ph_max = "6'5\"" if self.height_unit == "ft" else "Max"
+        specs1 = [
+            ("age_min", "age_max", "Age", None, "Min", "Max"),
+            ("ca_min", "ca_max", "CA", "ca", "Min", "Max"),
+            ("pa_min", "pa_max", "PA", "pa", "Min", "Max"),
+            ("gap_min", "gap_max", "Gap", "gap", "Min", "Max"),
+            ("dev_min", "dev_max", "Dev%", "dev_pct", "Min", "Max"),
+            ("proj_min", "proj_max", "Proj CA", "proj_ca", "Min", "Max"),
+            ("val_min", "val_max", f"Value ({self.currency})", None, "Min", "e.g. 20M"),
+            ("wage_min", "wage_max", f"Wage/yr ({self.currency})", None, "Min", "e.g. 3M"),
+            ("height_min", "height_max", ht_lbl, None, ht_ph_min, ht_ph_max),
+        ]
+        for c in (1, 3, 5):
+            g1.setColumnStretch(c, 1)
+        for idx, (k_min, k_max, label, priv_col, ph_lo, ph_hi) in enumerate(specs1):
+            r_i = 1 + idx // 3
+            c_i = (idx % 3) * 2
+            lbl = QLabel(label + ":", c1)
+            lbl.setObjectName("MutedLabel")
+            g1.addWidget(lbl, r_i, c_i)
+            g1.addWidget(
+                _make_range_pair(
+                    c1, k_min, k_max,
+                    summary_label=label.split(" (")[0],
+                    priv_col=priv_col, ph_min=ph_lo, ph_max=ph_hi,
+                ),
+                r_i, c_i + 1,
+            )
+        blay.addWidget(c1)
+
+        # Card 2: Contract, Loan, Foot, Eligibility & Gender
+        c2 = QFrame(body)
+        c2.setObjectName("Card")
+        g2 = QGridLayout(c2)
+        g2.setHorizontalSpacing(10)
+        g2.setVerticalSpacing(6)
+        t2 = QLabel("Contract, Loan, Foot & Eligibility", c2)
+        t2.setObjectName("CardTitle")
+        g2.addWidget(t2, 0, 0, 1, 4)
+
+        self.chk_free = QCheckBox("Free Transfers Only (Unattached)", c2)
+        self.cb_loan = QComboBox(c2)
+        self.cb_loan.addItem("All Players (Include Loans)", "")
+        self.cb_loan.addItem("Exclude Loaned-Out / External Loans", "exclude")
+        self.cb_loan.addItem("On Loan Only", "only")
+
+        self.cb_expiry = QComboBox(c2)
+        self.cb_expiry.addItem("Any Contract Expiry", "")
+        self.cb_expiry.addItem("Expiring within 6 months", "exp_6")
+        self.cb_expiry.addItem("Expiring within 12 months", "exp_12")
+        self.cb_expiry.addItem("Free or Expiring within 6 months", "free_or_6")
+        self.cb_expiry.addItem("Free or Expiring within 12 months", "free_or_12")
+
+        self.cb_foot = QComboBox(c2)
+        self.cb_foot.addItem("Any Foot", "")
+        self.cb_foot.addItem("Strong Left Foot (15+)", "left")
+        self.cb_foot.addItem("Strong Right Foot (15+)", "right")
+        self.cb_foot.addItem("Either / Both Feet (15+)", "both")
+        self.cb_foot.addItem("Left Dominant", "left_dom")
+        self.cb_foot.addItem("Right Dominant", "right_dom")
+
+        self.cb_hg = QComboBox(c2)
+        self.cb_hg.addItem("Any Homegrown Status", "")
+        self.cb_hg.addItem("Trained in Nation (My Club's Nation)", "nation")
+        self.cb_hg.addItem("Trained at Club (My Club)", "club")
+        self.cb_hg.addItem("Domestic Nationality (My Club's Nation)", "domestic")
+
+        self.cb_eu = QComboBox(c2)
+        self.cb_eu.addItem("Any EU / EEA Status", "")
+        self.cb_eu.addItem("EU National", "eu")
+        self.cb_eu.addItem("EEA / Switzerland National", "eea")
+        self.cb_eu.addItem("Non-EU National", "non_eu")
+
+        self.cb_gender = QComboBox(c2)
+        self.cb_gender.addItem("Exclude Women (Default)", "exclude_women")
+        self.cb_gender.addItem("Men Only", "men")
+        self.cb_gender.addItem("Women Only", "women")
+        self.cb_gender.addItem("All Players (Men & Women)", "all")
+
+        g2.setColumnStretch(1, 1)
+        g2.setColumnStretch(3, 1)
+        g2.addWidget(self.chk_free, 1, 0, 1, 2)
+        g2.addWidget(QLabel("Gender Filter:"), 1, 2)
+        g2.addWidget(self.cb_gender, 1, 3)
+        g2.addWidget(QLabel("Loan Status:"), 2, 0)
+        g2.addWidget(self.cb_loan, 2, 1)
+        g2.addWidget(QLabel("Contract Expiry:"), 2, 2)
+        g2.addWidget(self.cb_expiry, 2, 3)
+        g2.addWidget(QLabel("Preferred Foot:"), 3, 0)
+        g2.addWidget(self.cb_foot, 3, 1)
+        g2.addWidget(QLabel("Homegrown:"), 3, 2)
+        g2.addWidget(self.cb_hg, 3, 3)
+        g2.addWidget(QLabel("EU / EEA:"), 4, 0)
+        g2.addWidget(self.cb_eu, 4, 1)
+
+        # Special skills row inside Card 2
+        sk_row = QHBoxLayout()
+        sk_row.setContentsMargins(0, 0, 0, 0)
+        self.btn_skills = QPushButton("Select Special Skills (Any)", c2)
+        self.btn_skills.clicked.connect(self._pick_skills)
+        self.cb_skill_mode = QComboBox(c2)
+        self.cb_skill_mode.addItem("Match ALL selected", "all")
+        self.cb_skill_mode.addItem("Match ANY selected", "any")
+        sk_row.addWidget(self.btn_skills, 1)
+        sk_row.addWidget(self.cb_skill_mode)
+        sk_w = QWidget(c2)
+        sk_w.setLayout(sk_row)
+        g2.addWidget(QLabel("Special Skills:"), 5, 0)
+        g2.addWidget(sk_w, 5, 1, 1, 3)
+        blay.addWidget(c2)
+
+        # Card 3: Hidden & Personality Attributes (All 13 — Min / Max)
+        c3 = QFrame(body)
+        c3.setObjectName("Card")
+        g3 = QGridLayout(c3)
+        g3.setHorizontalSpacing(10)
+        g3.setVerticalSpacing(5)
+        t3 = QLabel("Hidden & Personality Attributes (All 13 — Min – Max)", c3)
+        t3.setObjectName("CardTitle")
+        g3.addWidget(t3, 0, 0, 1, 6)
+        for c in (1, 3, 5):
+            g3.setColumnStretch(c, 1)
+        _hidden_legacy_keys = {
+            "prof": ("prof_min", "prof_max"),
+            "amb": ("amb_min", "amb_max"),
+            "pres": ("pres_min", "pres_max"),
+            "cons": ("cons_min", "cons_max"),
+            "imp_m": ("impm_min", "impm_max"),
+            "inj": ("inj_min", "inj_max"),
+        }
+        for idx, (hkey, hname, _hsub, _hcore) in enumerate(PRIVACY_HIDDEN_ATTR_META):
+            r_i = 1 + idx // 3
+            c_i = (idx % 3) * 2
+            k_min, k_max = _hidden_legacy_keys.get(hkey, (f"col:{hkey}:min", f"col:{hkey}:max"))
+            lbl = QLabel(hname + ":", c3)
+            lbl.setObjectName("MutedLabel")
+            g3.addWidget(lbl, r_i, c_i)
+            g3.addWidget(_make_range_pair(c3, k_min, k_max, summary_label=hname, priv_col=hkey), r_i, c_i + 1)
+        blay.addWidget(c3)
+
+        # Card 4: ALL Visible Player Attributes (All 47 — Min / Max, searchable!)
+        c4 = QFrame(body)
+        c4.setObjectName("Card")
+        c4_root = QVBoxLayout(c4)
+        c4_root.setContentsMargins(10, 8, 10, 10)
+        c4_root.setSpacing(6)
+        hdr4 = QHBoxLayout()
+        t4 = QLabel("All Player Attributes (All 47 — Min – Max)", c4)
+        t4.setObjectName("CardTitle")
+        self.le_attr_search = QLineEdit(c4)
+        self.le_attr_search.setPlaceholderText("Filter attributes (e.g. Pace, Finishing, Reflexes)…")
+        self.le_attr_search.setMaximumWidth(280)
+        hdr4.addWidget(t4)
+        hdr4.addStretch(1)
+        hdr4.addWidget(self.le_attr_search)
+        c4_root.addLayout(hdr4)
+
+        self._attr_filter_widgets: list[tuple[str, QWidget]] = []
+        self._attr_cat_headers: list[tuple[QLabel, list[tuple[str, QWidget]]]] = []
+
+        # Group all 47 attributes cleanly (Determination + ALL_ATTR_NAMES)
+        _legacy_attr_keys = {
+            "Determination": ("det_min", "det_max"),
+            "Work Rate": ("wor_min", "wor_max"),
+            "Pace": ("pace_min", "pace_max"),
+            "Acceleration": ("acc_min", "acc_max"),
+        }
+        grouped_attrs: dict[str, list[str]] = {"Technical": [], "Mental": ["Determination"], "Physical": [], "Goalkeeping": []}
+        for aname in ALL_ATTR_NAMES:
+            grouped_attrs[_attr_cat(aname)].append(aname)
+        for lst in grouped_attrs.values():
+            lst.sort()
+
+        for cat_name in ("Technical", "Mental", "Physical", "Goalkeeping"):
+            names = grouped_attrs[cat_name]
+            cat_lbl = QLabel(f"{cat_name} ({len(names)})", c4)
+            cat_lbl.setStyleSheet("font-weight: 700; color: #60a5fa; padding-top: 4px;")
+            c4_root.addWidget(cat_lbl)
+            grid_w = QWidget(c4)
+            ga = QGridLayout(grid_w)
+            ga.setContentsMargins(0, 0, 0, 2)
+            ga.setHorizontalSpacing(10)
+            ga.setVerticalSpacing(5)
+            for c in (0, 1, 2):
+                ga.setColumnStretch(c, 1)
+            cat_cells: list[tuple[str, QWidget]] = []
+            for idx, aname in enumerate(names):
+                cell = QWidget(grid_w)
+                cl = QHBoxLayout(cell)
+                cl.setContentsMargins(0, 0, 0, 0)
+                cl.setSpacing(6)
+                lbl = QLabel(aname + ":", cell)
+                lbl.setObjectName("MutedLabel")
+                lbl.setMinimumWidth(112)
+                k_min, k_max = _legacy_attr_keys.get(aname, (f"attr:{aname}:min", f"attr:{aname}:max"))
+                priv_k = None if aname == "Determination" else f"attr:{aname}"
+                pair = _make_range_pair(cell, k_min, k_max, summary_label=aname, priv_col=priv_k)
+                cl.addWidget(lbl)
+                cl.addWidget(pair, 1)
+                ga.addWidget(cell, idx // 3, idx % 3)
+                entry = (aname.lower(), cell)
+                self._attr_filter_widgets.append(entry)
+                cat_cells.append(entry)
+            c4_root.addWidget(grid_w)
+            self._attr_cat_headers.append((cat_lbl, cat_cells))
+
+        self.le_attr_search.textChanged.connect(self._filter_attr_cells)
+        blay.addWidget(c4)
+        blay.addStretch(1)
+
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+
+        # Live active-filter summary updates on checkboxes & dropdowns
+        self.chk_free.toggled.connect(self._update_active_summary)
+        for cb in (self.cb_loan, self.cb_expiry, self.cb_foot, self.cb_hg, self.cb_eu, self.cb_gender, self.cb_skill_mode):
+            cb.currentIndexChanged.connect(self._update_active_summary)
+
+        # Footer buttons + live active-filter summary right next to Clear All Filters
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        b_clear = QPushButton("Clear All Filters", self)
+        b_clear.setProperty("variant", "danger")
+        self.lbl_active_filters = QLabel("No filters chosen", self)
+        self.lbl_active_filters.setObjectName("MutedLabel")
+        self.lbl_active_filters.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_active_filters.setWordWrap(True)
+        self.lbl_active_filters.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_active_filters.setMinimumWidth(0)
+        b_cancel = QPushButton("Cancel", self)
+        b_apply = QPushButton("Apply Filters", self)
+        b_apply.setProperty("variant", "primary")
+        b_clear.clicked.connect(lambda: self._apply_spec("reset"))
+        b_cancel.clicked.connect(self.reject)
+        b_apply.clicked.connect(self._accept_filters)
+        foot.addWidget(b_clear, 0, Qt.AlignmentFlag.AlignVCenter)
+        foot.addWidget(self.lbl_active_filters, 1, Qt.AlignmentFlag.AlignVCenter)
+        foot.addWidget(b_cancel, 0, Qt.AlignmentFlag.AlignVCenter)
+        foot.addWidget(b_apply, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(foot)
+
+        # Prevent mouse-wheel scrolling from accidentally changing any dropdown in Quick Filters
+        self._no_wheel_filter = _NoWheelFilter(self)
+        for cb in self.findChildren(QComboBox):
+            cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            cb.installEventFilter(self._no_wheel_filter)
+
+    def _filter_attr_cells(self, text: str) -> None:
+        q = text.strip().lower()
+        for cat_lbl, cells in self._attr_cat_headers:
+            any_vis = False
+            for low_name, cell_w in cells:
+                vis = (not q) or (q in low_name)
+                cell_w.setVisible(vis)
+                if vis:
+                    any_vis = True
+            cat_lbl.setVisible(any_vis)
+
+    def _collect_active_summary_items(self) -> list[str]:
+        items: list[str] = []
+        for lbl, k_min, k_max in self._field_groups:
+            le_lo = self._fields.get(k_min)
+            le_hi = self._fields.get(k_max)
+            lo = le_lo.text().strip() if (le_lo is not None and le_lo.isEnabled()) else ""
+            hi = le_hi.text().strip() if (le_hi is not None and le_hi.isEnabled()) else ""
+            if lo and hi:
+                items.append(f"{lbl}: {lo}–{hi}")
+            elif lo:
+                items.append(f"{lbl}: ≥{lo}")
+            elif hi:
+                items.append(f"{lbl}: ≤{hi}")
+
+        if self.chk_free.isChecked():
+            items.append("Free Transfers Only")
+
+        _combo_labels = (
+            (self.cb_loan, {"exclude": "Exclude Loans", "only": "On Loan Only"}),
+            (self.cb_expiry, {
+                "exp_6": "Expiring ≤6m",
+                "exp_12": "Expiring ≤12m",
+                "free_or_6": "Free / ≤6m",
+                "free_or_12": "Free / ≤12m",
+            }),
+            (self.cb_foot, {
+                "left": "Left Foot (15+)",
+                "right": "Right Foot (15+)",
+                "both": "Both Feet (15+)",
+                "left_dom": "Left Dominant",
+                "right_dom": "Right Dominant",
+            }),
+            (self.cb_hg, {"nation": "HG: Nation", "club": "HG: Club", "domestic": "Domestic"}),
+            (self.cb_eu, {"eu": "EU National", "eea": "EEA / CH", "non_eu": "Non-EU"}),
+            (self.cb_gender, {"men": "Men Only", "women": "Women Only", "all": "All Genders"}),
+        )
+        for cb, label_map in _combo_labels:
+            val = str(cb.currentData() or "")
+            if val in label_map:
+                items.append(label_map[val])
+
+        if self._selected_skill_ids:
+            mode_tag = "ANY" if str(self.cb_skill_mode.currentData() or "all") == "any" else "ALL"
+            names = [self._skill_name_by_id.get(sid, str(sid)) for sid in self._selected_skill_ids]
+            if len(names) <= 2:
+                items.append(f"Skills ({mode_tag}): {', '.join(names)}")
+            else:
+                items.append(f"Skills ({mode_tag}): {len(names)} selected")
+        return items
+
+    def _update_active_summary(self, *_args: Any) -> None:
+        if not hasattr(self, "lbl_active_filters"):
+            return
+        items = self._collect_active_summary_items()
+        if not items:
+            self.lbl_active_filters.setObjectName("MutedLabel")
+            self.lbl_active_filters.setText("No filters chosen")
+            self.lbl_active_filters.setToolTip("")
+            return
+        max_inline = 8
+        shown = items[:max_inline]
+        more = len(items) - len(shown)
+        parts = " · ".join(_html.escape(x) for x in shown)
+        if more > 0:
+            parts += f" (+{more} more)"
+        fg_hex = self.palette().text().color().name()
+        self.lbl_active_filters.setText(
+            f"<span style='color:#60a5fa; font-weight:700;'>Active ({len(items)}):</span> "
+            f"<span style='color:{fg_hex};'>{parts}</span>"
+        )
+        self.lbl_active_filters.setToolTip(
+            format_tooltip_html(f"Active Filters ({len(items)})", "• " + "\n• ".join(items))
+        )
+
+    def _set_combo(self, cb: QComboBox, val: Any) -> None:
+        for i in range(cb.count()):
+            if cb.itemData(i) == val:
+                cb.setCurrentIndex(i)
+                return
+
+    def _load_values(self, adv: dict[str, Any], fields: dict[str, str]) -> None:
+        for k, le in self._fields.items():
+            le.setText(str(fields.get(k) or ""))
+        self.chk_free.setChecked(bool(adv.get("free_transfer", False)))
+        self._set_combo(self.cb_loan, str(adv.get("loan_mode") or ""))
+        self._set_combo(self.cb_expiry, str(adv.get("contract_expiry") or ""))
+        self._set_combo(self.cb_foot, str(adv.get("foot_mode") or ""))
+        self._set_combo(self.cb_hg, str(adv.get("hg_mode") or ""))
+        self._set_combo(self.cb_eu, str(adv.get("eu_mode") or ""))
+        self._set_combo(self.cb_gender, str(adv.get("gender_mode") or "exclude_women"))
+        self._set_combo(self.cb_skill_mode, str(adv.get("skill_mode") or "all"))
+        self._selected_skill_ids = [int(x) for x in (adv.get("skill_ids") or []) if str(x).isdigit()]
+        self._update_skills_btn()
+        self._update_active_summary()
+
+    def _update_skills_btn(self) -> None:
+        n = len(self._selected_skill_ids)
+        self.btn_skills.setText(f"Select Special Skills ({n} selected)" if n else "Select Special Skills (Any)")
+
+    def _pick_skills(self) -> None:
+        items = [(str(s["id"]), str(s["name"])) for s in self.skills_catalog]
+        dlg = MultiSelectDialog("Special Skills", items, [str(x) for x in self._selected_skill_ids], parent=self)
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._selected_skill_ids = [int(x) for x in dlg.selected_keys() if x.isdigit()]
+                self._update_skills_btn()
+                self._update_active_summary()
+        finally:
+            dlg.hide()
+            dlg.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def _apply_spec(self, key: str) -> None:
+        for le in self._fields.values():
+            le.clear()
+        self.chk_free.setChecked(False)
+        self._set_combo(self.cb_loan, "")
+        self._set_combo(self.cb_expiry, "")
+        self._set_combo(self.cb_foot, "")
+        self._set_combo(self.cb_hg, "")
+        self._set_combo(self.cb_eu, "")
+        self._set_combo(self.cb_gender, "exclude_women")
+        self._selected_skill_ids = []
+        self._update_skills_btn()
+        if key == "wonderkid":
+            self._fields["age_max"].setText("21")
+            if self._fields["pa_min"].isEnabled():
+                self._fields["pa_min"].setText("145")
+            if self._fields["dev_min"].isEnabled():
+                self._fields["dev_min"].setText("55")
+        elif key == "prime":
+            self._fields["age_min"].setText("22")
+            self._fields["age_max"].setText("28")
+            if self._fields["ca_min"].isEnabled():
+                self._fields["ca_min"].setText("140")
+        elif key == "expiring":
+            self._set_combo(self.cb_expiry, "free_or_6")
+            self._set_combo(self.cb_loan, "exclude")
+        elif key == "physical":
+            if self._fields["pace_min"].isEnabled():
+                self._fields["pace_min"].setText("15")
+            if self._fields["acc_min"].isEnabled():
+                self._fields["acc_min"].setText("15")
+        self._update_active_summary()
+
+    def _collect_current(self) -> dict[str, Any]:
+        fields = {k: le.text().strip() for k, le in self._fields.items() if le.isEnabled() and le.text().strip()}
+        adv: dict[str, Any] = {
+            "gender_mode": str(self.cb_gender.currentData() or "exclude_women"),
+        }
+        if self.chk_free.isChecked():
+            adv["free_transfer"] = True
+        for key, cb in (
+            ("loan_mode", self.cb_loan),
+            ("contract_expiry", self.cb_expiry),
+            ("foot_mode", self.cb_foot),
+            ("hg_mode", self.cb_hg),
+            ("eu_mode", self.cb_eu),
+        ):
+            v = str(cb.currentData() or "")
+            if v:
+                adv[key] = v
+        if self._selected_skill_ids:
+            adv["skill_ids"] = list(self._selected_skill_ids)
+            adv["skill_mode"] = str(self.cb_skill_mode.currentData() or "all")
+        return {"adv_filters": adv, "fields": fields, "scope": self._scope, "pos": self._pos_str}
+
+    def _refresh_saved_list(self) -> None:
+        self.cb_saved.clear()
+        items = self.state.list_quick_filters()
+        if not items:
+            self.cb_saved.addItem("No saved quick filters", "")
+            return
+        for it in items:
+            self.cb_saved.addItem(f"{it['name']} ({it.get('rules', 0)} rules)", it["name"])
+
+    def _load_saved_qf(self) -> None:
+        name = str(self.cb_saved.currentData() or "").strip()
+        if not name:
+            return
+        try:
+            res = self.state.load_quick_filter(name)
+            data = res.get("filter", {})
+            self._load_values(data.get("adv_filters", {}), data.get("fields", {}))
+            if data.get("scope"):
+                self._scope = str(data["scope"])
+            if "pos" in data:
+                self._pos_str = str(data.get("pos") or "")
+        except Exception as exc:
+            QMessageBox.warning(self, "Load Failed", str(exc))
+
+    def _save_qf(self) -> None:
+        cur = str(self.cb_saved.currentData() or "")
+        name, ok = QInputDialog.getText(self, "Save Quick Filter", "Quick filter name:", text=cur)
+        if not ok or not name.strip():
+            return
+        try:
+            self.state.save_quick_filter(name.strip(), self._collect_current(), overwrite=True)
+            self._refresh_saved_list()
+            for i in range(self.cb_saved.count()):
+                if self.cb_saved.itemData(i) == name.strip():
+                    self.cb_saved.setCurrentIndex(i)
+                    break
+        except Exception as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
+
+    def _rename_qf(self) -> None:
+        old = str(self.cb_saved.currentData() or "").strip()
+        if not old:
+            return
+        new, ok = QInputDialog.getText(self, "Rename Quick Filter", f"New name for '{old}':", text=old)
+        if not ok or not new.strip():
+            return
+        try:
+            res = self.state.rename_quick_filter(old, new.strip(), overwrite=False)
+            if not res.get("ok"):
+                QMessageBox.warning(self, "Rename Failed", str(res.get("error") or "Already exists."))
+            self._refresh_saved_list()
+        except Exception as exc:
+            QMessageBox.warning(self, "Rename Failed", str(exc))
+
+    def _delete_qf(self) -> None:
+        name = str(self.cb_saved.currentData() or "").strip()
+        if not name:
+            return
+        if QMessageBox.question(self, "Delete Quick Filter", f"Delete saved quick filter '{name}'?") != QMessageBox.StandardButton.Yes:
+            return
+        self.state.delete_quick_filter(name)
+        self._refresh_saved_list()
+
+    def _accept_filters(self) -> None:
+        self._result_data = self._collect_current()
+        self.accept()
+
+    def result_payload(self) -> dict[str, Any] | None:
+        return self._result_data
+
+
+# ─────────────────────────────────────────────────────────────────────
+# 3. Edit Columns Dialog
+# ─────────────────────────────────────────────────────────────────────
+class ColumnsDialog(QDialog):
+    def __init__(
+        self,
+        all_cols: list[ColDef],
+        visible_keys: list[str],
+        *,
+        privacy: dict[str, Any],
+        simplify_roles: bool,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Edit Table Columns")
+        self.resize(780, 580)
+        self._all_cols = all_cols
+        self._by_key = {c.key: c for c in all_cols}
+        self._visible = [k for k in visible_keys if k in self._by_key]
+        self._privacy = dict(privacy or {})
+        self._simplify = bool(simplify_roles)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(8)
+
+        # Presets + Simplify Roles
+        prow = QHBoxLayout()
+        prow.addWidget(QLabel("Presets:", self))
+        for pkey, plbl in (("default", "Default"), ("scouting", "Scouting"), ("wonderkid", "Wonderkid"), ("compact", "Compact")):
+            b = QPushButton(plbl, self)
+            b.clicked.connect(lambda _c=False, pk=pkey: self._apply_preset(pk))
+            prow.addWidget(b)
+        prow.addStretch(1)
+        self.chk_simp = QCheckBox("Simplify Role Columns (10 positional groups)", self)
+        self.chk_simp.setChecked(self._simplify)
+        self.chk_simp.toggled.connect(self._on_simp_toggled)
+        prow.addWidget(self.chk_simp)
+        root.addLayout(prow)
+
+        split = QHBoxLayout()
+        split.setSpacing(10)
+
+        # Left: Active columns (with instant hover tooltip cards)
+        left = QVBoxLayout()
+        left.addWidget(QLabel("Active Columns (drag order with ↑ / ↓ · hover for details):", self))
+        self.active_list = InstantTipListWidget(self)
+        left.addWidget(self.active_list, 1)
+        ab = QHBoxLayout()
+        b_up = QPushButton("↑ Up", self)
+        b_dn = QPushButton("↓ Down", self)
+        b_rm = QPushButton("✕ Remove", self)
+        b_rm.setProperty("variant", "danger")
+        b_up.clicked.connect(lambda: self._move_active(-1))
+        b_dn.clicked.connect(lambda: self._move_active(1))
+        b_rm.clicked.connect(self._remove_active)
+        ab.addWidget(b_up)
+        ab.addWidget(b_dn)
+        ab.addWidget(b_rm)
+        left.addLayout(ab)
+        split.addLayout(left, 1)
+
+        # Right: All columns searchable
+        right = QVBoxLayout()
+        right.addWidget(QLabel("All Available Columns (click to add/remove · hover for instant details):", self))
+        self.le_search = QLineEdit(self)
+        self.le_search.setPlaceholderText("Search columns, attributes, or roles…")
+        self.le_search.textChanged.connect(self._rebuild_catalog)
+        right.addWidget(self.le_search)
+        self.cat_list = ClickCheckListWidget(self)
+        self.cat_list.itemChanged.connect(self._on_cat_toggled)
+        right.addWidget(self.cat_list, 1)
+        split.addLayout(right, 1)
+        root.addLayout(split, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        b_cancel = QPushButton("Cancel", self)
+        b_ok = QPushButton("Apply Columns", self)
+        b_ok.setProperty("variant", "primary")
+        b_cancel.clicked.connect(self.reject)
+        b_ok.clicked.connect(self.accept)
+        foot.addWidget(b_cancel)
+        foot.addWidget(b_ok)
+        root.addLayout(foot)
+
+        self._rebuild_active()
+        self._rebuild_catalog()
+
+    def _on_simp_toggled(self) -> None:
+        self._rebuild_active()
+        self._rebuild_catalog()
+
+    def _apply_preset(self, key: str) -> None:
+        self._visible = [k for k in COL_PRESETS.get(key, COL_PRESETS["default"]) if k in self._by_key and not is_col_hidden_by_privacy(k, self._privacy)]
+        self._rebuild_active()
+        self._rebuild_catalog()
+
+    def _rebuild_active(self) -> None:
+        cur_row = self.active_list.currentRow()
+        simp = self.chk_simp.isChecked()
+        self.active_list.clear()
+        for k in self._visible:
+            c = self._by_key[k]
+            lbl = f"{STRICT_GROUP_BY_MEMBER[c.role_id]['display_id']} · {STRICT_GROUP_BY_MEMBER[c.role_id]['name']}" if (simp and c.role_id and c.role_id in STRICT_GROUP_BY_MEMBER) else c.display_modal_label
+            it = QListWidgetItem(f"{lbl}  [{c.cat}]")
+            it.setData(Qt.ItemDataRole.UserRole, k)
+            it.setToolTip(format_tooltip_html(*col_tooltip_parts(c, simp)))
+            self.active_list.addItem(it)
+        if 0 <= cur_row < self.active_list.count():
+            self.active_list.setCurrentRow(cur_row)
+
+    def _rebuild_catalog(self) -> None:
+        q = self.le_search.text().strip().lower()
+        simp = self.chk_simp.isChecked()
+        strict_ids = {g["id"] for g in STRICT_ROLE_GROUPS}
+        vis_set = set(self._visible)
+        self.cat_list.blockSignals(True)
+        self.cat_list.clear()
+        for c in self._all_cols:
+            if is_col_hidden_by_privacy(c.key, self._privacy):
+                continue
+            if simp and c.role_id and c.role_id not in strict_ids:
+                continue
+            disp = f"{STRICT_GROUP_BY_MEMBER[c.role_id]['display_id']} · {STRICT_GROUP_BY_MEMBER[c.role_id]['name']}" if (simp and c.role_id and c.role_id in STRICT_GROUP_BY_MEMBER) else c.display_modal_label
+            lbl = f"{c.cat}: {disp}"
+            if q and q not in lbl.lower() and q not in c.key.lower():
+                continue
+            it = QListWidgetItem(lbl)
+            it.setData(Qt.ItemDataRole.UserRole, c.key)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked if c.key in vis_set else Qt.CheckState.Unchecked)
+            it.setToolTip(format_tooltip_html(*col_tooltip_parts(c, simp)))
+            self.cat_list.addItem(it)
+        self.cat_list.blockSignals(False)
+
+    def _on_cat_toggled(self, item: QListWidgetItem) -> None:
+        k = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if item.checkState() == Qt.CheckState.Checked:
+            if k not in self._visible:
+                self._visible.append(k)
+        else:
+            if k in self._visible and len(self._visible) > 1:
+                self._visible.remove(k)
+            else:
+                self.cat_list.blockSignals(True)
+                item.setCheckState(Qt.CheckState.Checked)
+                self.cat_list.blockSignals(False)
+        self._rebuild_active()
+
+    def _move_active(self, delta: int) -> None:
+        row = self.active_list.currentRow()
+        nxt = row + delta
+        if row < 0 or not (0 <= nxt < len(self._visible)):
+            return
+        self._visible[row], self._visible[nxt] = self._visible[nxt], self._visible[row]
+        self._rebuild_active()
+        self.active_list.setCurrentRow(nxt)
+
+    def _remove_active(self) -> None:
+        row = self.active_list.currentRow()
+        if row < 0 or len(self._visible) <= 1:
+            return
+        self._visible.pop(row)
+        self._rebuild_active()
+        self._rebuild_catalog()
+
+    def result_columns(self) -> tuple[list[str], bool]:
+        return list(self._visible), bool(self.chk_simp.isChecked())
+
+
+# ─────────────────────────────────────────────────────────────────────
+# 4. Saved Configs & Layouts Manager (logic/profiles/)
+# ─────────────────────────────────────────────────────────────────────
+class ConfigsDialog(QDialog):
+    profileLoaded = Signal(dict)
+    profilesChanged = Signal()
+
+    def __init__(self, state: Any, current_view_fn: Any, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Saved Configs & Layouts")
+        self.resize(620, 440)
+        self.state = state
+        self._current_view_fn = current_view_fn
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+
+        top = QHBoxLayout()
+        self.le_new = QLineEdit(self)
+        self.le_new.setPlaceholderText("New config name (saves columns, widths, currency, formulas & privacy)…")
+        b_save = QPushButton("Save New Config", self)
+        b_save.setProperty("variant", "primary")
+        b_save.clicked.connect(self._save_new)
+        top.addWidget(self.le_new, 1)
+        top.addWidget(b_save)
+        lay.addLayout(top)
+
+        self.list_w = QListWidget(self)
+        lay.addWidget(self.list_w, 1)
+
+        row = QHBoxLayout()
+        b_load = QPushButton("Load Selected", self)
+        b_load.setProperty("variant", "primary")
+        b_ov = QPushButton("Overwrite with Current", self)
+        b_ren = QPushButton("Rename…", self)
+        b_auto = QPushButton("Toggle Auto-Load ★", self)
+        b_del = QPushButton("Delete", self)
+        b_del.setProperty("variant", "danger")
+        b_close = QPushButton("Close", self)
+        b_load.clicked.connect(self._load_sel)
+        b_ov.clicked.connect(self._overwrite_sel)
+        b_ren.clicked.connect(self._rename_sel)
+        b_auto.clicked.connect(self._toggle_auto)
+        b_del.clicked.connect(self._delete_sel)
+        b_close.clicked.connect(self.accept)
+        for b in (b_load, b_ov, b_ren, b_auto, b_del):
+            row.addWidget(b)
+        row.addStretch(1)
+        row.addWidget(b_close)
+        lay.addLayout(row)
+
+        self._refresh()
+
+    def _selected_name(self) -> str:
+        it = self.list_w.currentItem()
+        return str(it.data(Qt.ItemDataRole.UserRole) or "") if it else ""
+
+    def _refresh(self) -> None:
+        self.list_w.clear()
+        for p in self.state.list_profiles():
+            star = " ★ Auto-Load" if p.get("auto_load") else ""
+            active = " [Active]" if p["name"] == self.state.active_profile else ""
+            txt = f"{p['name']}{active}{star}  —  {p.get('cols', 0)} cols · {p.get('currency', 'EUR')}"
+            it = QListWidgetItem(txt)
+            it.setData(Qt.ItemDataRole.UserRole, p["name"])
+            self.list_w.addItem(it)
+
+    def _save_new(self) -> None:
+        name = self.le_new.text().strip()
+        if not name:
+            return
+        res = self.state.save_profile(name, self._current_view_fn(), overwrite=False)
+        if not res.get("ok") and res.get("exists"):
+            if QMessageBox.question(self, "Overwrite?", f"Config '{name}' already exists. Overwrite it?") == QMessageBox.StandardButton.Yes:
+                res = self.state.save_profile(name, self._current_view_fn(), overwrite=True)
+        if res.get("ok"):
+            self.le_new.clear()
+            self._refresh()
+            self.profilesChanged.emit()
+
+    def _load_sel(self) -> None:
+        name = self._selected_name()
+        if not name:
+            return
+        try:
+            res = self.state.load_profile(name)
+            self._refresh()
+            self.profileLoaded.emit(res)
+            self.accept()
+        except Exception as exc:
+            QMessageBox.warning(self, "Load Failed", str(exc))
+
+    def _overwrite_sel(self) -> None:
+        name = self._selected_name()
+        if not name:
+            return
+        self.state.save_profile(name, self._current_view_fn(), overwrite=True)
+        self._refresh()
+        self.profilesChanged.emit()
+        QMessageBox.information(self, "Updated", f"Config '{name}' updated with current layout & settings.")
+
+    def _rename_sel(self) -> None:
+        old = self._selected_name()
+        if not old:
+            return
+        new, ok = QInputDialog.getText(self, "Rename Config", f"New name for '{old}':", text=old)
+        if not ok or not new.strip():
+            return
+        res = self.state.rename_profile(old, new.strip(), overwrite=False)
+        if not res.get("ok"):
+            QMessageBox.warning(self, "Rename Failed", str(res.get("error") or "Error"))
+        self._refresh()
+        self.profilesChanged.emit()
+
+    def _toggle_auto(self) -> None:
+        name = self._selected_name()
+        if not name:
+            return
+        cur_def = str(self.state.config.get("default_profile", "")).strip()
+        self.state.set_default_profile("" if cur_def == name else name)
+        self._refresh()
+        self.profilesChanged.emit()
+
+    def _delete_sel(self) -> None:
+        name = self._selected_name()
+        if not name:
+            return
+        if QMessageBox.question(self, "Delete Config", f"Delete saved config '{name}'?") != QMessageBox.StandardButton.Yes:
+            return
+        self.state.delete_profile(name)
+        self._refresh()
+        self.profilesChanged.emit()
+
+
+# ─────────────────────────────────────────────────────────────────────
+# 5. 3-Step Setup Wizard (with Step 2 auto-install UID view + logic/views)
+# ─────────────────────────────────────────────────────────────────────
+class _AnnotatedSlideCanvas(QWidget):
+    """High-DPI native QPainter canvas rendering 1920x1080 FM27 screenshots with vector boxes, arrows, and callout cards."""
+
+    clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None, *, clickable: bool = True) -> None:
+        super().__init__(parent)
+        self._slide: dict[str, Any] = GUIDE_SLIDES[0]
+        self._pixmap: QPixmap | None = None
+        self._clickable = clickable
+        if clickable:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip("Click to open fullscreen zoom")
+        self.setMinimumSize(640, 360)
+
+    def set_slide(self, slide: dict[str, Any]) -> None:
+        self._slide = slide
+        p = SLIDES_DIR / f"{slide['index']}.png"
+        if p.is_file():
+            pm = QPixmap(str(p))
+            self._pixmap = pm if not pm.isNull() else None
+        else:
+            self._pixmap = None
+        self.update()
+
+    def clear_pixmap(self) -> None:
+        self._pixmap = None
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self._clickable and event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, _event: Any) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        rect = self.rect()
+        painter.fillRect(rect, QColor("#05080f"))
+
+        if self._pixmap is None or self._pixmap.isNull():
+            painter.setPen(QColor("#94a3b8"))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, f"Slide {self._slide.get('index', '')} image not found.")
+            return
+
+        # Fit 16:9 (1920x1080) snugly inside available canvas area
+        avail_w = max(1, rect.width() - 4)
+        avail_h = max(1, rect.height() - 4)
+        scale = min(avail_w / 1920.0, avail_h / 1080.0)
+        dw = 1920.0 * scale
+        dh = 1080.0 * scale
+        dx = rect.x() + (rect.width() - dw) * 0.5
+        dy = rect.y() + (rect.height() - dh) * 0.5
+
+        target = QRectF(dx, dy, dw, dh)
+        painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
+
+        # Draw crisp border around screenshot
+        painter.setPen(QPen(QColor("#27313f"), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(target)
+
+        # Render all 1920x1080 vector annotations in native coordinate space (razor-sharp at any scale!)
+        painter.save()
+        painter.translate(dx, dy)
+        painter.scale(scale, scale)
+
+        halo_col = QColor("#05080f")
+
+        # 1. Highlight bounding boxes
+        for b in self._slide.get("boxes") or ():
+            pal = _SLIDE_PALETTE.get(b.get("color", "green"), _SLIDE_PALETTE["green"])
+            bx, by, bw, bh = float(b["x"]), float(b["y"]), float(b["w"]), float(b["h"])
+            r_box = QRectF(bx, by, bw, bh)
+            pen_halo = QPen(halo_col, 9.0)
+            pen_fg = QPen(pal["stroke"], 4.5)
+            if b.get("dashed"):
+                pen_halo.setDashPattern([12.0, 8.0])
+                pen_fg.setDashPattern([12.0, 8.0])
+            painter.setBrush(QBrush(pal["fill"]))
+            painter.setPen(pen_halo)
+            painter.drawRoundedRect(r_box, 9.0, 9.0)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(pen_fg)
+            painter.drawRoundedRect(r_box, 9.0, 9.0)
+
+        # 2. Vector arrows + crisp arrowheads
+        for a in self._slide.get("arrows") or ():
+            pal = _SLIDE_PALETTE.get(a.get("color", "green"), _SLIDE_PALETTE["green"])
+            x1, y1, x2, y2 = float(a["x1"]), float(a["y1"]), float(a["x2"]), float(a["y2"])
+            ang = math.atan2(y2 - y1, x2 - x1)
+            head_len = 24.0
+            head_w = 13.0
+            # Pull shaft slightly back from tip so round cap doesn't poke past arrowhead
+            sx2 = x2 - math.cos(ang) * (head_len * 0.65)
+            sy2 = y2 - math.sin(ang) * (head_len * 0.65)
+
+            p_halo = QPen(halo_col, 11.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            p_shaft = QPen(pal["stroke"], 5.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(p_halo)
+            painter.drawLine(QPointF(x1, y1), QPointF(sx2, sy2))
+            painter.setPen(p_shaft)
+            painter.drawLine(QPointF(x1, y1), QPointF(sx2, sy2))
+
+            tip = QPointF(x2, y2)
+            base_x = x2 - math.cos(ang) * head_len
+            base_y = y2 - math.sin(ang) * head_len
+            perp_x = -math.sin(ang) * head_w
+            perp_y = math.cos(ang) * head_w
+            poly = QPolygonF([
+                tip,
+                QPointF(base_x + perp_x, base_y + perp_y),
+                QPointF(base_x - perp_x, base_y - perp_y),
+            ])
+            painter.setBrush(QBrush(pal["stroke"]))
+            painter.setPen(QPen(halo_col, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawPolygon(poly)
+
+        # 3. Numbered callout cards
+        f_num = QFont("Segoe UI")
+        f_num.setPixelSize(22)
+        f_num.setBold(True)
+        f_title = QFont("Segoe UI")
+        f_title.setPixelSize(25)
+        f_title.setBold(True)
+        f_body = QFont("Segoe UI")
+        f_body.setPixelSize(22)
+
+        for c in self._slide.get("cards") or ():
+            pal = _SLIDE_PALETTE.get(c.get("color", "green"), _SLIDE_PALETTE["green"])
+            cx, cy, cw, ch = float(c["x"]), float(c["y"]), float(c["w"]), float(c["h"])
+            # Drop shadow
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 175))
+            painter.drawRoundedRect(QRectF(cx + 5, cy + 7, cw, ch), 14.0, 14.0)
+            # Card surface & border
+            painter.setBrush(QColor(10, 15, 24, 242))
+            painter.setPen(QPen(pal["stroke"], 3.5))
+            painter.drawRoundedRect(QRectF(cx, cy, cw, ch), 14.0, 14.0)
+            # Circular number badge
+            bx, by, br = cx + 30.0, cy + 34.0, 18.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(pal["badge"])
+            painter.drawEllipse(QPointF(bx, by), br, br)
+            painter.setFont(f_num)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(QRectF(bx - br, by - br, br * 2, br * 2), Qt.AlignmentFlag.AlignCenter, str(c.get("num", "")))
+            # Card title
+            painter.setFont(f_title)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(
+                QRectF(cx + 58.0, cy + 12.0, cw - 72.0, 44.0),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                str(c.get("title", "")),
+            )
+            # Body lines
+            painter.setFont(f_body)
+            painter.setPen(QColor("#dce6f4"))
+            for li, ln in enumerate(c.get("lines") or ()):
+                painter.drawText(
+                    QRectF(cx + 22.0, cy + 62.0 + li * 31.0, cw - 40.0, 32.0),
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                    str(ln),
+                )
+
+        painter.restore()
+
+
+class _SlideLightboxDialog(QDialog):
+    """Near-fullscreen zoom inspector for the 6 annotated FM27 BepInEx export slides (← / → / Esc)."""
+
+    def __init__(self, start_idx: int, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("FM27 BepInEx Export Guide — Fullscreen Zoom")
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMaximizeButtonHint)
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            ag = screen.availableGeometry()
+            self.resize(int(ag.width() * 0.92), int(ag.height() * 0.90))
+        else:
+            self.resize(1360, 840)
+
+        self._idx = max(1, min(len(GUIDE_SLIDES), int(start_idx)))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 12)
+        lay.setSpacing(8)
+
+        top = QHBoxLayout()
+        self.lbl_title = QLabel("", self)
+        self.lbl_title.setObjectName("CardTitle")
+        self.lbl_title.setWordWrap(True)
+        b_prev = QPushButton("← Prev", self)
+        b_next = QPushButton("Next →", self)
+        b_close = QPushButton("Close (Esc)", self)
+        b_prev.clicked.connect(lambda: self.show_slide(self._idx - 1))
+        b_next.clicked.connect(lambda: self.show_slide(self._idx + 1))
+        b_close.clicked.connect(self.accept)
+        top.addWidget(self.lbl_title, 1)
+        top.addWidget(b_prev)
+        top.addWidget(b_next)
+        top.addWidget(b_close)
+        lay.addLayout(top)
+
+        self.canvas = _AnnotatedSlideCanvas(self, clickable=False)
+        lay.addWidget(self.canvas, 1)
+
+        self.lbl_cap = QLabel("", self)
+        self.lbl_cap.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_cap.setWordWrap(True)
+        self.lbl_cap.setStyleSheet(
+            "background-color: #0b111c; border: 1px solid #27313f; border-radius: 6px; "
+            "padding: 9px 12px; color: #e2e8f0; font-size: 13px;"
+        )
+        lay.addWidget(self.lbl_cap)
+
+        pills = QHBoxLayout()
+        self._pill_btns: list[QPushButton] = []
+        for s in GUIDE_SLIDES:
+            b = QPushButton(s["pill"], self)
+            b.setCheckable(True)
+            b.clicked.connect(lambda _c=False, i=s["index"]: self.show_slide(i))
+            self._pill_btns.append(b)
+            pills.addWidget(b)
+        pills.addStretch(1)
+        lay.addLayout(pills)
+
+        self.show_slide(self._idx)
+
+    @property
+    def current_slide_idx(self) -> int:
+        return self._idx
+
+    def show_slide(self, idx: int) -> None:
+        n = len(GUIDE_SLIDES)
+        self._idx = ((idx - 1) % n) + 1
+        slide = GUIDE_SLIDES[self._idx - 1]
+        self.lbl_title.setText(slide["title"])
+        self.lbl_cap.setText(slide["caption"])
+        self.canvas.set_slide(slide)
+        for i, b in enumerate(self._pill_btns, 1):
+            b.setChecked(i == self._idx)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Left:
+            self.show_slide(self._idx - 1)
+            return
+        if event.key() == Qt.Key.Key_Right:
+            self.show_slide(self._idx + 1)
+            return
+        super().keyPressEvent(event)
+
+    def done(self, r: int) -> None:
+        self.canvas.clear_pixmap()
+        super().done(r)
+
+    def closeEvent(self, event: Any) -> None:
+        self.canvas.clear_pixmap()
+        super().closeEvent(event)
+
+
+class SetupWizardDialog(QDialog):
+    setupSaved = Signal(dict)
+
+    def __init__(self, state: Any, setup_payload: dict[str, Any], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("FMPYTHONSCOUT Setup Wizard")
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMaximizeButtonHint)
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            ag = screen.availableGeometry()
+            self.resize(min(1160, int(ag.width() * 0.86)), min(820, int(ag.height() * 0.86)))
+        else:
+            self.resize(1080, 760)
+        self.state = state
+        self.setup = copy.deepcopy(setup_payload)
+        self._slide_idx = 1
+        self._guide_os = str(self.setup.get("os_key") or "windows").lower()
+
+        self._build_ui()
+        self._sync_from_setup(self.setup)
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        t = QLabel("Setup & FM27 Integration", self)
+        t.setObjectName("BrandTitle")
+        self.lbl_os = QLabel("", self)
+        self.lbl_os.setObjectName("Pill")
+        hdr.addWidget(t)
+        hdr.addSpacing(8)
+        hdr.addWidget(self.lbl_os)
+        hdr.addStretch(1)
+        root.addLayout(hdr)
+
+        self.tabs = QTabWidget(self)
+        self.tabs.addTab(self._build_step1(), "1. Folders && Facepack")
+        self.tabs.addTab(self._build_step2(), "2. BepInEx && 1-Column UID View")
+        self.tabs.addTab(self._build_step3(), "3. Export Guide (6 Slides)")
+        root.addWidget(self.tabs, 1)
+
+        foot = QHBoxLayout()
+        b_cancel = QPushButton("Close", self)
+        b_save = QPushButton("Save Paths && Finish", self)
+        b_save.setProperty("variant", "primary")
+        b_cancel.clicked.connect(self.reject)
+        b_save.clicked.connect(self._save_paths)
+        foot.addStretch(1)
+        foot.addWidget(b_cancel)
+        foot.addWidget(b_save)
+        root.addLayout(foot)
+
+    def _build_step1(self) -> QWidget:
+        w = QWidget(self)
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(12)
+
+        # Games folder
+        c1 = QFrame(w)
+        c1.setObjectName("Card")
+        l1 = QVBoxLayout(c1)
+        l1.addWidget(QLabel("<b>FM27 Saves Folder (games)</b>", c1))
+        self.lbl_games_stat = QLabel("", c1)
+        self.lbl_games_stat.setObjectName("MutedLabel")
+        l1.addWidget(self.lbl_games_stat)
+        r1 = QHBoxLayout()
+        self.le_games = QLineEdit(c1)
+        b_gb = QPushButton("Browse…", c1)
+        b_gd = QPushButton("Auto-Detect", c1)
+        b_gb.clicked.connect(lambda: self._browse_into(self.le_games, "Select FM27 Saves Folder"))
+        b_gd.clicked.connect(lambda: self.le_games.setText(self.setup.get("games_dir", {}).get("detected_default", "")))
+        r1.addWidget(self.le_games, 1)
+        r1.addWidget(b_gb)
+        r1.addWidget(b_gd)
+        l1.addLayout(r1)
+        lay.addWidget(c1)
+
+        # Exports folder
+        c2 = QFrame(w)
+        c2.setObjectName("Card")
+        l2 = QVBoxLayout(c2)
+        l2.addWidget(QLabel("<b>CSV Exports Folder</b> (self-contained default: logic/exports)", c2))
+        self.lbl_exp_stat = QLabel("", c2)
+        self.lbl_exp_stat.setObjectName("MutedLabel")
+        l2.addWidget(self.lbl_exp_stat)
+        r2 = QHBoxLayout()
+        self.le_exports = QLineEdit(c2)
+        b_eb = QPushButton("Browse…", c2)
+        b_eo = QPushButton("Open Folder", c2)
+        b_eb.clicked.connect(lambda: self._browse_into(self.le_exports, "Select CSV Exports Folder"))
+        b_eo.clicked.connect(lambda: open_folder_in_os(Path(self.setup.get("exports_dir", {}).get("resolved", "logic/exports"))))
+        r2.addWidget(self.le_exports, 1)
+        r2.addWidget(b_eb)
+        r2.addWidget(b_eo)
+        l2.addLayout(r2)
+        lay.addWidget(c2)
+
+        # Facepack folder
+        c3 = QFrame(w)
+        c3.setObjectName("Card")
+        l3 = QVBoxLayout(c3)
+        l3.addWidget(QLabel("<b>Player Facepack Folder (Optional)</b>", c3))
+        d3 = QLabel("Point to your Football Manager facepack folder to display player portraits in the profile drawer. Leave blank if you don't use one.", c3)
+        d3.setObjectName("MutedLabel")
+        d3.setWordWrap(True)
+        l3.addWidget(d3)
+        r3 = QHBoxLayout()
+        self.le_facepack = QLineEdit(c3)
+        self.le_facepack.setPlaceholderText("Optional — leave blank if unused")
+        b_fb = QPushButton("Browse…", c3)
+        b_fc = QPushButton("Clear", c3)
+        b_fb.clicked.connect(lambda: self._browse_into(self.le_facepack, "Select Player Facepack Folder"))
+        b_fc.clicked.connect(lambda: self.le_facepack.clear())
+        r3.addWidget(self.le_facepack, 1)
+        r3.addWidget(b_fb)
+        r3.addWidget(b_fc)
+        l3.addLayout(r3)
+        lay.addWidget(c3)
+        lay.addStretch(1)
+        return w
+
+    def _build_step2(self) -> QWidget:
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        # Card 0: Why BepInEx + FM View Exporter (clear comparison banner)
+        cmp_row = QHBoxLayout()
+        cmp_row.setSpacing(10)
+        cmp_l = QFrame(w)
+        cmp_l.setObjectName("Card")
+        cl_l = QVBoxLayout(cmp_l)
+        cl_l.setContentsMargins(10, 8, 10, 8)
+        cl_l.addWidget(QLabel("<b>Other Scout Tools (Save File Only)</b>", cmp_l))
+        d_cl = QLabel(
+            "Read CA/PA &amp; attributes from <code>.fm</code> saves, but <b>cannot use FM27's live in-game Transferable / Loanable filters</b> "
+            "(player interest is calculated live in the FM UI, not stored statically in saves).",
+            cmp_l,
+        )
+        d_cl.setWordWrap(True)
+        d_cl.setObjectName("MutedLabel")
+        cl_l.addWidget(d_cl)
+
+        cmp_r = QFrame(w)
+        cmp_r.setObjectName("InfoBox")
+        cl_r = QVBoxLayout(cmp_r)
+        cl_r.setContentsMargins(10, 8, 10, 8)
+        cl_r.addWidget(QLabel("<b>FMPYTHONSCOUT (Save + BepInEx CSV)</b>", cmp_r))
+        d_cr = QLabel(
+            "Connects both: the read-only <b>FM View Exporter</b> mod exports your live in-game <i>Interested in Transfer / Loan</i> "
+            "<code>Unique ID</code> list into <code>logic/exports</code>, and we merge it with full <code>.fm</code> save data.",
+            cmp_r,
+        )
+        d_cr.setWordWrap(True)
+        cl_r.addWidget(d_cr)
+        cmp_row.addWidget(cmp_l, 1)
+        cmp_row.addWidget(cmp_r, 1)
+        lay.addLayout(cmp_row)
+
+        # Card 1: One-Time BepInEx Install Instructions (Windows / macOS / Linux + Download Link)
+        ic = QFrame(w)
+        ic.setObjectName("Card")
+        il = QVBoxLayout(ic)
+        il.setSpacing(6)
+        ihdr = QHBoxLayout()
+        it_lbl = QLabel("1. Install FM View Exporter (One-Time Setup)", ic)
+        it_lbl.setObjectName("CardTitle")
+        ihdr.addWidget(it_lbl)
+        ihdr.addStretch(1)
+        self._os_btns: dict[str, QPushButton] = {}
+        for os_k, os_lbl in (("windows", "Windows"), ("macos", "macOS"), ("linux", "Linux")):
+            ob = QPushButton(os_lbl, ic)
+            ob.setCheckable(True)
+            ob.clicked.connect(lambda _c=False, k=os_k: self._select_bep_os(k))
+            self._os_btns[os_k] = ob
+            ihdr.addWidget(ob)
+        b_dl = QPushButton("Download FM View Exporter ↗", ic)
+        b_dl.setProperty("variant", "primary")
+        b_dl.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://github.com/ElectroHugin/FM-View-Exporter/releases")))
+        ihdr.addWidget(b_dl)
+        il.addLayout(ihdr)
+
+        self.lbl_bep_os_guide = QLabel("", ic)
+        self.lbl_bep_os_guide.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_bep_os_guide.setWordWrap(True)
+        il.addWidget(self.lbl_bep_os_guide)
+        lay.addWidget(ic)
+
+        # Card A: 1-Column UID View Auto-Installer & Manual Folder
+        vc = QFrame(w)
+        vc.setObjectName("Card")
+        vl = QVBoxLayout(vc)
+        vl.setSpacing(6)
+        vt = QLabel("2. 1-Column Unique ID View (FOREXPORTPLAYERDATABASEUIDONLY.fmf)", vc)
+        vt.setObjectName("CardTitle")
+        vl.addWidget(vt)
+        vd = QLabel(
+            "Automatically place the custom 1-column Unique ID view directly into your Football Manager 27 views folder "
+            "(used in Slides 2–3 of Tab 3), or open logic/views to copy it manually.",
+            vc,
+        )
+        vd.setObjectName("MutedLabel")
+        vd.setWordWrap(True)
+        vl.addWidget(vd)
+        self.lbl_view_status = QLabel("", vc)
+        self.lbl_view_status.setWordWrap(True)
+        vl.addWidget(self.lbl_view_status)
+
+        vbtns = QHBoxLayout()
+        self.btn_install_view = QPushButton("Auto-Install View to FM27 Views Folder", vc)
+        self.btn_install_view.setProperty("variant", "primary")
+        self.btn_open_views_bundle = QPushButton("Open logic/views Folder (Manual)", vc)
+        self.btn_install_view.clicked.connect(self._auto_install_uid_view)
+        self.btn_open_views_bundle.clicked.connect(self._open_views_bundle)
+        vbtns.addWidget(self.btn_install_view)
+        vbtns.addWidget(self.btn_open_views_bundle)
+        vbtns.addStretch(1)
+        vl.addLayout(vbtns)
+        lay.addWidget(vc)
+
+        # Card B: BepInEx FM View Exporter config
+        bc = QFrame(w)
+        bc.setObjectName("Card")
+        bl = QVBoxLayout(bc)
+        bl.setSpacing(8)
+        bt = QLabel("3. Auto-Configure BepInEx Exporter (No Manual Editing)", bc)
+        bt.setObjectName("CardTitle")
+        bl.addWidget(bt)
+
+        self.lbl_bep_pills = QLabel("", bc)
+        self.lbl_bep_pills.setWordWrap(True)
+        bl.addWidget(self.lbl_bep_pills)
+
+        r_game = QHBoxLayout()
+        self.le_fm_game = QLineEdit(bc)
+        self.le_fm_game.setPlaceholderText("FM27 Game Install Folder (contains BepInEx/)")
+        b_fmb = QPushButton("Browse…", bc)
+        b_fmd = QPushButton("Auto-Detect", bc)
+        b_fmb.clicked.connect(lambda: self._browse_into(self.le_fm_game, "Select Football Manager 27 Install Folder"))
+        b_fmd.clicked.connect(lambda: self.le_fm_game.setText(self.setup.get("bepinex", {}).get("detected_fm_game_dir", "")))
+        r_game.addWidget(QLabel("FM27 Folder:", bc))
+        r_game.addWidget(self.le_fm_game, 1)
+        r_game.addWidget(b_fmb)
+        r_game.addWidget(b_fmd)
+        bl.addLayout(r_game)
+
+        r_hk = QHBoxLayout()
+        self.le_hotkey = QLineEdit(bc)
+        self.le_hotkey.setMaximumWidth(120)
+        self.le_hotkey.setPlaceholderText("F8")
+        b_write_cfg = QPushButton("Write BepInEx Exporter Config", bc)
+        b_write_cfg.setProperty("variant", "primary")
+        b_open_fm = QPushButton("Open FM27 Folder", bc)
+        b_write_cfg.clicked.connect(self._write_bepinex_cfg)
+        b_open_fm.clicked.connect(self._open_fm_folder)
+        r_hk.addWidget(QLabel("Export Hotkey:", bc))
+        r_hk.addWidget(self.le_hotkey)
+        r_hk.addWidget(b_write_cfg)
+        r_hk.addWidget(b_open_fm)
+        r_hk.addStretch(1)
+        bl.addLayout(r_hk)
+
+        self.txt_cfg_preview = QPlainTextEdit(bc)
+        self.txt_cfg_preview.setReadOnly(True)
+        self.txt_cfg_preview.setMaximumHeight(165)
+        self.txt_cfg_preview.setStyleSheet("font-family: Consolas, monospace; font-size: 11px;")
+        bl.addWidget(self.txt_cfg_preview)
+        lay.addWidget(bc)
+        lay.addStretch(1)
+
+        scroll.setWidget(w)
+        return scroll
+
+    def _build_step3(self) -> QWidget:
+        w = QWidget(self)
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(7)
+
+        nav = QHBoxLayout()
+        nav.setSpacing(6)
+        self.lbl_slide_title = QLabel("", w)
+        self.lbl_slide_title.setObjectName("CardTitle")
+        self.lbl_slide_title.setWordWrap(True)
+        b_prev = QPushButton("← Prev", w)
+        b_next = QPushButton("Next →", w)
+        b_zoom = QPushButton("⛶ Fullscreen Zoom", w)
+        b_zoom.setProperty("variant", "primary")
+        b_zoom.setToolTip("Open this annotated slide near-fullscreen for crystal-clear reading (or click image)")
+        b_prev.clicked.connect(lambda: self._show_slide(self._slide_idx - 1))
+        b_next.clicked.connect(lambda: self._show_slide(self._slide_idx + 1))
+        b_zoom.clicked.connect(self._open_slide_lightbox)
+        nav.addWidget(self.lbl_slide_title, 1)
+        nav.addWidget(b_prev)
+        nav.addWidget(b_next)
+        nav.addWidget(b_zoom)
+        lay.addLayout(nav)
+
+        pills = QHBoxLayout()
+        pills.setSpacing(5)
+        self._slide_btns: list[QPushButton] = []
+        for s in GUIDE_SLIDES:
+            b = QPushButton(s["pill"], w)
+            b.setCheckable(True)
+            b.clicked.connect(lambda _c=False, i=s["index"]: self._show_slide(i))
+            self._slide_btns.append(b)
+            pills.addWidget(b)
+        pills.addStretch(1)
+        lay.addLayout(pills)
+
+        self.slide_canvas = _AnnotatedSlideCanvas(w, clickable=True)
+        self.slide_canvas.clicked.connect(self._open_slide_lightbox)
+        lay.addWidget(self.slide_canvas, 1)
+
+        self.lbl_slide_cap = QLabel("", w)
+        self.lbl_slide_cap.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_slide_cap.setWordWrap(True)
+        self.lbl_slide_cap.setStyleSheet(
+            "background-color: #0b111c; border: 1px solid #27313f; border-radius: 6px; "
+            "padding: 8px 11px; color: #e2e8f0; font-size: 13px;"
+        )
+        lay.addWidget(self.lbl_slide_cap)
+        return w
+
+    def _select_bep_os(self, os_key: str) -> None:
+        self._guide_os = os_key if os_key in _BEPINEX_OS_GUIDES else "windows"
+        for k, b in self._os_btns.items():
+            b.setChecked(k == self._guide_os)
+        self.lbl_bep_os_guide.setText(_BEPINEX_OS_GUIDES[self._guide_os])
+
+    def _show_slide(self, idx: int) -> None:
+        n = len(GUIDE_SLIDES)
+        idx = ((idx - 1) % n) + 1
+        self._slide_idx = idx
+        slide = GUIDE_SLIDES[idx - 1]
+        self.lbl_slide_title.setText(slide["title"])
+        self.lbl_slide_cap.setText(slide["caption"])
+        for i, b in enumerate(self._slide_btns, 1):
+            b.setChecked(i == idx)
+        self.slide_canvas.set_slide(slide)
+
+    def _open_slide_lightbox(self) -> None:
+        lb = _SlideLightboxDialog(self._slide_idx, self)
+        try:
+            lb.exec()
+            self._show_slide(lb.current_slide_idx)
+        finally:
+            lb.hide()
+            lb.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self.tabs.currentIndex() == 2:
+            if event.key() == Qt.Key.Key_Left:
+                self._show_slide(self._slide_idx - 1)
+                return
+            if event.key() == Qt.Key.Key_Right:
+                self._show_slide(self._slide_idx + 1)
+                return
+        super().keyPressEvent(event)
+
+    def done(self, r: int) -> None:
+        if hasattr(self, "slide_canvas"):
+            self.slide_canvas.clear_pixmap()
+        super().done(r)
+
+    def closeEvent(self, event: Any) -> None:
+        if hasattr(self, "slide_canvas"):
+            self.slide_canvas.clear_pixmap()
+        super().closeEvent(event)
+
+    def _sync_from_setup(self, st: dict[str, Any]) -> None:
+        self.setup = copy.deepcopy(st)
+        self.lbl_os.setText(f"OS: {st.get('os_label', '')}")
+        gd = st.get("games_dir", {})
+        self.le_games.setText(gd.get("raw") or gd.get("resolved", ""))
+        self.lbl_games_stat.setText(
+            f"Found {gd.get('save_count', 0)} .fm save file(s) in {gd.get('resolved', '')}"
+            if gd.get("exists")
+            else f"Folder not found: {gd.get('resolved', '')}"
+        )
+        ed = st.get("exports_dir", {})
+        self.le_exports.setText(ed.get("raw") or ed.get("default_rel", "logic/exports"))
+        self.lbl_exp_stat.setText(f"Resolved: {ed.get('resolved', '')} ({ed.get('export_count', 0)} export file(s))")
+        fp = st.get("facepack", {})
+        self.le_facepack.setText(fp.get("raw") or "")
+
+        # Step 2 UID view status
+        uv = st.get("uid_view", {})
+        if uv.get("installed"):
+            self.lbl_view_status.setObjectName("PillOk")
+            self.lbl_view_status.setText(f"✓ Installed in FM27 views folder: {uv.get('installed_path', '')}")
+        else:
+            self.lbl_view_status.setObjectName("PillWarn")
+            self.lbl_view_status.setText(f"Not yet installed in FM27 views folder. Target: {uv.get('views_dir', '')}")
+        self.lbl_view_status.style().unpolish(self.lbl_view_status)
+        self.lbl_view_status.style().polish(self.lbl_view_status)
+
+        # Step 2 BepInEx status
+        bep = st.get("bepinex", {})
+        self.le_fm_game.setText(bep.get("fm_game_dir_raw") or bep.get("fm_game_dir", ""))
+        self.le_hotkey.setText(bep.get("hotkey", "F8"))
+        self.txt_cfg_preview.setPlainText(bep.get("recommended_cfg", ""))
+        checks = [
+            f"FM27 Folder: {'✓' if bep.get('fm_exists') else '✕'}",
+            f"BepInEx: {'✓' if bep.get('has_bepinex') else '✕'}",
+            f"FMViewExporter Plugin: {'✓' if bep.get('has_plugin') else '✕'}",
+            f"Config Matches Exports: {'✓' if bep.get('cfg_matches_exports') else 'Pending'}",
+        ]
+        self.lbl_bep_pills.setText("   ·   ".join(checks))
+        self._select_bep_os(self._guide_os)
+        self._show_slide(self._slide_idx)
+
+    def _browse_into(self, target: QLineEdit, title: str) -> None:
+        start = target.text().strip() or str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, title, start)
+        if chosen:
+            target.setText(chosen)
+
+    def _auto_install_uid_view(self) -> None:
+        try:
+            cfg_tmp = dict(self.state.config)
+            g = self.le_games.text().strip()
+            if g:
+                cfg_tmp["games_dir"] = g
+            dst = install_uid_view(cfg_tmp)
+            self._sync_from_setup(self.state.setup_payload())
+            QMessageBox.information(self, "View Installed", f"Placed 1-column UID view into:\n{dst}\n\nIn FM27, click Views → Import View to select it.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Install Failed", str(exc))
+
+    def _open_views_bundle(self) -> None:
+        VIEWS_DIR.mkdir(parents=True, exist_ok=True)
+        open_folder_in_os(VIEWS_DIR)
+
+    def _write_bepinex_cfg(self) -> None:
+        try:
+            res = self.state.write_bepinex_config({
+                "fm_game_dir": self.le_fm_game.text().strip(),
+                "exports_dir": self.le_exports.text().strip(),
+                "hotkey": self.le_hotkey.text().strip() or "F8",
+            })
+            self._sync_from_setup(res["setup"])
+            QMessageBox.information(self, "BepInEx Config Written", f"Saved exporter config to:\n{res['cfg_path']}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Write Config Failed", str(exc))
+
+    def _open_fm_folder(self) -> None:
+        raw = self.le_fm_game.text().strip()
+        if not raw:
+            QMessageBox.information(self, "FM27 Folder", "Select or auto-detect your FM27 folder first.")
+            return
+        p = Path(raw).expanduser()
+        if p.is_dir():
+            open_folder_in_os(p)
+        else:
+            QMessageBox.warning(self, "Folder Not Found", f"Folder does not exist:\n{p}")
+
+    def _save_paths(self) -> None:
+        try:
+            res = self.state.save_setup_config({
+                "games_dir": self.le_games.text().strip(),
+                "exports_dir": self.le_exports.text().strip(),
+                "fm_game_dir": self.le_fm_game.text().strip(),
+                "bepinex_hotkey": self.le_hotkey.text().strip() or "F8",
+                "facepack_dir": self.le_facepack.text().strip(),
+                "initialized": True,
+            })
+            self.setupSaved.emit(res["state"])
+            self.accept()
+        except Exception as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
+
+
+# ─────────────────────────────────────────────────────────────────────
+# 6. Manual Updates Dialog (GitHub App Updater + PyPI Runtime Libraries)
+# ─────────────────────────────────────────────────────────────────────
+_ACTIVE_UPDATE_WORKERS: set["_UpdateTaskWorker"] = set()
+
+
+class _UpdateTaskWorker(QThread):
+    finishedOk = Signal(str, object)
+    failed = Signal(str, str)
+
+    def __init__(self, task: str, fn: Any) -> None:
+        super().__init__(None)
+        self._task = task
+        self._fn = fn
+        self.finished.connect(self._on_thread_finished)
+
+    def run(self) -> None:
+        fn = self._fn
+        self._fn = None
+        if fn is None:
+            return
+        try:
+            res = fn()
+            self.finishedOk.emit(self._task, res)
+        except Exception as exc:
+            self.failed.emit(self._task, str(exc))
+
+    def _on_thread_finished(self) -> None:
+        _ACTIVE_UPDATE_WORKERS.discard(self)
+        self._fn = None
+        self.deleteLater()
+
+
+class UpdatesDialog(QDialog):
+    restartRequested = Signal(bool)                # sync_requirements
+    libraryUpgradeRestartRequested = Signal(list)  # list of package names (Windows DLL-safe upgrade)
+
+    def __init__(self, state: Any, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Updates — FMPYTHONSCOUT & Runtime Libraries")
+        self.resize(600, 460)
+        self.state = state
+        self._worker: _UpdateTaskWorker | None = None
+        self._release_url = ""
+        self._sync_reqs_on_restart = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+
+        # ── Card 1: FMPYTHONSCOUT (GitHub) ──
+        app_card = QFrame(self)
+        app_card.setObjectName("Card")
+        al = QVBoxLayout(app_card)
+        al.setContentsMargins(12, 10, 12, 10)
+        al.setSpacing(6)
+
+        app_hdr = QHBoxLayout()
+        app_title = QLabel("FMPYTHONSCOUT (GitHub)", app_card)
+        app_title.setObjectName("CardTitle")
+        self.lbl_app_pill = QLabel("Checking…", app_card)
+        self.lbl_app_pill.setObjectName("Pill")
+        app_hdr.addWidget(app_title)
+        app_hdr.addStretch(1)
+        app_hdr.addWidget(self.lbl_app_pill)
+        al.addLayout(app_hdr)
+
+        self.lbl_app = QLabel("", app_card)
+        self.lbl_app.setWordWrap(True)
+        al.addWidget(self.lbl_app)
+
+        self.lbl_notes = QLabel("", app_card)
+        self.lbl_notes.setObjectName("MutedLabel")
+        self.lbl_notes.setWordWrap(True)
+        self.lbl_notes.hide()
+        al.addWidget(self.lbl_notes)
+
+        app_btns = QHBoxLayout()
+        app_btns.setSpacing(8)
+        self.btn_install_app = QPushButton("Install App Update", app_card)
+        self.btn_install_app.setProperty("variant", "primary")
+        self.btn_install_app.clicked.connect(self._install_app_update)
+        self.btn_restart = QPushButton("Restart Now to Apply", app_card)
+        self.btn_restart.setProperty("variant", "primary")
+        self.btn_restart.clicked.connect(self._trigger_restart)
+        self.btn_release = QPushButton("Open GitHub", app_card)
+        self.btn_release.clicked.connect(self._open_release)
+        app_btns.addWidget(self.btn_install_app)
+        app_btns.addWidget(self.btn_restart)
+        app_btns.addStretch(1)
+        app_btns.addWidget(self.btn_release)
+        al.addLayout(app_btns)
+        lay.addWidget(app_card)
+
+        # ── Card 2: Runtime Libraries (PyPI) ──
+        lib_card = QFrame(self)
+        lib_card.setObjectName("Card")
+        ll = QVBoxLayout(lib_card)
+        ll.setContentsMargins(12, 10, 12, 10)
+        ll.setSpacing(6)
+
+        lib_hdr = QHBoxLayout()
+        lib_title = QLabel("Python Runtime Libraries (PyPI)", lib_card)
+        lib_title.setObjectName("CardTitle")
+        self.lbl_lib_pill = QLabel("", lib_card)
+        self.lbl_lib_pill.setObjectName("Pill")
+        lib_hdr.addWidget(lib_title)
+        lib_hdr.addStretch(1)
+        lib_hdr.addWidget(self.lbl_lib_pill)
+        ll.addLayout(lib_hdr)
+
+        self.lib_list = ClickCheckListWidget(lib_card)
+        self.lib_list.setMinimumHeight(96)
+        ll.addWidget(self.lib_list, 1)
+
+        lib_btns = QHBoxLayout()
+        self.btn_upg = QPushButton("Upgrade Selected Libraries", lib_card)
+        self.btn_upg.clicked.connect(self._upgrade_selected)
+        lib_btns.addWidget(self.btn_upg)
+        lib_btns.addStretch(1)
+        ll.addLayout(lib_btns)
+        lay.addWidget(lib_card, 1)
+
+        # ── Status + Footer ──
+        self.lbl_status = QLabel("", self)
+        self.lbl_status.setObjectName("MutedLabel")
+        self.lbl_status.setWordWrap(True)
+        lay.addWidget(self.lbl_status)
+
+        foot = QHBoxLayout()
+        self.btn_chk = QPushButton("Check Now", self)
+        self.btn_close = QPushButton("Close", self)
+        self.btn_chk.clicked.connect(self._check_now)
+        self.btn_close.clicked.connect(self.accept)
+        foot.addWidget(self.btn_chk)
+        foot.addStretch(1)
+        foot.addWidget(self.btn_close)
+        lay.addLayout(foot)
+
+        cur_st = self.state.updates_status()
+        self._render(cur_st)
+        if not cur_st.get("checked") and not cur_st.get("checking"):
+            self._check_now()
+
+    def _set_busy(self, busy: bool, msg: str = "") -> None:
+        self.btn_chk.setEnabled(not busy)
+        self.btn_upg.setEnabled(not busy)
+        self.btn_install_app.setEnabled(not busy and self.btn_install_app.isVisible())
+        self.btn_restart.setEnabled(not busy)
+        self.lbl_status.setText(msg)
+
+    def _run_bg(self, task: str, busy_msg: str, fn: Any) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self._set_busy(True, busy_msg)
+        w = _UpdateTaskWorker(task, fn)
+        w.finishedOk.connect(self._on_task_done)
+        w.failed.connect(self._on_task_failed)
+        _ACTIVE_UPDATE_WORKERS.add(w)
+        self._worker = w
+        w.start()
+
+    def _detach_worker(self) -> None:
+        w = self._worker
+        self._worker = None
+        if w is not None:
+            try:
+                w.finishedOk.disconnect(self._on_task_done)
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                w.failed.disconnect(self._on_task_failed)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _on_task_done(self, task: str, res: Any) -> None:
+        self._set_busy(False, "")
+        if task == "check" and isinstance(res, dict):
+            self._render(res)
+            self.lbl_status.setText("Update check finished.")
+        elif task == "install_app" and isinstance(res, dict):
+            self._sync_reqs_on_restart = bool(res.get("requirements_changed") and not res.get("requirements_synced"))
+            self._render(res.get("updates", self.state.updates_status()))
+            new_v = res.get("new_version") or ""
+            n_files = int(res.get("files_updated") or 0)
+            self.lbl_status.setText(
+                f"Installed FMPYTHONSCOUT v{new_v} cleanly ({n_files} files synced, your config & saves preserved). Restart to apply."
+            )
+            ans = QMessageBox.question(
+                self,
+                "App Update Installed",
+                f"FMPYTHONSCOUT v{new_v} has been installed cleanly (your config, saves, and exports were preserved).\n\nRestart FMPYTHONSCOUT now to apply the update?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._trigger_restart()
+        elif task == "upgrade_libs" and isinstance(res, dict):
+            self._render(res.get("updates", self.state.updates_status()))
+            self.lbl_status.setText("Library upgrade completed cleanly. Restart FMPYTHONSCOUT to apply.")
+            ans = QMessageBox.question(
+                self,
+                "Libraries Upgraded",
+                "Selected Python libraries were upgraded cleanly.\n\nRestart FMPYTHONSCOUT now to apply changes?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._trigger_restart()
+
+    def _on_task_failed(self, task: str, err: str) -> None:
+        self._set_busy(False, f"Error: {err}")
+        title = "Update Failed" if task == "install_app" else ("Upgrade Failed" if task == "upgrade_libs" else "Check Failed")
+        QMessageBox.warning(self, title, err)
+
+    def _render(self, st: dict[str, Any]) -> None:
+        app = st.get("app", {})
+        cur_v = app.get("current_version", "1.0.0")
+        lat_v = app.get("latest_version") or cur_v
+        status = str(app.get("status") or "unchecked")
+        avail = bool(app.get("update_available"))
+        can_install = avail and bool(app.get("download_url"))
+        self._release_url = str(app.get("release_url") or "")
+        self._sync_reqs_on_restart = bool(st.get("requirements_changed", self._sync_reqs_on_restart))
+        self.btn_release.setVisible(bool(self._release_url))
+        self.btn_install_app.setVisible(can_install)
+        self.btn_install_app.setEnabled(can_install)
+        self.btn_restart.setVisible(bool(st.get("restart_recommended")))
+
+        if st.get("checking"):
+            self.lbl_app_pill.setText("Checking…")
+            self.lbl_app_pill.setStyleSheet("")
+            self.lbl_app.setText(f"<b>FMPYTHONSCOUT v{cur_v}</b> — Checking GitHub…")
+            self.lbl_notes.hide()
+        elif avail:
+            rel_name = str(app.get("release_name") or f"v{lat_v}")
+            self.lbl_app_pill.setText("Update Available")
+            self.lbl_app_pill.setStyleSheet(
+                "color: #fbbf24; border: 1px solid #f59e0b; background-color: rgba(245, 158, 11, 0.14); "
+                "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+            )
+            self.lbl_app.setText(
+                f"<b>New FMPYTHONSCOUT update available:</b> {rel_name} (installed: v{cur_v})<br>"
+                f"<span style='color:#94a3b8;'>Updates app code cleanly from GitHub while keeping your config, profiles, saves, and exports intact.</span>"
+            )
+            notes = str(app.get("release_notes") or "").strip()
+            if notes:
+                short_notes = notes if len(notes) <= 360 else notes[:360].rstrip() + "…"
+                self.lbl_notes.setText(f"Notes: {short_notes}")
+                self.lbl_notes.show()
+            else:
+                self.lbl_notes.hide()
+        elif status in ("offline", "error", "not_published", "placeholder"):
+            self.lbl_app_pill.setText("Offline" if status == "offline" else ("Not Published" if status == "not_published" else "Info"))
+            self.lbl_app_pill.setStyleSheet("")
+            self.lbl_app.setText(f"<b>FMPYTHONSCOUT v{cur_v}</b> — {app.get('message') or status}")
+            self.lbl_notes.hide()
+        else:
+            self.lbl_app_pill.setText("Up to date")
+            self.lbl_app_pill.setStyleSheet(
+                "color: #4ade80; border: 1px solid #22c55e; background-color: rgba(34, 197, 94, 0.12); "
+                "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+            )
+            self.lbl_app.setText(f"<b>FMPYTHONSCOUT v{cur_v}</b> — Up to date.")
+            self.lbl_notes.hide()
+
+        self.lib_list.clear()
+        lib_updates = 0
+        for lib in st.get("libraries", []):
+            name = str(lib.get("name") or "")
+            inst = str(lib.get("installed") or "not installed")
+            lat = str(lib.get("latest") or "")
+            has_u = bool(lib.get("update_available"))
+            if has_u:
+                lib_updates += 1
+                label = f"{name}   {inst} → {lat}   [Update Available]"
+            elif lat:
+                label = f"{name}   {inst}   [Up to date]"
+            else:
+                label = f"{name}   {inst}   [{lib.get('message') or lib.get('status') or 'Unchecked'}]"
+            it = QListWidgetItem(label)
+            it.setData(Qt.ItemDataRole.UserRole, name)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked if has_u else Qt.CheckState.Unchecked)
+            it.setToolTip(str(lib.get("message") or ""))
+            self.lib_list.addItem(it)
+
+        if lib_updates:
+            self.lbl_lib_pill.setText(f"{lib_updates} Update{'s' if lib_updates > 1 else ''}")
+            self.lbl_lib_pill.setStyleSheet(
+                "color: #fbbf24; border: 1px solid #f59e0b; background-color: rgba(245, 158, 11, 0.14); "
+                "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+            )
+            self.btn_upg.setProperty("variant", "primary")
+        else:
+            self.lbl_lib_pill.setText("Up to date" if st.get("checked") else "Checking…")
+            self.lbl_lib_pill.setStyleSheet(
+                "color: #4ade80; border: 1px solid #22c55e; background-color: rgba(34, 197, 94, 0.12); "
+                "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+                if st.get("checked")
+                else ""
+            )
+            self.btn_upg.setProperty("variant", "")
+        self.btn_upg.style().unpolish(self.btn_upg)
+        self.btn_upg.style().polish(self.btn_upg)
+
+    def _open_release(self) -> None:
+        if self._release_url:
+            QDesktopServices.openUrl(QUrl(self._release_url))
+
+    def _check_now(self) -> None:
+        self._run_bg("check", "Checking GitHub & PyPI for updates…", self.state.check_updates_now)
+
+    def _install_app_update(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Install FMPYTHONSCOUT Update",
+            "Download and install the latest FMPYTHONSCOUT update from GitHub?\n\n"
+            "Your config, custom profiles, quick filters, saves, and exports will NOT be touched.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._run_bg(
+            "install_app",
+            "Downloading & installing update from GitHub (zero temp leftovers)…",
+            self.state.install_app_update,
+        )
+
+    def _upgrade_selected(self) -> None:
+        pkgs = []
+        for i in range(self.lib_list.count()):
+            it = self.lib_list.item(i)
+            if it.checkState() == Qt.CheckState.Checked:
+                pkgs.append(str(it.data(Qt.ItemDataRole.UserRole)))
+        if not pkgs:
+            QMessageBox.information(self, "Nothing Selected", "Check at least one library to upgrade.")
+            return
+        if os.name == "nt":
+            # On Windows, loaded Qt6 / fmsave DLLs cannot be overwritten in-process; hand off cleanly to post-exit pip + relaunch!
+            ans = QMessageBox.question(
+                self,
+                "Upgrade & Relaunch",
+                f"Upgrade {', '.join(pkgs)} cleanly?\n\n"
+                "FMPYTHONSCOUT will briefly close so Windows can safely replace loaded library files, "
+                "then automatically reopen as soon as the upgrade completes.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            self.libraryUpgradeRestartRequested.emit(pkgs)
+            self.accept()
+            return
+        self._run_bg(
+            "upgrade_libs",
+            f"Upgrading {', '.join(pkgs)} via pip --no-cache-dir…",
+            lambda: self.state.upgrade_libraries(pkgs),
+        )
+
+    def _trigger_restart(self) -> None:
+        self.restartRequested.emit(self._sync_reqs_on_restart)
+        self.accept()
+
+    def done(self, r: int) -> None:
+        self._detach_worker()
+        super().done(r)
+
+    def closeEvent(self, event: Any) -> None:
+        self._detach_worker()
+        super().closeEvent(event)
+

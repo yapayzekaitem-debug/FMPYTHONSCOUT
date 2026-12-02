@@ -1,0 +1,471 @@
+# language: Python 3.11+, file: app.py, target: Cross-platform single-entry launcher for FMPYTHONSCOUT with preflight Python/venv/pip/version/VC++ checks
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+ROOT = Path(__file__).resolve().parent
+LOGIC = ROOT / "logic"
+VENV_DIR = LOGIC / ".venv"
+REQ_FILE = LOGIC / "requirements.txt"
+UI_SCRIPT = LOGIC / "ui.py"
+MIN_PYTHON = (3, 11)
+PYTHON_DOWNLOAD_URL = "https://www.python.org/downloads/"
+VCREDIST_URL = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+REQUIRED_IMPORTS: tuple[tuple[str, str], ...] = (
+    ("fmsave", "fmsave"),
+    ("PySide6.QtWidgets", "PySide6-Essentials"),
+    ("PySide6.QtSvg", "PySide6-Essentials"),
+)
+DEFAULT_MIN_VERSIONS: dict[str, tuple[int, ...]] = {
+    "fmsave": (0, 14, 7),
+    "PySide6-Essentials": (6, 7, 0),
+}
+
+
+def _parse_ver_tuple(ver: str) -> tuple[int, ...]:
+    nums = [int(n) for n in re.findall(r"\d+", str(ver or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def _required_min_versions() -> dict[str, tuple[int, ...]]:
+    """Read minimum package versions (>=) from logic/requirements.txt with safe defaults."""
+    mins = dict(DEFAULT_MIN_VERSIONS)
+    if REQ_FILE.is_file():
+        try:
+            for raw in REQ_FILE.read_text(encoding="utf-8").splitlines():
+                line = raw.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                m = re.match(r"^([A-Za-z0-9_.-]+)\s*>=\s*([0-9][0-9A-Za-z._-]*)$", line)
+                if m:
+                    mins[m.group(1)] = _parse_ver_tuple(m.group(2))
+        except Exception:
+            pass
+    return mins
+
+
+def _show_error(title: str, message: str) -> None:
+    """Print clear error to stderr and show a native dialog if running without an attached console."""
+    full = f"\n[FMPYTHONSCOUT] {title}\n{'-' * 60}\n{message}\n"
+    print(full, file=sys.stderr, flush=True)
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, message, f"FMPYTHONSCOUT — {title}", 0x10)
+            return
+        except Exception:
+            pass
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror(f"FMPYTHONSCOUT — {title}", message)
+        root.destroy()
+    except Exception:
+        pass
+
+
+def _venv_executables() -> tuple[Path, Path]:
+    if os.name == "nt":
+        py = VENV_DIR / "Scripts" / "python.exe"
+        pyw = VENV_DIR / "Scripts" / "pythonw.exe"
+        return py, pyw
+    py = VENV_DIR / "bin" / "python"
+    if not py.is_file():
+        py3 = VENV_DIR / "bin" / "python3"
+        if py3.is_file():
+            py = py3
+    return py, py
+
+
+def _venv_is_healthy(venv_py: Path) -> bool:
+    """Return True iff logic/.venv launches cleanly on Python 3.11+ and matches the current folder path."""
+    if not venv_py.is_file():
+        return False
+    probe = (
+        "import sys; "
+        f"assert sys.version_info >= {MIN_PYTHON!r}; "
+        "print(sys.prefix)"
+    )
+    try:
+        res = subprocess.run(
+            [str(venv_py), "-B", "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        return False
+    if res.returncode != 0:
+        return False
+    reported = res.stdout.strip()
+    if not reported:
+        return False
+    try:
+        rep_norm = os.path.normcase(str(Path(reported).resolve()))
+        exp_norm = os.path.normcase(str(VENV_DIR.resolve()))
+        if rep_norm != exp_norm:
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _preflight_host_python() -> bool:
+    """Verify Python version, venv module, and pip/ensurepip before touching logic/.venv."""
+    if sys.version_info < MIN_PYTHON:
+        found = f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}"
+        _show_error(
+            "Python 3.11+ Required",
+            f"FMPYTHONSCOUT requires Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer, "
+            f"but you are running Python {found}.\n\n"
+            f"Download the latest Python from:\n{PYTHON_DOWNLOAD_URL}\n\n"
+            "IMPORTANT: On the Windows installer, make sure to check 'Add python.exe to PATH'!",
+        )
+        return False
+
+    if importlib.util.find_spec("venv") is None:
+        hint = (
+            "On Debian/Ubuntu Linux, install it with:\n  sudo apt install python3-venv python3-pip"
+            if sys.platform.startswith("linux")
+            else f"Reinstall Python from {PYTHON_DOWNLOAD_URL} with standard library components enabled."
+        )
+        _show_error(
+            "Missing Python 'venv' Module",
+            f"Your Python installation is missing the built-in 'venv' module needed to set up FMPYTHONSCOUT.\n\n{hint}",
+        )
+        return False
+
+    has_pip = importlib.util.find_spec("pip") is not None
+    has_ensurepip = importlib.util.find_spec("ensurepip") is not None
+    if not has_pip and not has_ensurepip:
+        hint = (
+            "On Debian/Ubuntu Linux, install it with:\n  sudo apt install python3-pip python3-venv"
+            if sys.platform.startswith("linux")
+            else (
+                f"Reinstall Python from {PYTHON_DOWNLOAD_URL}, enable 'pip' in Optional Features, "
+                "and make sure 'Add python.exe to PATH' is checked."
+            )
+        )
+        _show_error(
+            "Missing Python Package Installer (pip)",
+            f"Neither 'pip' nor 'ensurepip' was found in your Python installation, so required libraries cannot be installed.\n\n{hint}",
+        )
+        return False
+
+    return True
+
+
+def _ensure_venv_pip(venv_py: Path) -> bool:
+    """Verify pip works inside logic/.venv, bootstrapping via ensurepip if missing."""
+    try:
+        chk = subprocess.run(
+            [str(venv_py), "-B", "-m", "pip", "--version"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if chk.returncode == 0:
+            return True
+    except Exception:
+        pass
+
+    print("[FMPYTHONSCOUT] Bootstrapping pip inside virtual environment...", flush=True)
+    try:
+        boot = subprocess.run([str(venv_py), "-B", "-m", "ensurepip", "--upgrade"])
+        if boot.returncode == 0:
+            chk2 = subprocess.run(
+                [str(venv_py), "-B", "-m", "pip", "--version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if chk2.returncode == 0:
+                return True
+    except Exception:
+        pass
+
+    _show_error(
+        "pip Is Not Available in Virtual Environment",
+        "FMPYTHONSCOUT created logic/.venv, but 'pip' could not be initialized.\n\n"
+        f"Please reinstall Python from {PYTHON_DOWNLOAD_URL} with 'pip' enabled and 'Add python.exe to PATH' checked "
+        "(or on Linux run: sudo apt install python3-venv python3-pip), then delete logic/.venv and run app.py again.",
+    )
+    return False
+
+
+def _probe_runtime_packages(venv_py: Path) -> tuple[list[str], dict[str, str]]:
+    """Probe imports AND minimum requirements.txt versions inside logic/.venv.
+
+    Returns (missing_or_outdated_packages, error_map_by_module_or_pkg).
+    """
+    min_vers = _required_min_versions()
+    probe = (
+        "import importlib, importlib.metadata as md, json, re\n"
+        f"req_imports = {list(REQUIRED_IMPORTS)!r}\n"
+        f"min_vers = {min_vers!r}\n"
+        "def _vt(s):\n"
+        "    ns = [int(n) for n in re.findall(r'\\d+', str(s or ''))]\n"
+        "    return tuple(ns) if ns else (0,)\n"
+        "missing = []\n"
+        "errors = {}\n"
+        "for mod, pkg in req_imports:\n"
+        "    try:\n"
+        "        importlib.import_module(mod)\n"
+        "    except Exception as exc:\n"
+        "        errors[mod] = f'{type(exc).__name__}: {exc}'\n"
+        "        if pkg not in missing:\n"
+        "            missing.append(pkg)\n"
+        "for pkg, min_t in min_vers.items():\n"
+        "    if pkg in missing:\n"
+        "        continue\n"
+        "    ver = None\n"
+        "    candidates = [pkg, 'PySide6'] if pkg.lower() == 'pyside6-essentials' else [pkg]\n"
+        "    for cand in candidates:\n"
+        "        try:\n"
+        "            ver = md.version(cand)\n"
+        "            break\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    if ver is None or _vt(ver) < tuple(min_t):\n"
+        "        req_s = '.'.join(str(x) for x in min_t)\n"
+        "        errors[pkg] = f'Installed {ver or \"missing\"} < required >={req_s}'\n"
+        "        missing.append(pkg)\n"
+        "print(json.dumps({'missing': missing, 'errors': errors}))\n"
+    )
+    try:
+        res = subprocess.run(
+            [str(venv_py), "-B", "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception as exc:
+        all_pkgs = list(dict.fromkeys(pkg for _, pkg in REQUIRED_IMPORTS))
+        return all_pkgs, {"venv": f"{type(exc).__name__}: {exc}"}
+
+    if res.returncode != 0:
+        all_pkgs = list(dict.fromkeys(pkg for _, pkg in REQUIRED_IMPORTS))
+        detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+        return all_pkgs, {"venv": detail[:300]}
+
+    try:
+        payload = json.loads(res.stdout.strip().splitlines()[-1])
+        missing = [str(x) for x in payload.get("missing", [])]
+        errors = {str(k): str(v) for k, v in (payload.get("errors") or {}).items()}
+        return missing, errors
+    except Exception:
+        all_pkgs = list(dict.fromkeys(pkg for _, pkg in REQUIRED_IMPORTS))
+        return all_pkgs, {"probe": "Unexpected probe output"}
+
+
+def _missing_runtime_packages(venv_py: Path) -> list[str]:
+    """Check inside logic/.venv whether all required runtime libraries import and meet minimum versions."""
+    missing, _ = _probe_runtime_packages(venv_py)
+    return missing
+
+
+def _looks_like_windows_vcredist_error(errors: dict[str, str]) -> bool:
+    if os.name != "nt":
+        return False
+    blob = " ".join(errors.values()).lower()
+    return any(tok in blob for tok in ("dll load failed", "vcruntime", "msvcp140", "api-ms-win-crt", "the specified module could not be found"))
+
+
+def _install_requirements(venv_py: Path) -> bool:
+    """Install/upgrade required packages (fmsave, PySide6-Essentials) cleanly via pip."""
+    if not _ensure_venv_pip(venv_py):
+        return False
+    cmd = (
+        [str(venv_py), "-B", "-m", "pip", "install", "--no-cache-dir", "--upgrade", "-r", str(REQ_FILE)]
+        if REQ_FILE.is_file()
+        else [str(venv_py), "-B", "-m", "pip", "install", "--no-cache-dir", "--upgrade", "fmsave>=0.14.7", "PySide6-Essentials>=6.7.0"]
+    )
+    print("[FMPYTHONSCOUT] Installing/updating required packages (fmsave, PySide6-Essentials)...", flush=True)
+    tail_lines: list[str] = []
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            stripped = line.strip()
+            if stripped:
+                tail_lines.append(stripped)
+                if len(tail_lines) > 10:
+                    tail_lines.pop(0)
+        rc = proc.wait()
+    except Exception as exc:
+        rc = 1
+        tail_lines.append(f"{type(exc).__name__}: {exc}")
+
+    if rc != 0:
+        detail = "\n".join(tail_lines[-5:])
+        extra = f"\n\nDetails:\n{detail}" if detail else ""
+        _show_error(
+            "Package Installation Failed",
+            "Could not install required libraries (fmsave, PySide6-Essentials).\n\n"
+            "Please check:\n"
+            "  1. Your internet connection is active (PyPI access required on first launch).\n"
+            "  2. No antivirus/firewall is blocking pip or logic/.venv.\n"
+            f"  3. Python 3.11+ is installed cleanly from {PYTHON_DOWNLOAD_URL}."
+            f"{extra}\n\n"
+            "Then run app.py again.",
+        )
+        return False
+
+    still_missing, errors = _probe_runtime_packages(venv_py)
+    if still_missing:
+        err_summary = "\n".join(f"  • {k}: {v}" for k, v in errors.items())
+        if _looks_like_windows_vcredist_error(errors):
+            _show_error(
+                "Missing Microsoft Visual C++ Runtime",
+                "PySide6 was installed, but Windows could not load its native Qt6 DLLs.\n\n"
+                "This usually means the Microsoft Visual C++ Redistributable (x64) is not installed on this PC.\n\n"
+                f"Download and install it from Microsoft:\n{VCREDIST_URL}\n\n"
+                f"Details:\n{err_summary}\n\n"
+                "Then run app.py again.",
+            )
+            return False
+        _show_error(
+            "Libraries Could Not Be Loaded",
+            f"Installation finished, but these packages still could not be loaded: {', '.join(still_missing)}.\n\n"
+            f"Details:\n{err_summary}\n\n"
+            "Try deleting the logic/.venv folder and running app.py again.",
+        )
+        return False
+    return True
+
+
+def _create_fresh_venv() -> tuple[Path, Path] | None:
+    if not _preflight_host_python():
+        return None
+    print(f"[FMPYTHONSCOUT] Initializing Python environment in {VENV_DIR} ...", flush=True)
+    try:
+        subprocess.check_call([sys.executable, "-m", "venv", str(VENV_DIR)])
+    except Exception as exc:
+        _show_error(
+            "Could Not Create Virtual Environment",
+            f"Failed to create virtual environment in {VENV_DIR}:\n{exc}\n\n"
+            f"Ensure Python 3.11+ is installed cleanly from {PYTHON_DOWNLOAD_URL} with 'Add python.exe to PATH' checked.",
+        )
+        return None
+    venv_py, venv_pyw = _venv_executables()
+    if not venv_py.is_file():
+        _show_error("Virtual Environment Incomplete", f"Python executable missing at {venv_py}.")
+        return None
+    if not _install_requirements(venv_py):
+        return None
+    return venv_py, venv_pyw
+
+
+def _ensure_environment() -> tuple[Path, Path] | None:
+    """Run full preflight checks, auto-rebuild stale/moved logic/.venv, and verify/install missing libraries."""
+    venv_py, venv_pyw = _venv_executables()
+
+    # Detect moved folder, uninstalled base Python, or incomplete logic/.venv and rebuild automatically.
+    if VENV_DIR.exists() and not _venv_is_healthy(venv_py):
+        try:
+            in_self_venv = Path(sys.executable).resolve().is_relative_to(VENV_DIR.resolve())
+        except Exception:
+            in_self_venv = False
+        if in_self_venv:
+            _show_error(
+                "Virtual Environment Needs Rebuild",
+                f"The virtual environment at {VENV_DIR} is broken or was moved.\n\n"
+                "Close FMPYTHONSCOUT, delete the logic/.venv folder, and launch app.py with your system Python.",
+            )
+            return None
+        if not _preflight_host_python():
+            return None
+        print("[FMPYTHONSCOUT] Existing logic/.venv is broken or moved; rebuilding cleanly...", flush=True)
+        try:
+            shutil.rmtree(VENV_DIR)
+        except Exception as exc:
+            _show_error(
+                "Could Not Rebuild Virtual Environment",
+                f"Detected a broken/moved virtual environment at {VENV_DIR}, but could not remove it:\n{exc}\n\n"
+                "Close any running FMPYTHONSCOUT instances, manually delete logic/.venv, and run app.py again.",
+            )
+            return None
+        return _create_fresh_venv()
+
+    if not venv_py.is_file():
+        return _create_fresh_venv()
+
+    # Even if .venv already exists, verify no required packages are missing or below requirements.txt minimums.
+    missing, errors = _probe_runtime_packages(venv_py)
+    if missing:
+        if _looks_like_windows_vcredist_error(errors):
+            err_summary = "\n".join(f"  • {k}: {v}" for k, v in errors.items())
+            _show_error(
+                "Missing Microsoft Visual C++ Runtime",
+                "PySide6 is installed, but Windows could not load its native Qt6 DLLs.\n\n"
+                f"Download and install the Microsoft Visual C++ Redistributable (x64):\n{VCREDIST_URL}\n\n"
+                f"Details:\n{err_summary}\n\n"
+                "Then run app.py again.",
+            )
+            return None
+        print(f"[FMPYTHONSCOUT] Missing/outdated required packages detected: {', '.join(missing)}. Installing...", flush=True)
+        if not _install_requirements(venv_py):
+            return None
+
+    return venv_py, venv_pyw
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    env_pair = _ensure_environment()
+    if env_pair is None:
+        return 1
+    venv_py, venv_pyw = env_pair
+
+    foreground = any(flag in args for flag in ("--no-browser", "--foreground", "-h", "--help"))
+    if not foreground:
+        runner = venv_pyw if (os.name == "nt" and venv_pyw.is_file()) else venv_py
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        popen_kwargs: dict[str, object] = {
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                subprocess.DETACHED_PROCESS
+                | subprocess.CREATE_NEW_PROCESS_GROUP
+                | subprocess.CREATE_NO_WINDOW
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+        subprocess.Popen([str(runner), "-B", str(UI_SCRIPT), "--auto-exit", *args], **popen_kwargs)
+        return 0
+
+    if Path(sys.executable).resolve() != venv_py.resolve():
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        return subprocess.call([str(venv_py), "-B", str(UI_SCRIPT), *args], env=env)
+
+    sys.path.insert(0, str(LOGIC))
+    import ui  # noqa: E402
+
+    return ui.main(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

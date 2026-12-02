@@ -1,0 +1,1948 @@
+# language: Python 3.11+, file: logic/qt_ui/main_window.py, target: Native PySide6 MainWindow with rock-solid 3-bar top chrome, background save/query workers, virtualized table, player drawer, CSV export/import, and full feature parity
+from __future__ import annotations
+
+import copy
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QIcon, QKeySequence, QPixmapCache, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+import analyze as core_analyze
+from qt_ui.columns import (
+    COL_PRESETS,
+    ColDef,
+    build_col_catalog,
+    col_tooltip_parts,
+    is_col_hidden_by_privacy,
+    nation_display_name,
+    parse_height_bound,
+    parse_money_bound,
+)
+from qt_ui.dialogs import (
+    ClickCheckListWidget,
+    ColumnsDialog,
+    ConfigsDialog,
+    MultiSelectDialog,
+    QuickFiltersDialog,
+    SetupWizardDialog,
+    UpdatesDialog,
+)
+from qt_ui.drawer import PlayerDrawer
+from qt_ui.settings_dialog import SettingsDialog
+from qt_ui.table_model import PlayerTableWidget
+from qt_ui.theme import build_qss, flag_pixmap, resolve_palette
+from updater import spawn_library_upgrade_and_restart, spawn_restarted_app
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Background Worker Threads (zero UI freeze on save loads & queries)
+# ─────────────────────────────────────────────────────────────────────
+class _QueryWorker(QThread):
+    queryDone = Signal(int, dict)
+    queryFailed = Signal(int, str)
+
+    def __init__(self, req_id: int, state: Any, params: dict[str, Any]) -> None:
+        super().__init__()
+        self.req_id = req_id
+        self.state = state
+        self.params = params
+
+    def run(self) -> None:
+        params = self.params
+        self.params = {}
+        try:
+            res = self.state.query(params)
+            self.queryDone.emit(self.req_id, res)
+        except Exception as exc:
+            self.queryFailed.emit(self.req_id, str(exc))
+
+
+class _ChunkWorker(QThread):
+    """Lightweight on-demand virtual-scroll chunk fetcher (loads only ~100 visible rows per request)."""
+
+    chunkLoaded = Signal(int, int, list)
+    chunkFailed = Signal(int, int)
+
+    def __init__(self, req_id: int, chunk_idx: int, state: Any, params: dict[str, Any]) -> None:
+        super().__init__()
+        self.req_id = req_id
+        self.chunk_idx = chunk_idx
+        self.state = state
+        self.params = params
+
+    def run(self) -> None:
+        params = self.params
+        self.params = {}
+        try:
+            res = self.state.query(params)
+            if res.get("cancelled"):
+                self.chunkFailed.emit(self.req_id, self.chunk_idx)
+            else:
+                self.chunkLoaded.emit(self.req_id, self.chunk_idx, list(res.get("rows") or []))
+        except Exception:
+            self.chunkFailed.emit(self.req_id, self.chunk_idx)
+
+
+class _SaveLoadWorker(QThread):
+    saveLoaded = Signal(dict)
+    saveFailed = Signal(str)
+
+    def __init__(self, state: Any, path_str: str) -> None:
+        super().__init__()
+        self.state = state
+        self.path_str = path_str
+
+    def run(self) -> None:
+        try:
+            if self.path_str:
+                self.state.load_save(Path(self.path_str), include_stats=True)
+            else:
+                self.state.unload_save()
+            self.saveLoaded.emit(self.state.status_payload())
+        except Exception as exc:
+            self.saveFailed.emit(str(exc))
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Import CSV Multi-Select Popup (merge, upload, delete)
+# ─────────────────────────────────────────────────────────────────────
+class ExportCsvDialog(QDialog):
+    def __init__(self, state: Any, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Import In-Game Export CSVs")
+        self.resize(540, 420)
+        self.state = state
+        self.changed = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+
+        hint = QLabel("Check one or more exported CSV files to filter the save (multiple files are merged automatically).", self)
+        hint.setObjectName("MutedLabel")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        self.list_w = ClickCheckListWidget(self)
+        lay.addWidget(self.list_w, 1)
+
+        row1 = QHBoxLayout()
+        b_up = QPushButton("Upload File(s)…", self)
+        b_del = QPushButton("Delete Selected File", self)
+        b_del.setProperty("variant", "danger")
+        b_none = QPushButton("None (Full Save)", self)
+        b_up.clicked.connect(self._upload_files)
+        b_del.clicked.connect(self._delete_selected)
+        b_none.clicked.connect(self._clear_all)
+        row1.addWidget(b_up)
+        row1.addWidget(b_del)
+        row1.addStretch(1)
+        row1.addWidget(b_none)
+        lay.addLayout(row1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        b_cancel = QPushButton("Cancel", self)
+        b_apply = QPushButton("Apply Selection", self)
+        b_apply.setProperty("variant", "primary")
+        b_cancel.clicked.connect(self.reject)
+        b_apply.clicked.connect(self._apply_selection)
+        foot.addWidget(b_cancel)
+        foot.addWidget(b_apply)
+        lay.addLayout(foot)
+
+        self._refresh()
+
+    def _refresh(self) -> None:
+        payload = self.state.exports_payload()
+        active_paths = {str(Path(p).resolve()).lower() for p in (self.state.active_export_paths or [])}
+        self.list_w.clear()
+        for exp in payload.get("exports", []):
+            p = exp["path"]
+            kb = max(1, int(exp.get("size", 0)) // 1024)
+            it = QListWidgetItem(f"{exp['name']}  ({kb:,} KB)")
+            it.setData(Qt.ItemDataRole.UserRole, p)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            checked = str(Path(p).resolve()).lower() in active_paths
+            it.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+            self.list_w.addItem(it)
+
+    def _upload_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "Upload FM27 Export CSV / HTML", "", "FM Exports (*.csv *.html *.htm);;All Files (*)")
+        if not paths:
+            return
+        try:
+            items = [(Path(p).name, Path(p).read_text(encoding="utf-8", errors="replace")) for p in paths]
+            self.state.set_export_uploads(items)
+            self.changed = True
+            self.accept()
+        except Exception as exc:
+            QMessageBox.warning(self, "Upload Failed", str(exc))
+
+    def _delete_selected(self) -> None:
+        it = self.list_w.currentItem()
+        if it is None:
+            return
+        p = str(it.data(Qt.ItemDataRole.UserRole) or "")
+        if not p:
+            return
+        if QMessageBox.question(self, "Delete Export CSV", f"Permanently delete '{Path(p).name}'?") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            res = self.state.delete_export_csv(p)
+            if res.get("active_changed"):
+                self.changed = True
+            self._refresh()
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
+
+    def _clear_all(self) -> None:
+        self.state.set_export_paths([])
+        self.changed = True
+        self.accept()
+
+    def _apply_selection(self) -> None:
+        chosen: list[str] = []
+        for i in range(self.list_w.count()):
+            it = self.list_w.item(i)
+            if it.checkState() == Qt.CheckState.Checked:
+                chosen.append(str(it.data(Qt.ItemDataRole.UserRole) or ""))
+        try:
+            self.state.set_export_paths(chosen)
+            self.changed = True
+            self.accept()
+        except Exception as exc:
+            QMessageBox.warning(self, "Import Failed", str(exc))
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Dimmed Loading Overlay
+# ─────────────────────────────────────────────────────────────────────
+class LoadingOverlay(QFrame):
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setStyleSheet("LoadingOverlay { background-color: rgba(4, 6, 8, 185); }")
+        lay = QVBoxLayout(self)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        card = QFrame(self)
+        card.setObjectName("Card")
+        card.setFixedWidth(360)
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(20, 18, 20, 18)
+        cl.setSpacing(6)
+        self.title_lbl = QLabel("Loading save file…", card)
+        self.title_lbl.setObjectName("CardTitle")
+        self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sub_lbl = QLabel("Reading player database and club records.", card)
+        self.sub_lbl.setObjectName("MutedLabel")
+        self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sub_lbl.setWordWrap(True)
+        cl.addWidget(self.title_lbl)
+        cl.addWidget(self.sub_lbl)
+        lay.addWidget(card)
+        self.hide()
+
+    def show_message(self, title: str, subtitle: str = "") -> None:
+        self.title_lbl.setText(title)
+        self.sub_lbl.setText(subtitle)
+        if self.parentWidget():
+            self.setGeometry(self.parentWidget().rect())
+        self.raise_()
+        self.show()
+
+
+class _UpdateNoticeBanner(QFrame):
+    """Small, non-intrusive, closeable startup update notification that auto-hides after 10 seconds."""
+
+    openRequested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("UpdateNoticeBanner")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(11, 7, 8, 7)
+        lay.setSpacing(8)
+
+        self.dot_lbl = QLabel("●", self)
+        self.msg_lbl = QLabel("", self)
+        self.msg_lbl.setTextFormat(Qt.TextFormat.PlainText)
+
+        self.btn_open = QPushButton("View", self)
+        self.btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open.clicked.connect(self._on_open)
+
+        self.btn_close = QPushButton("✕", self)
+        self.btn_close.setFixedSize(22, 22)
+        self.btn_close.setToolTip("Dismiss notification")
+        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.clicked.connect(self.dismiss)
+
+        lay.addWidget(self.dot_lbl)
+        lay.addWidget(self.msg_lbl)
+        lay.addWidget(self.btn_open)
+        lay.addWidget(self.btn_close)
+
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setSingleShot(True)
+        self._auto_timer.setInterval(10_000)
+        self._auto_timer.timeout.connect(self.dismiss)
+        self.hide()
+
+    def apply_palette(self, pal: dict[str, Any]) -> None:
+        is_light = pal.get("key") == "daylight"
+        bg = "#fffbeb" if is_light else "#141a24"
+        fg = "#1e293b" if is_light else "#f8fafc"
+        border = "#d97706" if is_light else "#f59e0b"
+        dot = "#d97706" if is_light else "#fbbf24"
+        open_bg = "#f59e0b" if is_light else "rgba(245, 158, 11, 0.22)"
+        open_fg = "#ffffff" if is_light else "#fde68a"
+        close_fg = "#64748b" if is_light else "#94a3b8"
+        self.setStyleSheet(
+            f"QFrame#UpdateNoticeBanner {{ background-color: {bg}; border: 1.5px solid {border}; border-radius: 8px; }}"
+        )
+        self.dot_lbl.setStyleSheet(f"color: {dot}; font-weight: 900; border: none; background: transparent;")
+        self.msg_lbl.setStyleSheet(f"color: {fg}; font-weight: 600; border: none; background: transparent;")
+        self.btn_open.setStyleSheet(
+            f"QPushButton {{ background-color: {open_bg}; color: {open_fg}; border: 1px solid {border}; "
+            f"border-radius: 5px; padding: 2px 9px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: {border}; color: #111827; }}"
+        )
+        self.btn_close.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {close_fg}; border: none; font-weight: 700; padding: 0; }}"
+            f"QPushButton:hover {{ color: {fg}; }}"
+        )
+
+    def show_notice(self, message: str, *, anchor_top: int = 44) -> None:
+        self._anchor_top = anchor_top
+        self.msg_lbl.setText(message)
+        self.adjustSize()
+        self.reposition()
+        self.raise_()
+        self.show()
+        self._auto_timer.start()
+
+    def reposition(self) -> None:
+        pw = self.parentWidget()
+        if pw is None:
+            return
+        self.adjustSize()
+        x = max(12, pw.width() - self.width() - 16)
+        y = max(8, getattr(self, "_anchor_top", 44))
+        self.move(x, y)
+
+    def _on_open(self) -> None:
+        self.dismiss()
+        self.openRequested.emit()
+
+    def dismiss(self) -> None:
+        self._auto_timer.stop()
+        self.hide()
+
+
+# ─────────────────────────────────────────────────────────────────────
+# MainWindow
+# ─────────────────────────────────────────────────────────────────────
+class ScoutMainWindow(QMainWindow):
+    _exportsChangedSignal = Signal()
+    _updatesChangedSignal = Signal(object)
+
+    def __init__(self, state: Any, app: QApplication) -> None:
+        super().__init__()
+        self.state = state
+        self.app = app
+        self.setWindowTitle("FMPYTHONSCOUT")
+        self.resize(1420, 860)
+        self.setMinimumSize(920, 580)
+
+        self._client_id = str(uuid.uuid4())
+        self._view_rev = 0
+        self._query_req_id = 0
+        self._query_worker: _QueryWorker | None = None
+        self._chunk_worker: _ChunkWorker | None = None
+        self._chunk_queue: list[int] = []
+        self._chunk_size: int = 100
+        self._active_query_base: dict[str, Any] | None = None
+        self._last_query_ms: float = 0.0
+        self._reset_scroll_on_done: bool = True
+        self._save_worker: _SaveLoadWorker | None = None
+        self._old_workers: list[QThread] = []
+
+        self.status: dict[str, Any] = self.state.status_payload(include_auto=True)
+        self.all_cols: list[ColDef] = []
+        self.col_by_key: dict[str, ColDef] = {}
+        self._rebuild_col_catalog()
+
+        # View & query state (supports both Qt keys and legacy v2 profile keys like MAIN.json!)
+        av = copy.deepcopy(self.status.get("active_view") or {})
+        cfg = self.status.get("config", {})
+        self.visible_keys: list[str] = list(COL_PRESETS["default"])
+        self.col_widths: dict[str, int] = {}
+        self.width_mode: str = "fit"
+        self.freeze_first: bool = True
+        default_simp = str(cfg.get("dwrs", {}).get("rating_mode", "strict")) == "strict"
+        self.simplify_roles: bool = default_simp
+        self.currency: str = str(cfg.get("currency") or "EUR")
+        self.zoom_pct: int = 100
+        self.total_matched: int = 0
+
+        self.scope: str = "my_club" if self.status.get("save") else "all"
+        self.selected_positions: list[str] = []
+        self.target_roles: list[str] = []
+        self.sort_bys: list[str] = ["proj_ca"]
+        self.sort_dirs: dict[str, str] = {"proj_ca": "desc"}
+        self.col_filters: dict[str, Any] = {}
+        self.adv_filters: dict[str, Any] = {"gender_mode": "exclude_women"}
+        self.qf_fields: dict[str, str] = {}
+        self._apply_view_dict(av)
+        self.pinned: bool = False
+        self.drawer_raw_mode: bool = True
+        self._active_drawer_uid: int | None = None
+        self._last_exp_ver: int = int(self.status.get("exp_ver", 0))
+        self._palette: dict[str, Any] = resolve_palette(cfg.get("ui"))
+
+        self._build_ui()
+        self._apply_theme_and_zoom()
+        self._sync_header_and_controls()
+        self._refresh_table_structure()
+
+        # Debounce timers
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(240)
+        self._search_timer.timeout.connect(lambda: self._run_query(reset_page=True))
+
+        self._view_save_timer = QTimer(self)
+        self._view_save_timer.setSingleShot(True)
+        self._view_save_timer.setInterval(450)
+        self._view_save_timer.timeout.connect(self._persist_view_state)
+
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.setInterval(2100)
+        self._toast_timer.timeout.connect(self.toast_lbl.hide)
+
+        # One-shot idle RAM trimmer (fires ONCE 2.5s after activity settles — zero periodic timers, 0% idle CPU!)
+        self._mem_trim_timer = QTimer(self)
+        self._mem_trim_timer.setSingleShot(True)
+        self._mem_trim_timer.setInterval(2_500)
+        self._mem_trim_timer.timeout.connect(self._perform_idle_mem_trim)
+
+        # Event-driven export watcher (0.0% idle CPU — wakes ONLY when Windows kernel reports a file change!)
+        self._exportsChangedSignal.connect(self._on_exports_fs_changed)
+        if hasattr(self.state, "set_on_exports_changed"):
+            self.state.set_on_exports_changed(self._exportsChangedSignal.emit)
+
+        # Event-driven once-per-launch update status hook (zero polling timers, 0% idle CPU!)
+        self._startup_update_notified = False
+        self._last_update_snap: dict[str, Any] = {}
+        self._updatesChangedSignal.connect(self._on_updates_status_changed)
+        if hasattr(self.state, "set_on_updates_changed"):
+            self.state.set_on_updates_changed(self._updatesChangedSignal.emit)
+        # Catch the case where startup update check already finished before MainWindow finished init
+        QTimer.singleShot(0, self._check_initial_update_status)
+
+        # Shortcuts
+        QShortcut(QKeySequence("Ctrl++"), self, activated=lambda: self._set_zoom(self.zoom_pct + 10))
+        QShortcut(QKeySequence("Ctrl+="), self, activated=lambda: self._set_zoom(self.zoom_pct + 10))
+        QShortcut(QKeySequence("Ctrl+-"), self, activated=lambda: self._set_zoom(self.zoom_pct - 10))
+        QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self._set_zoom(100))
+        QShortcut(QKeySequence("F5"), self, activated=lambda: self._run_query(reset_page=False))
+        QShortcut(QKeySequence("Escape"), self, activated=self._close_drawer)
+
+        # Trigger initial query (or prompt Setup Wizard on very first run if uninitialized & no save)
+        QTimer.singleShot(50, self._startup_kickoff)
+
+    def _rebuild_col_catalog(self) -> None:
+        self.all_cols, self.col_by_key = build_col_catalog(self.status.get("roles", []))
+
+    def _apply_view_dict(self, av: dict[str, Any]) -> None:
+        """Apply a saved view or profile dict (supports both Qt keys and legacy v2 profile keys like MAIN.json)."""
+        if not isinstance(av, dict) or not av:
+            return
+        if isinstance(av.get("visible"), list) and av["visible"]:
+            vis = [k for k in av["visible"] if k in self.col_by_key]
+            if vis:
+                self.visible_keys = vis
+        raw_widths = av.get("col_widths") if isinstance(av.get("col_widths"), dict) else av.get("widths")
+        if isinstance(raw_widths, dict):
+            self.col_widths = {str(k): int(v) for k, v in raw_widths.items() if str(v).isdigit()}
+        wm = av.get("width_mode") or av.get("fitMode")
+        if wm in ("fit", "compact", "auto"):
+            self.width_mode = str(wm)
+        if "freeze_first" in av:
+            self.freeze_first = bool(av["freeze_first"])
+        elif "freeze" in av:
+            self.freeze_first = bool(av["freeze"])
+        if "simplify_roles" in av:
+            self.simplify_roles = bool(av["simplify_roles"])
+        if av.get("currency"):
+            self.currency = str(av["currency"])
+        if av.get("zoom"):
+            self.zoom_pct = max(50, min(200, int(av["zoom"])))
+        raw_sorts = av.get("sort_bys") or av.get("sortKeys")
+        if isinstance(raw_sorts, list) and raw_sorts:
+            self.sort_bys = [str(s) for s in raw_sorts if str(s).strip()]
+        elif av.get("sortKey"):
+            self.sort_bys = [str(av["sortKey"])]
+        raw_dirs = av.get("sort_dirs") if isinstance(av.get("sort_dirs"), dict) else av.get("sortDirs")
+        if isinstance(raw_dirs, dict) and raw_dirs:
+            self.sort_dirs = {str(k): str(v) for k, v in raw_dirs.items()}
+        elif av.get("sortDir") and self.sort_bys:
+            self.sort_dirs = {self.sort_bys[0]: str(av["sortDir"])}
+        if isinstance(av.get("col_filters"), dict):
+            self.col_filters = copy.deepcopy(av["col_filters"])
+        if isinstance(av.get("adv_filters"), dict):
+            merged_adv = {"gender_mode": "exclude_women"}
+            merged_adv.update(copy.deepcopy(av["adv_filters"]))
+            self.adv_filters = merged_adv
+        if isinstance(av.get("qf_fields"), dict):
+            self.qf_fields = {str(k): str(v) for k, v in av["qf_fields"].items() if str(v).strip()}
+        qobj = av.get("query")
+        if isinstance(qobj, dict):
+            sc = qobj.get("scope")
+            if sc in ("my_club", "all"):
+                self.scope = str(sc)
+            pos_raw = str(qobj.get("pos") or "").strip()
+            if pos_raw:
+                self.selected_positions = [p.strip() for p in pos_raw.split(",") if p.strip()]
+
+    def _schedule_mem_trim(self) -> None:
+        if hasattr(self, "_mem_trim_timer"):
+            self._mem_trim_timer.start()
+
+    def _perform_idle_mem_trim(self, *, drop_role_cache: bool = False) -> None:
+        try:
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            QPixmapCache.clear()
+            if hasattr(self.state, "trim_memory"):
+                self.state.trim_memory(drop_role_cache=drop_role_cache)
+        except Exception:
+            pass
+
+    def _privacy(self) -> dict[str, Any]:
+        return dict(self.status.get("config", {}).get("privacy") or {})
+
+    def _eur_rate(self) -> float:
+        return float(self.status.get("config", {}).get("eur_per_gbp") or core_analyze.EUR_PER_GBP)
+
+    def _height_unit(self) -> str:
+        hu = str((self.status.get("config", {}).get("ui") or {}).get("height_unit") or "cm").lower()
+        return "ft" if hu == "ft" else "cm"
+
+    def _effective_columns(self) -> list[ColDef]:
+        priv = self._privacy()
+        keys = [k for k in self.visible_keys if k in self.col_by_key and not is_col_hidden_by_privacy(k, priv)]
+        # Append any newly selected Target Role columns to the far right (keep existing column positions untouched)
+        for rid in self.target_roles:
+            rk = f"role:{rid}"
+            if rk in self.col_by_key and rk not in keys:
+                keys.append(rk)
+        if not keys:
+            keys = ["name"]
+        return [self.col_by_key[k] for k in keys]
+
+    # ── UI Construction (Compact, Non-Wrapping 3-Bar Layout) ─────────
+    def _build_ui(self) -> None:
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # ═══ BAR 1: HeaderBar ═══
+        bar1 = QFrame(central)
+        bar1.setObjectName("HeaderBar")
+        self._header_bar = bar1
+        l1 = QHBoxLayout(bar1)
+        l1.setContentsMargins(12, 6, 12, 6)
+        l1.setSpacing(7)
+
+        brand = QLabel("FMPYTHONSCOUT", bar1)
+        brand.setObjectName("BrandTitle")
+        brand.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+
+        self.lbl_save_pill = QLabel("No save loaded", bar1)
+        self.lbl_save_pill.setObjectName("Pill")
+        self.lbl_save_pill.setMinimumWidth(90)
+        self.lbl_save_pill.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+        self.lbl_profile_pill = QLabel("", bar1)
+        self.lbl_profile_pill.setObjectName("PillOk")
+        self.lbl_profile_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+
+        self.btn_pin = QPushButton("Pin", bar1)
+        self.btn_pin.setCheckable(True)
+        self.btn_pin.setToolTip("Keep FMPYTHONSCOUT floating above FM27")
+        self.btn_setup = QPushButton("Setup", bar1)
+        self.btn_updates = QPushButton("Updates", bar1)
+        self.btn_configs = QPushButton("Configs", bar1)
+        self.btn_settings = QPushButton("Settings && Formulas", bar1)
+        self.btn_export_csv = QPushButton("Export CSV", bar1)
+        self.btn_export_csv.setProperty("variant", "primary")
+        self.btn_export_all = QPushButton("CSV (79)", bar1)
+        self.btn_quit = QPushButton("Quit", bar1)
+        self.btn_quit.setProperty("variant", "danger")
+
+        for b in (self.btn_pin, self.btn_setup, self.btn_updates, self.btn_configs, self.btn_settings, self.btn_export_csv, self.btn_export_all, self.btn_quit):
+            b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+        self.btn_pin.toggled.connect(self._toggle_pin)
+        self.btn_setup.clicked.connect(self._open_setup)
+        self.btn_updates.clicked.connect(self._open_updates)
+        self.btn_configs.clicked.connect(self._open_configs)
+        self.btn_settings.clicked.connect(self._open_settings)
+        self.btn_export_csv.clicked.connect(lambda: self._export_csv(all_roles=False))
+        self.btn_export_all.clicked.connect(lambda: self._export_csv(all_roles=True))
+        self.btn_quit.clicked.connect(self.close)
+
+        l1.addWidget(brand)
+        l1.addWidget(self.lbl_save_pill, 1)
+        l1.addWidget(self.lbl_profile_pill)
+        l1.addWidget(self.btn_pin)
+        l1.addWidget(self.btn_setup)
+        l1.addWidget(self.btn_updates)
+        l1.addWidget(self.btn_configs)
+        l1.addWidget(self.btn_settings)
+        l1.addWidget(self.btn_export_csv)
+        l1.addWidget(self.btn_export_all)
+        l1.addWidget(self.btn_quit)
+        root.addWidget(bar1)
+
+        # ═══ BAR 2: ToolBar (Save, Reload, Import CSV, Currency, Columns, Widths, Zoom) ═══
+        bar2 = QFrame(central)
+        bar2.setObjectName("ToolBar")
+        l2 = QHBoxLayout(bar2)
+        l2.setContentsMargins(10, 4, 10, 4)
+        l2.setSpacing(5)
+
+        self.cb_save = QComboBox(bar2)
+        self.cb_save.setMinimumWidth(145)
+        self.cb_save.setMaximumWidth(230)
+        self.cb_save.setToolTip("Active FM27 save file")
+        self.cb_save.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_save.activated.connect(self._on_save_combo_activated)
+
+        self.btn_reload = QPushButton("Reload", bar2)
+        self.btn_reload.setToolTip("Reload current FM27 save from disk")
+        self.btn_reload.clicked.connect(self._reload_current_save)
+
+        self.btn_import_csv = QPushButton("CSV: Full Save ▾", bar2)
+        self.btn_import_csv.setToolTip("Filter players using exported FM27 CSV files")
+        self.btn_import_csv.clicked.connect(self._open_import_csv)
+
+        self.cb_currency = QComboBox(bar2)
+        self.cb_currency.setMinimumWidth(118)
+        self.cb_currency.setMaximumWidth(155)
+        self.cb_currency.setToolTip("Display currency for Value & Wages")
+        for cur in self.status.get("currencies", core_analyze.currency_catalog()):
+            self.cb_currency.addItem(f"{cur['symbol'].strip()} {cur['code']} - {cur['name']}", cur["code"])
+        self.cb_currency.currentIndexChanged.connect(self._on_currency_changed)
+
+        self.btn_columns = QPushButton("Columns", bar2)
+        self.btn_columns.clicked.connect(self._open_columns)
+
+        self.btn_fit = QPushButton("Fit", bar2)
+        self.btn_compact = QPushButton("Cmp", bar2)
+        self.btn_compact.setToolTip("Compact column widths")
+        self.btn_auto = QPushButton("Auto", bar2)
+        for b, mode in ((self.btn_fit, "fit"), (self.btn_compact, "compact"), (self.btn_auto, "auto")):
+            b.setCheckable(True)
+            b.clicked.connect(lambda _c=False, m=mode: self._set_width_mode(m))
+
+        self.btn_freeze = QPushButton("Freeze", bar2)
+        self.btn_freeze.setCheckable(True)
+        self.btn_freeze.setChecked(self.freeze_first)
+        self.btn_freeze.toggled.connect(self._toggle_freeze)
+
+        self.btn_reset_w = QPushButton("↺W", bar2)
+        self.btn_reset_w.setToolTip("Reset custom column widths")
+        self.btn_reset_w.clicked.connect(self._reset_col_widths)
+
+        lbl_z = QLabel("Zoom", bar2)
+        lbl_z.setObjectName("MutedLabel")
+        self.sl_zoom = QSlider(Qt.Orientation.Horizontal, bar2)
+        self.sl_zoom.setRange(70, 160)
+        self.sl_zoom.setFixedWidth(58)
+        self.sl_zoom.setValue(max(70, min(160, self.zoom_pct)))
+        self.sl_zoom.valueChanged.connect(self._on_zoom_slider)
+
+        self.sp_zoom = QSpinBox(bar2)
+        self.sp_zoom.setRange(50, 200)
+        self.sp_zoom.setSingleStep(5)
+        self.sp_zoom.setSuffix("%")
+        self.sp_zoom.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.sp_zoom.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sp_zoom.setFixedWidth(68)
+        self.sp_zoom.setValue(self.zoom_pct)
+        self.sp_zoom.valueChanged.connect(self._on_zoom_spin)
+
+        l2.addWidget(self.cb_save, 1)
+        l2.addWidget(self.btn_reload)
+        l2.addWidget(self.btn_import_csv)
+        l2.addWidget(self.cb_currency)
+        l2.addWidget(self.btn_columns)
+        l2.addWidget(self.btn_fit)
+        l2.addWidget(self.btn_compact)
+        l2.addWidget(self.btn_auto)
+        l2.addWidget(self.btn_freeze)
+        l2.addWidget(self.btn_reset_w)
+        l2.addStretch(1)
+        l2.addWidget(lbl_z)
+        l2.addWidget(self.sl_zoom)
+        l2.addWidget(self.sp_zoom)
+        root.addWidget(bar2)
+
+        # ═══ BAR 3: FilterBar (Scope, Search, Positions, Roles, Paging, Run, Filters, Clear) ═══
+        bar3 = QFrame(central)
+        bar3.setObjectName("FilterBar")
+        l3 = QHBoxLayout(bar3)
+        l3.setContentsMargins(12, 5, 12, 5)
+        l3.setSpacing(6)
+
+        self.cb_scope = QComboBox(bar3)
+        self.cb_scope.addItem("My Club", "my_club")
+        self.cb_scope.addItem("All Players", "all")
+        self.cb_scope.setMinimumWidth(116)
+        self.cb_scope.currentIndexChanged.connect(self._on_scope_changed)
+
+        self.le_search = QLineEdit(bar3)
+        self.le_search.setPlaceholderText("Search name / club / UID…")
+        self.le_search.setMinimumWidth(160)
+        self.le_search.setMaximumWidth(260)
+        self.le_search.textEdited.connect(lambda: self._search_timer.start())
+
+        self.btn_positions = QPushButton("All Positions ▾", bar3)
+        self.btn_positions.clicked.connect(self._open_positions_picker)
+
+        self.btn_roles = QPushButton("Target Roles ▾", bar3)
+        self.btn_roles.clicked.connect(self._open_roles_picker)
+
+        self.btn_run = QPushButton("Run", bar3)
+        self.btn_run.setProperty("variant", "primary")
+        self.btn_run.clicked.connect(lambda: self._run_query(reset_page=False))
+
+        self.btn_filters = QPushButton("Filters", bar3)
+        self.btn_filters.clicked.connect(self._open_quick_filters)
+
+        self.btn_clear_f = QPushButton("Clear Filters", bar3)
+        self.btn_clear_f.clicked.connect(self._clear_all_filters)
+
+        self.btn_top = QPushButton("↑ Top", bar3)
+        self.btn_top.setToolTip("Scroll back to the top of the list")
+        self.btn_top.setEnabled(False)
+        self.btn_top.clicked.connect(self.table_widget_scroll_top)
+
+        l3.addWidget(self.cb_scope)
+        l3.addWidget(self.le_search, 1)
+        l3.addWidget(self.btn_positions)
+        l3.addWidget(self.btn_roles)
+        l3.addWidget(self.btn_run)
+        l3.addWidget(self.btn_filters)
+        l3.addWidget(self.btn_clear_f)
+        l3.addWidget(self.btn_top)
+        l3.addStretch(1)
+        root.addWidget(bar3)
+
+        # ═══ MAIN WORKSPACE: Resizable QSplitter (Table + Right Player Drawer) ═══
+        self.splitter = QSplitter(Qt.Orientation.Horizontal, central)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(4)
+
+        self.table_widget = PlayerTableWidget(self.splitter)
+        self.table_widget.playerClicked.connect(self._on_player_row_clicked)
+        self.table_widget.playerRightClicked.connect(self._copy_player_name)
+        self.table_widget.sortRequested.connect(self._on_header_sort)
+        self.table_widget.sortDeselectRequested.connect(self._on_header_deselect_sort)
+        self.table_widget.columnContextRequested.connect(self._open_column_context_menu)
+        self.table_widget.columnsReordered.connect(self._on_columns_reordered)
+        self.table_widget.columnResized.connect(self._on_column_resized)
+        self.table_widget.filtersChanged.connect(self._on_inline_filters_changed)
+        self.table_widget.nationPickerRequested.connect(self._open_nation_picker)
+        self.table_widget.positionsPickerRequested.connect(self._open_positions_picker)
+        self.table_widget.chunkRequested.connect(self._on_chunk_requested)
+        self.table_widget.visibleRangeChanged.connect(self._on_visible_range_changed)
+
+        self.drawer = PlayerDrawer(self.splitter)
+        self.drawer.hide()
+        self.drawer.closed.connect(self._on_drawer_closed)
+        self.drawer.rawToggled.connect(self._on_drawer_raw_toggled)
+        self.drawer.copyNameRequested.connect(lambda name: self._copy_player_name(name, 0))
+        self.drawer.wagePeriodChanged.connect(self._on_drawer_wage_period_changed)
+
+        self.splitter.addWidget(self.table_widget)
+        self.splitter.addWidget(self.drawer)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 0)
+        root.addWidget(self.splitter, 1)
+
+        # ═══ BOTTOM STATUS BAR (Match Stats + Row Action Hint) ═══
+        sbar = QFrame(central)
+        sbar.setObjectName("HeaderBar")
+        sl = QHBoxLayout(sbar)
+        sl.setContentsMargins(12, 3, 12, 3)
+        sl.setSpacing(10)
+        self.lbl_match_stat = QLabel("Ready", sbar)
+        self.lbl_match_stat.setObjectName("StatusPill")
+        self.lbl_row_hint = QLabel("Left-click player row: Open side panel · Right-click: Copy name", sbar)
+        self.lbl_row_hint.setObjectName("MutedLabel")
+        sl.addWidget(self.lbl_match_stat)
+        sl.addWidget(self.lbl_row_hint)
+        sl.addStretch(1)
+        root.addWidget(sbar)
+
+        # Loading overlay, Toast label & closeable 10s Update notification banner
+        self.overlay = LoadingOverlay(central)
+        self.toast_lbl = QLabel("", central)
+        self.toast_lbl.setStyleSheet(
+            "background-color: #162336; color: #ffffff; border: 1px solid #60a5fa; "
+            "border-radius: 6px; padding: 6px 14px; font-weight: 600;"
+        )
+        self.toast_lbl.hide()
+        self.update_banner = _UpdateNoticeBanner(central)
+        self.update_banner.openRequested.connect(self._open_updates)
+
+    # ── Theme & Zoom ─────────────────────────────────────────────────
+    def _apply_theme_and_zoom(self) -> None:
+        self._palette = resolve_palette(self.status.get("config", {}).get("ui"))
+        self.app.setStyleSheet(build_qss(self._palette, self.zoom_pct))
+        self.table_widget.apply_theme(
+            self._palette,
+            self.zoom_pct,
+            currency=self.currency,
+            eur_rate=self._eur_rate(),
+            simplify_roles=self.simplify_roles,
+            height_unit=self._height_unit(),
+        )
+        self.drawer.set_context(
+            palette=self._palette,
+            currency=self.currency,
+            eur_rate=self._eur_rate(),
+            privacy=self._privacy(),
+            roles=self.status.get("roles", []),
+            zoom_pct=self.zoom_pct,
+            height_unit=self._height_unit(),
+            wage_period=self.state.get_drawer_wage_period(),
+        )
+        if self._active_drawer_uid is not None and self.drawer.isVisible():
+            self._open_player_drawer(self._active_drawer_uid)
+        self.update_banner.apply_palette(self._palette)
+        if getattr(self, "_last_update_snap", None):
+            self._sync_update_indicator(self._last_update_snap)
+
+    def _set_zoom(self, pct: int) -> None:
+        pct = max(50, min(200, int(pct)))
+        if pct == self.zoom_pct:
+            return
+        self.zoom_pct = pct
+        self.sl_zoom.blockSignals(True)
+        self.sl_zoom.setValue(max(70, min(160, pct)))
+        self.sl_zoom.blockSignals(False)
+        self.sp_zoom.blockSignals(True)
+        self.sp_zoom.setValue(pct)
+        self.sp_zoom.blockSignals(False)
+        self._apply_theme_and_zoom()
+        self._schedule_view_save()
+
+    def _on_zoom_slider(self, val: int) -> None:
+        self._set_zoom(val)
+
+    def _on_zoom_spin(self, val: int) -> None:
+        self._set_zoom(val)
+
+    # ── Startup & Polling ────────────────────────────────────────────
+    def _startup_kickoff(self) -> None:
+        setup = self.state.setup_payload()
+        if self.status.get("save"):
+            self._run_query(reset_page=True)
+        elif not setup.get("initialized"):
+            self._open_setup()
+        else:
+            self._update_match_status()
+
+    def _on_exports_fs_changed(self) -> None:
+        try:
+            ver = self.state.exports_version()
+            if ver != self._last_exp_ver:
+                self._last_exp_ver = ver
+                self._sync_export_button()
+        except Exception:
+            pass
+
+    def _check_initial_update_status(self) -> None:
+        try:
+            upd = self.state.updates_status()
+            if upd.get("checked"):
+                self._on_updates_status_changed(upd)
+        except Exception:
+            pass
+
+    def _on_updates_status_changed(self, upd: Any) -> None:
+        if not isinstance(upd, dict):
+            return
+        self._last_update_snap = upd
+        self._sync_update_indicator(upd)
+        if upd.get("checked") and upd.get("has_updates") and not self._startup_update_notified:
+            self._startup_update_notified = True
+            self._show_startup_update_notice(upd)
+
+    def _sync_update_indicator(self, upd: dict[str, Any]) -> None:
+        is_light = self._palette.get("key") == "daylight"
+        has_upd = bool(upd.get("has_updates"))
+        restart_rec = bool(upd.get("restart_recommended"))
+        if has_upd:
+            count = max(1, int(upd.get("update_count") or 1))
+            self.btn_updates.setText(f"● Updates ({count})")
+            if is_light:
+                self.btn_updates.setStyleSheet(
+                    "QPushButton { background-color: rgba(245, 158, 11, 0.16); color: #b45309; "
+                    "border: 1.5px solid #d97706; font-weight: 700; }"
+                    "QPushButton:hover { background-color: rgba(245, 158, 11, 0.28); border-color: #b45309; }"
+                )
+            else:
+                self.btn_updates.setStyleSheet(
+                    "QPushButton { background-color: rgba(245, 158, 11, 0.16); color: #fbbf24; "
+                    "border: 1.5px solid #f59e0b; font-weight: 700; }"
+                    "QPushButton:hover { background-color: rgba(245, 158, 11, 0.26); border-color: #fbbf24; }"
+                )
+            lines = ["Updates available:"]
+            app_info = upd.get("app") or {}
+            if app_info.get("update_available"):
+                rel = app_info.get("release_name") or f"v{app_info.get('latest_version', '')}"
+                lines.append(f"• FMPYTHONSCOUT: v{app_info.get('current_version', '')} → {rel}")
+            for lib in upd.get("libraries") or []:
+                if lib.get("update_available"):
+                    lines.append(f"• {lib.get('name')}: {lib.get('installed')} → {lib.get('latest')}")
+            lines.append("Click to review and install.")
+            self.btn_updates.setToolTip("\n".join(lines))
+        elif restart_rec:
+            self.btn_updates.setText("↻ Restart")
+            if is_light:
+                self.btn_updates.setStyleSheet(
+                    "QPushButton { background-color: rgba(34, 197, 94, 0.14); color: #15803d; "
+                    "border: 1.5px solid #16a34a; font-weight: 700; }"
+                )
+            else:
+                self.btn_updates.setStyleSheet(
+                    "QPushButton { background-color: rgba(34, 197, 94, 0.16); color: #4ade80; "
+                    "border: 1.5px solid #22c55e; font-weight: 700; }"
+                )
+            self.btn_updates.setToolTip("Update installed — open Updates to restart FMPYTHONSCOUT cleanly.")
+        else:
+            self.btn_updates.setText("Updates")
+            self.btn_updates.setStyleSheet("")
+            self.btn_updates.setToolTip("Check for FMPYTHONSCOUT (GitHub) and Python library updates")
+
+    def _show_startup_update_notice(self, upd: dict[str, Any]) -> None:
+        parts: list[str] = []
+        app_info = upd.get("app") or {}
+        if app_info.get("update_available"):
+            rel = str(app_info.get("release_name") or f"v{app_info.get('latest_version', '')}").strip()
+            parts.append(f"FMPYTHONSCOUT {rel}")
+        lib_names = [
+            f"{lib.get('name')} {lib.get('latest')}"
+            for lib in (upd.get("libraries") or [])
+            if lib.get("update_available")
+        ]
+        parts.extend(lib_names)
+        if not parts:
+            return
+        prefix = "Updates available: " if len(parts) > 1 else "Update available: "
+        anchor_y = (self._header_bar.height() + 6) if hasattr(self, "_header_bar") else 44
+        self.update_banner.show_notice(prefix + " · ".join(parts), anchor_top=anchor_y)
+
+    # ── Header / Controls Synchronization ────────────────────────────
+    def _sync_header_and_controls(self) -> None:
+        sv = self.status.get("save")
+        if sv:
+            club_txt = f" · {sv['managed_club']}" if sv.get("managed_club") else ""
+            date_txt = f", {sv['game_date']}" if sv.get("game_date") else ""
+            txt = f"{sv['name']} ({sv.get('build', '')}{date_txt} · {sv.get('player_count', 0):,} players{club_txt})"
+            self.lbl_save_pill.setObjectName("PillOk")
+            self.lbl_save_pill.setText(txt)
+            self.lbl_save_pill.setToolTip(txt)
+        else:
+            self.lbl_save_pill.setObjectName("Pill")
+            self.lbl_save_pill.setText("No save loaded — pick a .fm save or open Setup")
+        self.lbl_save_pill.style().unpolish(self.lbl_save_pill)
+        self.lbl_save_pill.style().polish(self.lbl_save_pill)
+
+        # Active & default profile pill (compact so save pill stays readable)
+        ap = self.state.active_profile or ""
+        dp = str(self.status.get("default_profile") or "")
+        if ap or dp:
+            short = f"{ap} ★" if (ap and ap == dp) else (ap or f"★ {dp}")
+            self.lbl_profile_pill.setText(short)
+            self.lbl_profile_pill.setToolTip(f"Active config: {ap or 'None'} · Auto-load: {dp or 'None'}")
+            self.lbl_profile_pill.show()
+        else:
+            self.lbl_profile_pill.hide()
+
+        self.btn_configs.setText(f"Configs ({len(self.status.get('profiles', []))})")
+        self.btn_columns.setText(f"Columns ({len(self._effective_columns())})")
+
+        # Save dropdown (never pretends a save is loaded before the user picks one)
+        self.cb_save.blockSignals(True)
+        self.cb_save.clear()
+        saves = self.status.get("files", {}).get("saves", [])
+        cur_path = sv["path"] if sv else ""
+        if not sv:
+            self.cb_save.addItem("Select a .fm Save…", "")
+        sel_idx = -1
+        for item in saves:
+            idx = self.cb_save.count()
+            self.cb_save.addItem(item["name"], item["path"])
+            if cur_path and str(Path(item["path"])) == str(Path(cur_path)):
+                sel_idx = idx
+        self.cb_save.addItem("Browse .fm Save File…", "__browse__")
+        if sel_idx >= 0:
+            self.cb_save.setCurrentIndex(sel_idx)
+        elif sv:
+            self.cb_save.insertItem(0, sv["name"], cur_path)
+            self.cb_save.setCurrentIndex(0)
+        else:
+            self.cb_save.setCurrentIndex(0)
+        self.cb_save.blockSignals(False)
+
+        # Currency combo
+        self.cb_currency.blockSignals(True)
+        for i in range(self.cb_currency.count()):
+            if self.cb_currency.itemData(i) == self.currency:
+                self.cb_currency.setCurrentIndex(i)
+                break
+        self.cb_currency.blockSignals(False)
+
+        # Scope
+        self.cb_scope.blockSignals(True)
+        for i in range(self.cb_scope.count()):
+            if self.cb_scope.itemData(i) == self.scope:
+                self.cb_scope.setCurrentIndex(i)
+                break
+        self.cb_scope.blockSignals(False)
+
+        # Width mode buttons
+        self.btn_fit.setChecked(self.width_mode == "fit")
+        self.btn_compact.setChecked(self.width_mode == "compact")
+        self.btn_auto.setChecked(self.width_mode == "auto")
+        self.btn_freeze.setChecked(self.freeze_first)
+
+        self._sync_export_button()
+        self._sync_filter_badges()
+
+    def _sync_export_button(self) -> None:
+        exp = self.state.exports_payload().get("active_export")
+        if exp:
+            self.btn_import_csv.setText(f"CSV: {exp['name']} ({exp['uids']:,}) ▾")
+            self.btn_import_csv.setProperty("variant", "active")
+        else:
+            self.btn_import_csv.setText("CSV: Full Save ▾")
+            self.btn_import_csv.setProperty("variant", "")
+        self.btn_import_csv.style().unpolish(self.btn_import_csv)
+        self.btn_import_csv.style().polish(self.btn_import_csv)
+
+    def _sync_filter_badges(self) -> None:
+        if not self.selected_positions:
+            self.btn_positions.setText("All Pos ▾")
+        elif len(self.selected_positions) <= 2:
+            self.btn_positions.setText(",".join(self.selected_positions) + " ▾")
+        else:
+            self.btn_positions.setText(f"Pos ({len(self.selected_positions)}) ▾")
+
+        if not self.target_roles:
+            self.btn_roles.setText("Target Roles ▾")
+        else:
+            self.btn_roles.setText(f"Roles ({len(self.target_roles)}) ▾")
+
+        qf_cnt = len(self.qf_fields) + sum(
+            1 for k, v in self.adv_filters.items()
+            if v and not (k == "gender_mode" and v == "exclude_women") and k != "skill_mode"
+        )
+        self.btn_filters.setText(f"Filters ({qf_cnt})" if qf_cnt else "Filters")
+        self.btn_filters.setProperty("variant", "active" if qf_cnt else "")
+        self.btn_filters.style().unpolish(self.btn_filters)
+        self.btn_filters.style().polish(self.btn_filters)
+
+    # ── Table Structure & Query Execution ────────────────────────────
+    def _refresh_table_structure(self, rows: list[dict[str, Any]] | None = None) -> None:
+        cols = self._effective_columns()
+        self.table_widget.set_freeze_first(self.freeze_first)
+        self.table_widget.set_columns_and_rows(
+            cols,
+            list(rows) if rows is not None else None,
+            col_widths=self.col_widths,
+            width_mode=self.width_mode,
+            privacy=self._privacy(),
+            currency=self.currency,
+            eur_rate=self._eur_rate(),
+            existing_filters=self.col_filters,
+            selected_pos=self.selected_positions,
+            height_unit=self._height_unit(),
+        )
+        self.table_widget.model.set_sort_state(self.sort_bys, self.sort_dirs, self.col_filters)
+        self.table_widget.header.viewport().update()
+        self.table_widget.frozen_header.viewport().update()
+        self.btn_columns.setText(f"Columns ({len(cols)})")
+
+    def _build_query_params(self, *, for_export: bool = False) -> dict[str, Any]:
+        merged_filters = copy.deepcopy(self.col_filters)
+        # Apply Quick Filter numeric fields (supports legacy keys + all 13 hidden & all 47 attribute min/max pairs!)
+        qf_map = {
+            "age_min": ("age", "min", False), "age_max": ("age", "max", False),
+            "ca_min": ("ca", "min", False), "ca_max": ("ca", "max", False),
+            "pa_min": ("pa", "min", False), "pa_max": ("pa", "max", False),
+            "gap_min": ("gap", "min", False), "gap_max": ("gap", "max", False),
+            "dev_min": ("dev_pct", "min", False), "dev_max": ("dev_pct", "max", False),
+            "proj_min": ("proj_ca", "min", False), "proj_max": ("proj_ca", "max", False),
+            "height_min": ("height_cm", "min", False), "height_max": ("height_cm", "max", False),
+            "val_min": ("value", "min", True), "val_max": ("value", "max", True),
+            "wage_min": ("wage_yr", "min", True), "wage_max": ("wage_yr", "max", True),
+            "det_min": ("det", "min", False), "det_max": ("det", "max", False),
+            "wor_min": ("work_rate", "min", False), "wor_max": ("work_rate", "max", False),
+            "pace_min": ("attr:Pace", "min", False), "pace_max": ("attr:Pace", "max", False),
+            "acc_min": ("attr:Acceleration", "min", False), "acc_max": ("attr:Acceleration", "max", False),
+            "prof_min": ("prof", "min", False), "prof_max": ("prof", "max", False),
+            "amb_min": ("amb", "min", False), "amb_max": ("amb", "max", False),
+            "pres_min": ("pres", "min", False), "pres_max": ("pres", "max", False),
+            "cons_min": ("cons", "min", False), "cons_max": ("cons", "max", False),
+            "impm_min": ("imp_m", "min", False), "impm_max": ("imp_m", "max", False),
+            "inj_min": ("inj", "min", False), "inj_max": ("inj", "max", False),
+        }
+        for fk, raw_val in self.qf_fields.items():
+            raw = str(raw_val or "").strip()
+            if not raw:
+                continue
+            col_key = ""
+            bound = ""
+            is_money = False
+            if fk in qf_map:
+                col_key, bound, is_money = qf_map[fk]
+            elif fk.startswith("attr:") and (fk.endswith(":min") or fk.endswith(":max")):
+                bound = "min" if fk.endswith(":min") else "max"
+                col_key = fk[:-4]
+            elif fk.startswith("col:") and (fk.endswith(":min") or fk.endswith(":max")):
+                bound = "min" if fk.endswith(":min") else "max"
+                col_key = fk[4:-4]
+            else:
+                continue
+            if is_money:
+                val = parse_money_bound(raw, self.currency, self._eur_rate())
+            elif col_key == "height_cm":
+                val = parse_height_bound(raw, self._height_unit())
+            else:
+                try:
+                    val = float(raw)
+                except ValueError:
+                    val = None
+            if val is not None:
+                entry = merged_filters.setdefault(col_key, {})
+                entry[bound] = val
+
+        cols = self._effective_columns()
+        req_roles = [c.role_id for c in cols if c.role_id]
+        for rid in self.target_roles:
+            if rid not in req_roles:
+                req_roles.append(rid)
+
+        params: dict[str, Any] = {
+            "scope": self.scope,
+            "search": self.le_search.text().strip(),
+            "pos": ",".join(self.selected_positions),
+            "roles": req_roles,
+            "role": self.target_roles[0] if self.target_roles else "",
+            "col_filters": merged_filters,
+            "adv_filters": copy.deepcopy(self.adv_filters),
+            "sort_bys": list(self.sort_bys),
+            "sort_by": self.sort_bys[0] if self.sort_bys else "proj_ca",
+            "sort_dirs": dict(self.sort_dirs),
+            "sort_dir": self.sort_dirs.get(self.sort_bys[0], "desc") if self.sort_bys else "desc",
+            "use_export": True,
+        }
+        if for_export:
+            params["limit"] = 0
+            params["offset"] = 0
+        else:
+            params["limit"] = self._chunk_size
+            params["offset"] = 0
+            params["columns"] = [c.key for c in cols]
+        return params
+
+    def table_widget_scroll_top(self) -> None:
+        if hasattr(self, "table_widget"):
+            self.table_widget.scroll_to_top()
+
+    def _update_match_status(self) -> None:
+        if not self.status.get("save"):
+            self.lbl_match_stat.setText("No save loaded — pick a .fm save above")
+            self.btn_top.setEnabled(False)
+            return
+        if self.total_matched <= 0:
+            self.lbl_match_stat.setText(f"Matched 0 · {self._last_query_ms:.0f} ms")
+            self.btn_top.setEnabled(False)
+            return
+        first_r, last_r = self.table_widget.visible_row_range()
+        if first_r < 0:
+            first_r, last_r = 0, min(self.total_matched - 1, 24)
+        self.lbl_match_stat.setText(
+            f"Matched {self.total_matched:,} · Viewing {first_r + 1:,}–{last_r + 1:,} · {self._last_query_ms:.0f} ms"
+        )
+        self.btn_top.setEnabled(first_r > 0)
+
+    def _on_visible_range_changed(self, _first_r: int, _last_r: int) -> None:
+        self._update_match_status()
+
+    def _run_query(self, *, reset_page: bool = False) -> None:
+        self._reset_scroll_on_done = bool(reset_page)
+        if not self.status.get("save"):
+            self.total_matched = 0
+            self._active_query_base = None
+            self._chunk_queue.clear()
+            self.table_widget.model.set_virtual_total(0, [], chunk_size=self._chunk_size)
+            self._update_match_status()
+            return
+        self._query_req_id += 1
+        req_id = self._query_req_id
+        self._chunk_queue.clear()
+        params = self._build_query_params(for_export=False)
+        self._active_query_base = copy.deepcopy(params)
+        self.lbl_match_stat.setText("Querying…")
+
+        worker = _QueryWorker(req_id, self.state, params)
+        worker.queryDone.connect(self._on_query_done)
+        worker.queryFailed.connect(self._on_query_failed)
+        worker.finished.connect(self._on_worker_thread_finished)
+        self._old_workers.append(worker)
+        self._query_worker = worker
+        worker.start()
+
+    def _on_worker_thread_finished(self) -> None:
+        w = self.sender()
+        if w is None:
+            return
+        if self._query_worker is w:
+            self._query_worker = None
+        if self._chunk_worker is w:
+            self._chunk_worker = None
+        if self._save_worker is w:
+            self._save_worker = None
+        if w in self._old_workers:
+            self._old_workers.remove(w)
+        w.deleteLater()
+
+    def _on_query_done(self, req_id: int, res: dict[str, Any]) -> None:
+        if req_id != self._query_req_id or res.get("cancelled"):
+            return
+        rows = res.get("rows", [])
+        self.total_matched = int(res.get("total_matched", 0))
+        self._last_query_ms = float(res.get("elapsed_ms", 0.0))
+
+        self.table_widget.model.set_sort_state(self.sort_bys, self.sort_dirs, self.col_filters)
+        self.table_widget.header.viewport().update()
+        self.table_widget.frozen_header.viewport().update()
+        prev_scroll = self.table_widget.table.verticalScrollBar().value()
+        self.table_widget.model.set_virtual_total(self.total_matched, rows, chunk_size=self._chunk_size)
+        self.table_widget.model.set_active_uid(self._active_drawer_uid)
+        if self._reset_scroll_on_done or prev_scroll <= 0:
+            self.table_widget.scroll_to_top()
+        else:
+            sb = self.table_widget.table.verticalScrollBar()
+            sb.setValue(min(prev_scroll, sb.maximum()))
+        self.table_widget._prefetch_visible_window()
+        if self.width_mode == "fit":
+            QTimer.singleShot(0, self.table_widget._refit_if_fit_mode)
+        self._update_match_status()
+        self._schedule_mem_trim()
+
+    def _on_chunk_requested(self, chunk_idx: int) -> None:
+        if self._active_query_base is None or chunk_idx < 0:
+            return
+        if chunk_idx * self._chunk_size >= self.total_matched:
+            return
+        if self.table_widget.model.is_chunk_loaded(chunk_idx):
+            return
+        if chunk_idx not in self._chunk_queue:
+            self._chunk_queue.append(chunk_idx)
+        self._drain_chunk_queue()
+
+    def _drain_chunk_queue(self) -> None:
+        if self._chunk_worker is not None and self._chunk_worker.isRunning():
+            return
+        if not self._chunk_queue or self._active_query_base is None:
+            return
+        first_r, last_r = self.table_widget.visible_row_range()
+        mid_c = (max(0, first_r + last_r) // 2) // self._chunk_size if first_r >= 0 else 0
+
+        # Drop stale off-screen chunks if user rapidly dragged scrollbar far away, and fetch closest visible chunk first
+        kept: list[int] = []
+        for c in self._chunk_queue:
+            if self.table_widget.model.is_chunk_loaded(c):
+                continue
+            if abs(c - mid_c) > 4:
+                self.table_widget.model.clear_pending_chunk(c)
+            else:
+                kept.append(c)
+        self._chunk_queue = kept
+        if not self._chunk_queue:
+            return
+        self._chunk_queue.sort(key=lambda c: abs(c - mid_c))
+        target_chunk = self._chunk_queue.pop(0)
+
+        req_id = self._query_req_id
+        params = copy.deepcopy(self._active_query_base)
+        params["limit"] = self._chunk_size
+        params["offset"] = target_chunk * self._chunk_size
+        params["skip_count"] = True
+
+        cw = _ChunkWorker(req_id, target_chunk, self.state, params)
+        cw.chunkLoaded.connect(self._on_chunk_done)
+        cw.chunkFailed.connect(self._on_chunk_failed)
+        cw.finished.connect(self._on_worker_thread_finished)
+        self._old_workers.append(cw)
+        self._chunk_worker = cw
+        cw.start()
+
+    def _on_chunk_done(self, req_id: int, chunk_idx: int, rows: list[dict[str, Any]]) -> None:
+        if self._chunk_worker is self.sender():
+            self._chunk_worker = None
+        if req_id != self._query_req_id:
+            return
+        self.table_widget.model.put_chunk(chunk_idx, rows)
+        self._drain_chunk_queue()
+
+    def _on_chunk_failed(self, req_id: int, chunk_idx: int) -> None:
+        if self._chunk_worker is self.sender():
+            self._chunk_worker = None
+        if req_id == self._query_req_id:
+            self.table_widget.model.clear_pending_chunk(chunk_idx)
+            self._drain_chunk_queue()
+
+    def _on_query_failed(self, req_id: int, msg: str) -> None:
+        if req_id != self._query_req_id:
+            return
+        self.lbl_match_stat.setText("Query error")
+        self._show_toast(f"Query failed: {msg}")
+
+    # ── Save Loading ─────────────────────────────────────────────────
+    def _on_save_combo_activated(self, idx: int) -> None:
+        data = str(self.cb_save.itemData(idx) or "")
+        if data == "__browse__":
+            chosen, _ = QFileDialog.getOpenFileName(self, "Select FM27 Save File", "", "FM Saves (*.fm);;All Files (*)")
+            if chosen:
+                self._load_save_async(chosen)
+            else:
+                self._sync_header_and_controls()
+        elif data:
+            self._load_save_async(data)
+
+    def _reload_current_save(self) -> None:
+        sv = self.status.get("save")
+        if sv and sv.get("path"):
+            self._load_save_async(sv["path"])
+        else:
+            self.cb_save.showPopup()
+
+    def _load_save_async(self, path_str: str) -> None:
+        self.overlay.show_message(
+            f"Loading {Path(path_str).name}…",
+            "Reading players, clubs, and contract records from the save.",
+        )
+        worker = _SaveLoadWorker(self.state, path_str)
+        worker.saveLoaded.connect(self._on_save_loaded)
+        worker.saveFailed.connect(self._on_save_failed)
+        worker.finished.connect(self._on_worker_thread_finished)
+        self._old_workers.append(worker)
+        self._save_worker = worker
+        worker.start()
+
+    def _on_save_loaded(self, new_status: dict[str, Any]) -> None:
+        self.overlay.hide()
+        self.status = new_status
+        self._sync_header_and_controls()
+        self._close_drawer()
+        self._run_query(reset_page=True)
+        self._show_toast(f"Loaded {new_status.get('save', {}).get('name', 'save')}")
+        self._schedule_mem_trim()
+
+    def _on_save_failed(self, msg: str) -> None:
+        self.overlay.hide()
+        QMessageBox.warning(self, "Save Load Failed", msg)
+
+    # ── Table Interactions: Sort, Context Menu, Filters, Drawer, Copy ─
+    def _on_header_sort(self, col_key: str, is_ctrl: bool) -> None:
+        col = self.col_by_key.get(col_key)
+        if col is None:
+            return
+        sk = col.server
+        if is_ctrl:
+            if sk in self.sort_bys:
+                cur = self.sort_dirs.get(sk, "desc")
+                self.sort_dirs[sk] = "asc" if cur == "desc" else "desc"
+            else:
+                self.sort_bys.append(sk)
+                self.sort_dirs[sk] = "asc" if not col.num else "desc"
+        else:
+            if len(self.sort_bys) == 1 and self.sort_bys[0] == sk:
+                cur = self.sort_dirs.get(sk, "desc")
+                self.sort_dirs[sk] = "asc" if cur == "desc" else "desc"
+            else:
+                self.sort_bys = [sk]
+                self.sort_dirs = {sk: ("asc" if not col.num else "desc")}
+        self._schedule_view_save()
+        self._run_query(reset_page=True)
+
+    def _on_header_deselect_sort(self, col_key: str) -> None:
+        col = self.col_by_key.get(col_key)
+        if col is None:
+            return
+        sk = col.server
+        if sk in self.sort_bys and len(self.sort_bys) > 1:
+            self.sort_bys.remove(sk)
+            self.sort_dirs.pop(sk, None)
+            self._schedule_view_save()
+            self._run_query(reset_page=True)
+
+    def _open_column_context_menu(self, col_key: str, global_pos: QPoint) -> None:
+        col = self.col_by_key.get(col_key)
+        if col is None:
+            return
+        menu = QMenu(self)
+        if col.server in self.sort_bys and len(self.sort_bys) > 1:
+            act_rm_sort = QAction(f"Exclude '{col.label}' from Multi-Sort", menu)
+            act_rm_sort.triggered.connect(lambda: self._on_header_deselect_sort(col_key))
+            menu.addAction(act_rm_sort)
+        if col_key in self.visible_keys and len(self.visible_keys) > 1:
+            idx = self.visible_keys.index(col_key)
+            if idx > 0:
+                a_left = QAction("Move Column Left", menu)
+                a_left.triggered.connect(lambda: self._shift_col(col_key, -1))
+                menu.addAction(a_left)
+            if idx < len(self.visible_keys) - 1:
+                a_right = QAction("Move Column Right", menu)
+                a_right.triggered.connect(lambda: self._shift_col(col_key, 1))
+                menu.addAction(a_right)
+            menu.addSeparator()
+            a_del = QAction(f"Delete Column '{col.label}'", menu)
+            a_del.triggered.connect(lambda: self._delete_col(col_key))
+            menu.addAction(a_del)
+        menu.addSeparator()
+        a_edit = QAction("Edit All Columns…", menu)
+        a_edit.triggered.connect(self._open_columns)
+        menu.addAction(a_edit)
+        try:
+            menu.exec(global_pos)
+        finally:
+            menu.hide()
+            menu.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def _shift_col(self, col_key: str, delta: int) -> None:
+        if col_key not in self.visible_keys:
+            return
+        i = self.visible_keys.index(col_key)
+        j = i + delta
+        if 0 <= j < len(self.visible_keys):
+            self.visible_keys[i], self.visible_keys[j] = self.visible_keys[j], self.visible_keys[i]
+            self._refresh_table_structure()
+            self._schedule_view_save()
+
+    def _delete_col(self, col_key: str) -> None:
+        if col_key in self.visible_keys and len(self.visible_keys) > 1:
+            self.visible_keys.remove(col_key)
+            self.col_filters.pop(col_key, None)
+            self._refresh_table_structure()
+            self._schedule_view_save()
+            self._run_query(reset_page=False)
+
+    def _on_columns_reordered(self, new_order: list[str]) -> None:
+        self.visible_keys = [k for k in new_order if k in self.col_by_key]
+        self._refresh_table_structure()
+        self._schedule_view_save()
+
+    def _on_column_resized(self, col_key: str, width: int) -> None:
+        self.col_widths[col_key] = int(width)
+        self.width_mode = "auto"
+        self.btn_fit.setChecked(False)
+        self.btn_compact.setChecked(False)
+        self.btn_auto.setChecked(True)
+        self._schedule_view_save()
+
+    def _on_inline_filters_changed(self) -> None:
+        self.col_filters = self.table_widget.filter_strip.collect_filters()
+        self._run_query(reset_page=True)
+
+    def _on_player_row_clicked(self, uid: int) -> None:
+        if self.drawer.isVisible() and self._active_drawer_uid == uid:
+            self._close_drawer()
+            return
+        self._open_player_drawer(uid)
+
+    def _open_player_drawer(self, uid: int) -> None:
+        detail = self.state.player_detail(uid, drawer="raw" if self.drawer_raw_mode else "drawer")
+        if detail is None:
+            return
+        was_hidden = not self.drawer.isVisible()
+        self._active_drawer_uid = uid
+        self.table_widget.model.set_active_uid(uid)
+        face_path = self.state.resolve_face(uid) if detail.get("has_face") else None
+        self.drawer.show_player(detail, face_path, raw_mode=self.drawer_raw_mode)
+        if was_hidden:
+            total = max(900, self.splitter.width())
+            drawer_w = min(580, max(525, int(total * 0.42)))
+            self.splitter.setSizes([max(320, total - drawer_w), drawer_w])
+
+    def _on_drawer_raw_toggled(self, checked: bool) -> None:
+        self.drawer_raw_mode = checked
+        if self._active_drawer_uid is not None:
+            self._open_player_drawer(self._active_drawer_uid)
+
+    def _on_drawer_wage_period_changed(self, period: str) -> None:
+        saved = self.state.set_drawer_wage_period(period)
+        self._apply_theme_and_zoom()
+        labels = {"weekly": "Weekly", "monthly": "Monthly", "yearly": "Yearly"}
+        self._show_toast(f"Drawer wage set to {labels.get(saved, saved)}")
+
+    def _on_drawer_closed(self) -> None:
+        self._active_drawer_uid = None
+        self.table_widget.model.set_active_uid(None)
+        self.table_widget.table.clearSelection()
+        self.table_widget.table.setFocus(Qt.FocusReason.OtherFocusReason)
+        QPixmapCache.clear()
+        self._schedule_mem_trim()
+
+    def _close_drawer(self) -> None:
+        if self.drawer.isVisible():
+            self.drawer._on_close()
+
+    def _copy_player_name(self, name: str, _uid: int) -> None:
+        if not name:
+            return
+        QGuiApplication.clipboard().setText(name)
+        self._show_toast(f"Copied: {name}")
+
+    # ── Toolbar & Filterbar Handlers ─────────────────────────────────
+    def _toggle_pin(self, checked: bool) -> None:
+        self.pinned = bool(checked)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self.pinned)
+        self.show()
+        self._show_toast("Window pinned on top" if self.pinned else "Window unpinned")
+
+    def _on_currency_changed(self) -> None:
+        code = str(self.cb_currency.currentData() or "EUR")
+        if code == self.currency:
+            return
+        self.currency = code
+        self._apply_theme_and_zoom()
+        self._schedule_view_save()
+
+    def _set_width_mode(self, mode: str) -> None:
+        self.width_mode = mode
+        self.btn_fit.setChecked(mode == "fit")
+        self.btn_compact.setChecked(mode == "compact")
+        self.btn_auto.setChecked(mode == "auto")
+        self.table_widget.apply_column_widths(mode, self.col_widths)
+        self._schedule_view_save()
+
+    def _toggle_freeze(self, checked: bool) -> None:
+        self.freeze_first = bool(checked)
+        self.table_widget.set_freeze_first(self.freeze_first)
+        self._schedule_view_save()
+
+    def _reset_col_widths(self) -> None:
+        self.col_widths = {}
+        self.width_mode = "fit"
+        self._set_width_mode("fit")
+
+    def _on_scope_changed(self) -> None:
+        self.scope = str(self.cb_scope.currentData() or "all")
+        self._run_query(reset_page=True)
+
+    def _clear_all_filters(self) -> None:
+        self.le_search.clear()
+        self.selected_positions = []
+        self.target_roles = []
+        self.col_filters = {}
+        self.qf_fields = {}
+        self.adv_filters = {"gender_mode": "exclude_women"}
+        self.table_widget.filter_strip.clear_all()
+        self._sync_filter_badges()
+        self._refresh_table_structure()
+        self._run_query(reset_page=True)
+
+    def _dispose_dialog(self, dlg: QDialog) -> None:
+        dlg.hide()
+        dlg.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self._schedule_mem_trim()
+
+    # ── Dialog Launchers ─────────────────────────────────────────────
+    def _open_positions_picker(self) -> None:
+        positions = [(p, p) for p in self.status.get("positions", [])]
+        dlg = MultiSelectDialog("Filter by Positions", positions, self.selected_positions, parent=self)
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.selected_positions = dlg.selected_keys()
+                self.table_widget.filter_strip.set_selected_positions(self.selected_positions)
+                self._sync_filter_badges()
+                self._run_query(reset_page=True)
+        finally:
+            self._dispose_dialog(dlg)
+
+    def _open_nation_picker(self) -> None:
+        raw_nations = self.status.get("nations") or core_analyze.nation_catalog()
+        nations: list[tuple[str, str]] = []
+        icons: dict[str, QIcon] = {}
+        for n in raw_nations:
+            key = str(n.get("key") or "").strip()
+            if not key or key == "XX":
+                continue
+            name = str(n.get("name") or nation_display_name(key))
+            fifa = ", ".join(str(x) for x in (n.get("fifa") or ()))
+            suffix = f"{key} · {fifa}" if fifa and fifa != key else key
+            nations.append((key, f"{name} ({suffix})"))
+            pm = flag_pixmap(key, 24, 17)
+            if not pm.isNull():
+                icons[key] = QIcon(pm)
+        nations.sort(key=lambda pair: pair[1].lower())
+        cur = self.col_filters.get("nation", {}).get("codes", []) if isinstance(self.col_filters.get("nation"), dict) else []
+        dlg = MultiSelectDialog("Filter by Nationality", nations, list(cur), icons=icons, parent=self)
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                codes = dlg.selected_keys()
+                if codes:
+                    self.col_filters["nation"] = {"codes": codes}
+                else:
+                    self.col_filters.pop("nation", None)
+                self.table_widget.filter_strip.set_nation_codes(codes)
+                self._run_query(reset_page=True)
+        finally:
+            self._dispose_dialog(dlg)
+
+    def _open_roles_picker(self) -> None:
+        roles_items = [
+            (str(r["id"]), f"{r['id']} · {r['name']} ({'OOP' if r.get('phase') == 'oop' else 'IP'})")
+            for r in self.status.get("roles", [])
+        ]
+        role_tooltips: dict[str, tuple[str, str]] = {}
+        for r in self.status.get("roles", []):
+            rid = str(r["id"])
+            c = self.col_by_key.get(f"role:{rid}")
+            if c is not None:
+                role_tooltips[rid] = col_tooltip_parts(c, False)
+        dlg = MultiSelectDialog(
+            "Target Roles (adds rating columns & sorts)",
+            roles_items,
+            self.target_roles,
+            simplify_option=("Use Positional Groups (10 simplified positions)", self.simplify_roles),
+            single_click_exclusive=True,
+            tooltips=role_tooltips,
+            parent=self,
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                new_roles = dlg.selected_keys()
+                group_ids = {str(g["id"]) for g in core_analyze.STRICT_ROLE_GROUPS} if hasattr(core_analyze, "STRICT_ROLE_GROUPS") else None
+                if group_ids is None:
+                    from qt_ui.columns import STRICT_ROLE_GROUPS
+                    group_ids = {str(g["id"]) for g in STRICT_ROLE_GROUPS}
+                has_raw_specific = any(rid not in group_ids for rid in new_roles)
+                self.simplify_roles = False if has_raw_specific else dlg.simplify_checked
+                self.target_roles = new_roles
+                if new_roles:
+                    self.sort_bys = [f"role:{rid}" for rid in new_roles]
+                    self.sort_dirs = {sk: "desc" for sk in self.sort_bys}
+                else:
+                    self.sort_bys = [sk for sk in self.sort_bys if not sk.startswith("role:") or sk in self.visible_keys] or ["proj_ca"]
+                    self.sort_dirs = {sk: self.sort_dirs.get(sk, "desc") for sk in self.sort_bys}
+                self._sync_filter_badges()
+                self._apply_theme_and_zoom()
+                self._refresh_table_structure()
+                self._schedule_view_save()
+                self._run_query(reset_page=True)
+        finally:
+            self._dispose_dialog(dlg)
+
+    def _open_quick_filters(self) -> None:
+        dlg = QuickFiltersDialog(
+            self.state,
+            adv_filters=self.adv_filters,
+            qf_fields=self.qf_fields,
+            scope=self.scope,
+            pos_str=",".join(self.selected_positions),
+            skills_catalog=self.status.get("skills", []),
+            privacy=self._privacy(),
+            currency=self.currency,
+            height_unit=self._height_unit(),
+            parent=self,
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                res = dlg.result_payload()
+                if res is not None:
+                    self.adv_filters = res["adv_filters"]
+                    self.qf_fields = res["fields"]
+                    if res.get("scope") in ("my_club", "all"):
+                        self.scope = res["scope"]
+                    if res.get("pos"):
+                        self.selected_positions = [p.strip() for p in res["pos"].split(",") if p.strip()]
+                    self._sync_header_and_controls()
+                    self._schedule_view_save()
+                    self._run_query(reset_page=True)
+        finally:
+            self._dispose_dialog(dlg)
+
+    def _open_columns(self) -> None:
+        dlg = ColumnsDialog(
+            self.all_cols,
+            self.visible_keys,
+            privacy=self._privacy(),
+            simplify_roles=self.simplify_roles,
+            parent=self,
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.visible_keys, self.simplify_roles = dlg.result_columns()
+                self._apply_theme_and_zoom()
+                self._refresh_table_structure()
+                self._schedule_view_save()
+                self._run_query(reset_page=False)
+        finally:
+            self._dispose_dialog(dlg)
+
+    def _open_import_csv(self) -> None:
+        dlg = ExportCsvDialog(self.state, self)
+        try:
+            dlg.exec()
+            if dlg.changed:
+                self.status = self.state.status_payload()
+                self._sync_export_button()
+                if self.state.active_export is not None and self.scope == "my_club":
+                    self.scope = "all"
+                    self._sync_header_and_controls()
+                self._run_query(reset_page=True)
+        finally:
+            self._dispose_dialog(dlg)
+
+    def _open_settings(self) -> None:
+        self.status = self.state.status_payload()
+        dlg = SettingsDialog(self.state, self.status, self._palette, self)
+        dlg.settingsApplied.connect(self._on_settings_applied)
+        try:
+            dlg.exec()
+        finally:
+            self._dispose_dialog(dlg)
+
+    def _on_settings_applied(self, new_status: dict[str, Any]) -> None:
+        self.status = new_status
+        self._rebuild_col_catalog()
+        self._apply_theme_and_zoom()
+        self._sync_header_and_controls()
+        self._refresh_table_structure()
+        if self._active_drawer_uid is not None and self.drawer.isVisible():
+            self._open_player_drawer(self._active_drawer_uid)
+        self.update_banner.apply_palette(self._palette)
+        if getattr(self, "_last_update_snap", None):
+            self._sync_update_indicator(self._last_update_snap)
+        self._run_query(reset_page=False)
+        self._show_toast("Settings & formulas applied")
+
+    def _open_configs(self) -> None:
+        dlg = ConfigsDialog(self.state, self._current_view_snapshot, self)
+        dlg.profileLoaded.connect(self._on_profile_loaded)
+        dlg.profilesChanged.connect(self._on_profiles_changed)
+        try:
+            dlg.exec()
+        finally:
+            self._dispose_dialog(dlg)
+
+    def _on_profiles_changed(self) -> None:
+        self.status = self.state.status_payload()
+        self._sync_header_and_controls()
+
+    def _on_profile_loaded(self, res: dict[str, Any]) -> None:
+        self.status = res.get("state") or self.state.status_payload(include_auto=True)
+        prof = res.get("profile") or {}
+        self._rebuild_col_catalog()
+        self._apply_view_dict(prof)
+        self._apply_theme_and_zoom()
+        self._sync_header_and_controls()
+        self._refresh_table_structure()
+        self._run_query(reset_page=True)
+        self._show_toast(f"Loaded config '{res.get('name', '')}'")
+
+    def _open_setup(self) -> None:
+        dlg = SetupWizardDialog(self.state, self.state.setup_payload(), self)
+        dlg.setupSaved.connect(self._on_setup_saved)
+        try:
+            dlg.exec()
+        finally:
+            self._dispose_dialog(dlg)
+
+    def _on_setup_saved(self, new_status: dict[str, Any]) -> None:
+        self.status = new_status
+        self._sync_header_and_controls()
+        self._update_match_status()
+        self._show_toast("Setup paths saved — choose a .fm save to load")
+
+    def _open_updates(self) -> None:
+        self.update_banner.dismiss()
+        dlg = UpdatesDialog(self.state, self)
+        dlg.restartRequested.connect(self._restart_app_now)
+        dlg.libraryUpgradeRestartRequested.connect(self._upgrade_libs_and_restart)
+        try:
+            dlg.exec()
+        finally:
+            self._dispose_dialog(dlg)
+        self._sync_update_indicator(self.state.updates_status())
+
+    def _restart_app_now(self, sync_requirements: bool = False) -> None:
+        self._persist_view_state()
+        try:
+            spawn_restarted_app(sync_requirements=bool(sync_requirements))
+        except Exception as exc:
+            QMessageBox.warning(self, "Restart Failed", f"Could not relaunch automatically:\n{exc}\n\nPlease reopen app.py manually.")
+            return
+        self.close()
+
+    def _upgrade_libs_and_restart(self, packages: list[str]) -> None:
+        self._persist_view_state()
+        try:
+            spawn_library_upgrade_and_restart(packages)
+        except Exception as exc:
+            QMessageBox.warning(self, "Upgrade Failed", str(exc))
+            return
+        self.close()
+
+    def _export_csv(self, *, all_roles: bool) -> None:
+        if not self.status.get("save"):
+            QMessageBox.information(self, "No Save Loaded", "Load a save file before exporting CSV.")
+            return
+        default_name = "fm27_players_all79.csv" if all_roles else "fm27_players.csv"
+        out_path, _ = QFileDialog.getSaveFileName(self, "Export Filtered Players to CSV", default_name, "CSV Files (*.csv)")
+        if not out_path:
+            return
+        try:
+            params = self._build_query_params(for_export=True)
+            res = self.state.query(params, full_roles=all_roles)
+            extra_roles = [str(r) for r in (params.get("roles") or [])]
+            core_analyze.write_csv(
+                res["rows"],
+                Path(out_path),
+                all_roles,
+                self.state.engine,
+                self.currency,
+                self._eur_rate(),
+                extra_roles,
+            )
+            self._show_toast(f"Exported {len(res['rows']):,} players to {Path(out_path).name}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
+
+    # ── View Persistence & Toast ─────────────────────────────────────
+    def _current_view_snapshot(self) -> dict[str, Any]:
+        return {
+            "visible": list(self.visible_keys),
+            "col_widths": dict(self.col_widths),
+            "width_mode": self.width_mode,
+            "freeze_first": self.freeze_first,
+            "simplify_roles": self.simplify_roles,
+            "currency": self.currency,
+            "zoom": self.zoom_pct,
+            "sort_bys": list(self.sort_bys),
+            "sort_dirs": dict(self.sort_dirs),
+            "col_filters": copy.deepcopy(self.col_filters),
+            "adv_filters": copy.deepcopy(self.adv_filters),
+            "qf_fields": dict(self.qf_fields),
+            "query": {
+                "scope": self.scope,
+                "pos": ",".join(self.selected_positions),
+            },
+        }
+
+    def _schedule_view_save(self) -> None:
+        self._view_save_timer.start()
+
+    def _persist_view_state(self) -> None:
+        try:
+            self._view_rev += 1
+            self.state.remember_view({
+                "client": self._client_id,
+                "revision": self._view_rev,
+                "view": self._current_view_snapshot(),
+            })
+        except Exception:
+            pass
+
+    def _show_toast(self, text: str) -> None:
+        self.toast_lbl.setText(text)
+        self.toast_lbl.adjustSize()
+        cw = self.centralWidget()
+        if cw:
+            x = max(12, cw.width() - self.toast_lbl.width() - 18)
+            y = max(12, cw.height() - self.toast_lbl.height() - 16)
+            self.toast_lbl.move(x, y)
+        self.toast_lbl.raise_()
+        self.toast_lbl.show()
+        self._toast_timer.start()
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        et = event.type()
+        if et == QEvent.Type.WindowStateChange and self.isMinimized():
+            self._perform_idle_mem_trim(drop_role_cache=True)
+        elif et == QEvent.Type.WindowDeactivate:
+            self._schedule_mem_trim()
+
+    def resizeEvent(self, event: QEvent) -> None:
+        super().resizeEvent(event)
+        cw = self.centralWidget()
+        if cw and self.overlay.isVisible():
+            self.overlay.setGeometry(cw.rect())
+        if hasattr(self, "update_banner") and self.update_banner.isVisible():
+            self.update_banner.reposition()
+        if self.width_mode == "fit":
+            self.table_widget.apply_column_widths("fit", self.col_widths)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._mem_trim_timer.stop()
+        self._search_timer.stop()
+        self._view_save_timer.stop()
+        self._toast_timer.stop()
+        self._chunk_queue.clear()
+        self._chunk_worker = None
+        if hasattr(self.state, "set_on_exports_changed"):
+            self.state.set_on_exports_changed(None)
+        if hasattr(self.state, "set_on_updates_changed"):
+            self.state.set_on_updates_changed(None)
+        if hasattr(self, "update_banner"):
+            self.update_banner.dismiss()
+        self._persist_view_state()
+        self.state.stop_watches()
+        for w in list(self._old_workers):
+            if w.isRunning():
+                w.wait(600)
+        super().closeEvent(event)
+

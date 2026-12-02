@@ -1121,6 +1121,7 @@ class ScoutMainWindow(QMainWindow):
             "height_min": ("height_cm", "min", False), "height_max": ("height_cm", "max", False),
             "val_min": ("value", "min", True), "val_max": ("value", "max", True),
             "wage_min": ("wage_yr", "min", True), "wage_max": ("wage_yr", "max", True),
+            "rc_min": ("release_clause", "min", True), "rc_max": ("release_clause", "max", True),
             "det_min": ("det", "min", False), "det_max": ("det", "max", False),
             "wor_min": ("work_rate", "min", False), "wor_max": ("work_rate", "max", False),
             "pace_min": ("attr:Pace", "min", False), "pace_max": ("attr:Pace", "max", False),

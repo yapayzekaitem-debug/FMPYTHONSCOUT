@@ -2898,6 +2898,11 @@ class AnalyzerState:
         if adv_filters:
             if adv_filters.get("free_transfer"):
                 where_parts.append("is_free = 1")
+            rc_mode = str(adv_filters.get("release_clause_mode") or "")
+            if rc_mode == "has":
+                where_parts.append("release_clause_num IS NOT NULL AND release_clause_num > 0")
+            elif rc_mode == "none":
+                where_parts.append("(release_clause_num IS NULL OR release_clause_num <= 0)")
             loan_mode = str(adv_filters.get("loan_mode") or "")
             if loan_mode == "exclude":
                 if managed_uid is not None:

@@ -1,0 +1,64 @@
+name: Build & Attach Release RAR
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & attach RAR for (e.g. v1.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package-rar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          TAG="${RELEASE_TAG:-$INPUT_TAG}"
+          if [ -z "$TAG" ]; then
+            echo "No release tag provided." >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "asset=FMPYTHONSCOUT-${TAG}.rar" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Install rar archiver
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rar
+
+      - name: Package clean universal FMPYTHONSCOUT folder into RAR
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+        run: |
+          STAGE="$(mktemp -d)"
+          git archive --format=tar --prefix=FMPYTHONSCOUT/ "$TAG" | tar -x -C "$STAGE"
+          # Ensure clean universal layout (zero .git / .github / personal configs)
+          rm -rf "$STAGE/FMPYTHONSCOUT/.git" "$STAGE/FMPYTHONSCOUT/.github" "$STAGE/FMPYTHONSCOUT/.gitattributes"
+          (cd "$STAGE" && rar a -r -m5 -idq "$GITHUB_WORKSPACE/$ASSET" FMPYTHONSCOUT)
+          ls -lh "$GITHUB_WORKSPACE/$ASSET"
+          rm -rf "$STAGE"
+
+      - name: Upload RAR to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+        run: |
+          gh release upload "$TAG" "$ASSET" --clobber

@@ -897,6 +897,7 @@ class QuickFiltersDialog(QDialog):
             ("proj_min", "proj_max", "Proj CA", "proj_ca", "Min", "Max"),
             ("val_min", "val_max", f"Value ({self.currency})", None, "Min", "e.g. 20M"),
             ("wage_min", "wage_max", f"Wage/yr ({self.currency})", None, "Min", "e.g. 3M"),
+            ("rc_min", "rc_max", f"Rel. Clause ({self.currency})", None, "Min", "e.g. 20M"),
             ("height_min", "height_max", ht_lbl, None, ht_ph_min, ht_ph_max),
         ]
         for c in (1, 3, 5):
@@ -960,6 +961,11 @@ class QuickFiltersDialog(QDialog):
         self.cb_eu.addItem("EEA / Switzerland National", "eea")
         self.cb_eu.addItem("Non-EU National", "non_eu")
 
+        self.cb_rc_mode = QComboBox(c2)
+        self.cb_rc_mode.addItem("Any Release Clause", "")
+        self.cb_rc_mode.addItem("Has Release Clause", "has")
+        self.cb_rc_mode.addItem("No Release Clause", "none")
+
         self.cb_gender = QComboBox(c2)
         self.cb_gender.addItem("Exclude Women (Default)", "exclude_women")
         self.cb_gender.addItem("Men Only", "men")
@@ -981,6 +987,8 @@ class QuickFiltersDialog(QDialog):
         g2.addWidget(self.cb_hg, 3, 3)
         g2.addWidget(QLabel("EU / EEA:"), 4, 0)
         g2.addWidget(self.cb_eu, 4, 1)
+        g2.addWidget(QLabel("Release Clause:"), 4, 2)
+        g2.addWidget(self.cb_rc_mode, 4, 3)
 
         # Special skills row inside Card 2
         sk_row = QHBoxLayout()
@@ -1102,7 +1110,7 @@ class QuickFiltersDialog(QDialog):
 
         # Live active-filter summary updates on checkboxes & dropdowns
         self.chk_free.toggled.connect(self._update_active_summary)
-        for cb in (self.cb_loan, self.cb_expiry, self.cb_foot, self.cb_hg, self.cb_eu, self.cb_gender, self.cb_skill_mode):
+        for cb in (self.cb_loan, self.cb_expiry, self.cb_foot, self.cb_hg, self.cb_eu, self.cb_rc_mode, self.cb_gender, self.cb_skill_mode):
             cb.currentIndexChanged.connect(self._update_active_summary)
 
         # Footer buttons + live active-filter summary right next to Clear All Filters
@@ -1179,6 +1187,7 @@ class QuickFiltersDialog(QDialog):
             }),
             (self.cb_hg, {"nation": "HG: Nation", "club": "HG: Club", "domestic": "Domestic"}),
             (self.cb_eu, {"eu": "EU National", "eea": "EEA / CH", "non_eu": "Non-EU"}),
+            (self.cb_rc_mode, {"has": "Has Release Clause", "none": "No Release Clause"}),
             (self.cb_gender, {"men": "Men Only", "women": "Women Only", "all": "All Genders"}),
         )
         for cb, label_map in _combo_labels:
@@ -1234,6 +1243,7 @@ class QuickFiltersDialog(QDialog):
         self._set_combo(self.cb_foot, str(adv.get("foot_mode") or ""))
         self._set_combo(self.cb_hg, str(adv.get("hg_mode") or ""))
         self._set_combo(self.cb_eu, str(adv.get("eu_mode") or ""))
+        self._set_combo(self.cb_rc_mode, str(adv.get("release_clause_mode") or ""))
         self._set_combo(self.cb_gender, str(adv.get("gender_mode") or "exclude_women"))
         self._set_combo(self.cb_skill_mode, str(adv.get("skill_mode") or "all"))
         self._selected_skill_ids = [int(x) for x in (adv.get("skill_ids") or []) if str(x).isdigit()]
@@ -1266,6 +1276,7 @@ class QuickFiltersDialog(QDialog):
         self._set_combo(self.cb_foot, "")
         self._set_combo(self.cb_hg, "")
         self._set_combo(self.cb_eu, "")
+        self._set_combo(self.cb_rc_mode, "")
         self._set_combo(self.cb_gender, "exclude_women")
         self._selected_skill_ids = []
         self._update_skills_btn()
@@ -1303,6 +1314,7 @@ class QuickFiltersDialog(QDialog):
             ("foot_mode", self.cb_foot),
             ("hg_mode", self.cb_hg),
             ("eu_mode", self.cb_eu),
+            ("release_clause_mode", self.cb_rc_mode),
         ):
             v = str(cb.currentData() or "")
             if v:

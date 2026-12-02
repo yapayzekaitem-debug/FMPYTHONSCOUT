@@ -291,7 +291,7 @@ GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
     },
     {
         "index": 6,
-        "pill": "6. Press F8 & Merge",
+        "pill": "6. Press F8 && Merge",
         "title": "Step 6 of 6 · Under 10,000 & 1 Column — Press F8 to Export!",
         "caption": (
             "<b>6,909 Players Found</b> — <code>(First 10000 Shown)</code> is gone, meaning 100% of matching "

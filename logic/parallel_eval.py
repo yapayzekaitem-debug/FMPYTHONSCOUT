@@ -135,6 +135,7 @@ def _build_engine_from_cfg(dwrs_cfg: dict[str, Any]) -> DwrsEngine:
         custom_weights=dwrs_cfg.get("custom_weights"),
         custom_curves=dwrs_cfg.get("custom_curves"),
         custom_role_mods=dwrs_cfg.get("custom_role_mods"),
+        custom_role_weights=dwrs_cfg.get("custom_role_weights"),
     )
 
 
@@ -277,6 +278,30 @@ class ParallelEvaluator:
             t = threading.Thread(target=_warm, daemon=True, name="fm27-ipe-prewarm")
             self._warm_thread = t
             t.start()
+
+    def release_if_idle(self) -> bool:
+        """Shut down idle workers immediately if no computation is currently running."""
+        with self._state_lock:
+            if self._active_calls > 0:
+                return False
+            if self._pool is None and self._warm_thread is None:
+                if self._idle_timer is not None:
+                    self._idle_timer.cancel()
+                    self._idle_timer = None
+                return False
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            self._warm_cancel.set()
+            wt = self._warm_thread
+            self._warm_thread = None
+            pool = self._pool
+            self._pool = None
+        if wt is not None and wt is not threading.current_thread():
+            wt.join(timeout=2.0)
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+        return True
 
     def release_idle_workers(self) -> None:
         """Cancel any owner-bound warmup, then cleanly shut down idle workers to return RAM to the OS."""

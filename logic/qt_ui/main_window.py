@@ -405,7 +405,7 @@ class ScoutMainWindow(QMainWindow):
         self.col_widths: dict[str, int] = {}
         self.width_mode: str = "fit"
         self.freeze_first: bool = True
-        default_simp = str(cfg.get("dwrs", {}).get("rating_mode", "strict")) == "strict"
+        default_simp = str(cfg.get("dwrs", {}).get("rating_mode", "strict")) in ("strict", "positional_blank")
         self.simplify_roles: bool = default_simp
         self.currency: str = str(cfg.get("currency") or "EUR")
         self.zoom_pct: int = 100
@@ -445,13 +445,22 @@ class ScoutMainWindow(QMainWindow):
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.setInterval(2100)
-        self._toast_timer.timeout.connect(self.toast_lbl.hide)
+        self._toast_timer.timeout.connect(self._on_toast_timeout)
 
         # One-shot idle RAM trimmer (fires ONCE 2.5s after activity settles — zero periodic timers, 0% idle CPU!)
         self._mem_trim_timer = QTimer(self)
         self._mem_trim_timer.setSingleShot(True)
         self._mem_trim_timer.setInterval(2_500)
         self._mem_trim_timer.timeout.connect(self._perform_idle_mem_trim)
+
+        # One-shot settled background/minimize trimmer (2-stage settle after minimize/focus-loss, then stops — 0% idle CPU!)
+        self._bg_trim_stage: int = 0
+        self._bg_trim_timer = QTimer(self)
+        self._bg_trim_timer.setSingleShot(True)
+        self._bg_trim_timer.timeout.connect(self._on_bg_trim_timeout)
+        app_inst = QApplication.instance()
+        if isinstance(app_inst, QGuiApplication):
+            app_inst.applicationStateChanged.connect(self._on_app_state_changed)
 
         # Event-driven export watcher (0.0% idle CPU — wakes ONLY when Windows kernel reports a file change!)
         self._exportsChangedSignal.connect(self._on_exports_fs_changed)
@@ -532,16 +541,83 @@ class ScoutMainWindow(QMainWindow):
             if pos_raw:
                 self.selected_positions = [p.strip() for p in pos_raw.split(",") if p.strip()]
 
+    def _is_backgrounded(self) -> bool:
+        if self.isMinimized() or not self.isVisible():
+            return True
+        app = QApplication.instance()
+        if isinstance(app, QGuiApplication):
+            if app.applicationState() != Qt.ApplicationState.ApplicationActive:
+                return True
+            if isinstance(app, QApplication) and app.activeWindow() is not None:
+                return False
+        return not self.isActiveWindow()
+
+    def _flush_pending_bg_timers(self) -> None:
+        if hasattr(self, "_view_save_timer") and self._view_save_timer.isActive():
+            self._view_save_timer.stop()
+            self._persist_view_state()
+        if self.isMinimized() and hasattr(self, "_toast_timer") and self._toast_timer.isActive():
+            self._toast_timer.stop()
+            self.toast_lbl.hide()
+
+    def _cancel_bg_trim(self) -> None:
+        self._bg_trim_stage = 0
+        if hasattr(self, "_bg_trim_timer"):
+            self._bg_trim_timer.stop()
+
+    def _schedule_bg_trim(self, *, minimized: bool = False, stage: int = 1) -> None:
+        if not hasattr(self, "_bg_trim_timer"):
+            return
+        if hasattr(self, "_mem_trim_timer"):
+            self._mem_trim_timer.stop()
+        self._bg_trim_stage = stage
+        if minimized:
+            delay_ms = 350 if stage == 1 else 1_400
+        else:
+            delay_ms = 900 if stage == 1 else 1_800
+            if stage == 1 and hasattr(self, "_toast_timer") and self._toast_timer.isActive():
+                rem = self._toast_timer.remainingTime()
+                if rem > 0:
+                    delay_ms = max(delay_ms, rem + 250)
+        self._bg_trim_timer.start(delay_ms)
+
+    def _on_bg_trim_timeout(self) -> None:
+        if not self._is_backgrounded():
+            self._bg_trim_stage = 0
+            return
+        self._flush_pending_bg_timers()
+        is_min = self.isMinimized() or not self.isVisible()
+        self._perform_idle_mem_trim(drop_role_cache=is_min, release_workers=True)
+        if self._bg_trim_stage == 1 and self._is_backgrounded():
+            self._schedule_bg_trim(minimized=is_min, stage=2)
+        else:
+            self._bg_trim_stage = 0
+
+    def _on_app_state_changed(self, state: Qt.ApplicationState) -> None:
+        if state == Qt.ApplicationState.ApplicationActive:
+            self._cancel_bg_trim()
+        else:
+            self._flush_pending_bg_timers()
+            self._schedule_bg_trim(minimized=self.isMinimized(), stage=1)
+
+    def _on_toast_timeout(self) -> None:
+        self.toast_lbl.hide()
+        if self._is_backgrounded():
+            self._schedule_bg_trim(minimized=self.isMinimized(), stage=2)
+
     def _schedule_mem_trim(self) -> None:
+        if self._is_backgrounded():
+            self._schedule_bg_trim(minimized=self.isMinimized(), stage=2)
+            return
         if hasattr(self, "_mem_trim_timer"):
             self._mem_trim_timer.start()
 
-    def _perform_idle_mem_trim(self, *, drop_role_cache: bool = False) -> None:
+    def _perform_idle_mem_trim(self, *, drop_role_cache: bool = False, release_workers: bool = False) -> None:
         try:
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             QPixmapCache.clear()
             if hasattr(self.state, "trim_memory"):
-                self.state.trim_memory(drop_role_cache=drop_role_cache)
+                self.state.trim_memory(drop_role_cache=drop_role_cache, release_workers=release_workers)
         except Exception:
             pass
 
@@ -891,6 +967,8 @@ class ScoutMainWindow(QMainWindow):
             if ver != self._last_exp_ver:
                 self._last_exp_ver = ver
                 self._sync_export_button()
+                if self._is_backgrounded():
+                    self._schedule_bg_trim(minimized=self.isMinimized(), stage=2)
         except Exception:
             pass
 
@@ -1912,10 +1990,24 @@ class ScoutMainWindow(QMainWindow):
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
         et = event.type()
-        if et == QEvent.Type.WindowStateChange and self.isMinimized():
-            self._perform_idle_mem_trim(drop_role_cache=True)
+        if et == QEvent.Type.WindowStateChange:
+            if self.isMinimized():
+                self._flush_pending_bg_timers()
+                self._schedule_bg_trim(minimized=True, stage=1)
+            elif not self._is_backgrounded():
+                self._cancel_bg_trim()
         elif et == QEvent.Type.WindowDeactivate:
-            self._schedule_mem_trim()
+            if self._is_backgrounded():
+                self._flush_pending_bg_timers()
+                self._schedule_bg_trim(minimized=self.isMinimized(), stage=1)
+        elif et == QEvent.Type.WindowActivate:
+            self._cancel_bg_trim()
+
+    def hideEvent(self, event: Any) -> None:
+        super().hideEvent(event)
+        if self.isMinimized() or not self.isVisible():
+            self._flush_pending_bg_timers()
+            self._schedule_bg_trim(minimized=True, stage=1)
 
     def resizeEvent(self, event: QEvent) -> None:
         super().resizeEvent(event)
@@ -1929,6 +2021,13 @@ class ScoutMainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._mem_trim_timer.stop()
+        self._cancel_bg_trim()
+        app_inst = QApplication.instance()
+        if isinstance(app_inst, QGuiApplication):
+            try:
+                app_inst.applicationStateChanged.disconnect(self._on_app_state_changed)
+            except (RuntimeError, TypeError):
+                pass
         self._search_timer.stop()
         self._view_save_timer.stop()
         self._toast_timer.stop()

@@ -50,6 +50,7 @@ from dwrs import (
     CANONICAL_POSITION_GROUPS,
     normalize_custom_curves,
     normalize_custom_role_mods,
+    normalize_custom_role_weights,
     normalize_custom_weights,
 )
 from qt_ui.columns import PRIVACY_HIDDEN_ATTR_META, SHORT_LABEL, format_tooltip_html
@@ -182,8 +183,10 @@ class _WeightTargetDelegate(QStyledItemDelegate):
 
 RATING_MODE_NAMES = {
     "strict": "FM27 Positional",
-    "empirical": "FM27 Role-Adjusted",
+    "empirical": "FM27 Positional + Role Mix",
     "legacy": "FM26 Classic",
+    "positional_blank": "Positional Blank",
+    "role_blank": "Role-Only Blank",
 }
 RATING_MODE_INFO = {
     "strict": (
@@ -191,12 +194,60 @@ RATING_MODE_INFO = {
         "(GK, CB, FB/WB, DM, CM, WM, WM/W, CM/AM, AM/W, ST) with empirical 1–20 attribute curves."
     ),
     "empirical": (
-        "FM27 Role-Adjusted: Starts from the 10 FM27 positional profiles and applies subtle per-role "
-        "tilts for each of the 79 individual In-Possession & Out-of-Possession roles."
+        "FM27 Positional + Role Mix: Starts from your 10 Position Group weights and mixes in each role's "
+        "custom tilts (all 79 IP & OOP roles). Use the sliders below to control how strongly those "
+        "role tilts apply — keep Normal 1:1 (default) for exact role tilts, set 0.00 to turn all "
+        "role tilts off, or raise them to separate specialists further."
     ),
     "legacy": (
         "FM26 Classic: Uses the classic global attribute curve blended with each role's Key & Preferable "
         "attributes using Role Share and Key/Preferable multipliers."
+    ),
+    "positional_blank": (
+        "Positional Blank (All 0 — Manual): Assumes ALL attribute weights are 0 across all 10 Position "
+        "Groups (GK → ST) with no built-in weights, no role tilts, and no role share. Open Weights & "
+        "Roles → 10 Position Groups and set only the exact weights you want yourself."
+    ),
+    "role_blank": (
+        "Role-Only Blank (All 0 — Manual): Assumes ALL attribute weights are 0 across all 79 individual "
+        "IP & OOP roles with no Position Group weights, no built-in defaults, and no role share. Open "
+        "Weights & Roles → 79 Individual Roles and build only the exact roles you want yourself."
+    ),
+}
+RATING_MODE_TOOLTIPS = {
+    "strict": (
+        "FM27 Positional (Default)",
+        "Uses 10 built-in FM27 Position Group profiles (GK, CB, FB/WB, DM, CM, WM, WM/W, CM/AM, AM/W, ST).\n\n"
+        "• Fast and clean: every role in the same position shares that position's weights.\n"
+        "• You can still tweak any position weight (positive or negative) or override individual roles using 'Use ONLY this role's own weights'.",
+    ),
+    "empirical": (
+        "FM27 Positional + Role Mix (79 Roles)",
+        "Starts from the 10 Position Group weights and mixes in per-role tilts for all 79 In-Possession & Out-of-Possession roles.\n\n"
+        "• Differentiates specialists (e.g., Poacher vs Target Forward vs Deep-Lying Forward) while keeping the Position Group as the foundation.\n"
+        "• Use the Role Tilt Strength sliders below to scale role tilts, or mark any role as 'Role-Only' to ignore its Position Group completely.",
+    ),
+    "legacy": (
+        "FM26 Classic (Role Share + Key/Pref)",
+        "Classic FM26-style model blending a global attribute curve with each role's in-game Key and Preferable highlighted attributes.\n\n"
+        "• Controlled by Outfield/GK Role Share and Key/Preferable Multipliers below.",
+    ),
+    "positional_blank": (
+        "Positional Blank — All 10 Positions Start at 0",
+        "Starts every one of the 10 Position Groups (GK, CB, FB/WB, DM, CM, WM, WM/W, CM/AM, AM/W, ST) with ALL attribute weights at 0.\n\n"
+        "• Zero built-in weights, zero role tilts, zero role share — 100% pure manual positional weights.\n"
+        "• Go to Weights & Roles → 10 Position Groups and dial in only the exact positive or negative weights you care about.\n"
+        "• Any position you leave at all 0 simply shows '—' until you add weights to it.\n"
+        "• Your 1–20 attribute curves still apply normally.",
+    ),
+    "role_blank": (
+        "Role-Only Blank — All 79 Roles Start at 0",
+        "Starts every one of the 79 individual In-Possession & Out-of-Possession roles with ALL attribute weights at 0.\n\n"
+        "• Completely ignores all 10 Position Groups, all built-in defaults, all tilts, and Role Share.\n"
+        "• Go to Weights & Roles → 79 Individual Roles and set 100% of each role's own positive or negative weights (-500 to +500) manually.\n"
+        "• Every role is completely independent — editing Poacher never touches Target Forward or any other role.\n"
+        "• Any role you leave at all 0 simply shows '—' until you add weights to it.\n"
+        "• Your 1–20 attribute curves still apply normally.",
     ),
 }
 DEV_MODE_INFO = {
@@ -223,7 +274,7 @@ class _NoWheelFilter(QObject):
 
 
 class BipolarWeightRow(QFrame):
-    """Synced slider + double spinbox + inline reset button for Position Weights (0..max) or Role Tilts (-2..+2)."""
+    """Synced bipolar slider + double spinbox + inline reset button for Position Weights (-500..+500) or Role Tilts (-2..+2)."""
 
     valueChanged = Signal(str, float)
     resetClicked = Signal(str)
@@ -237,12 +288,18 @@ class BipolarWeightRow(QFrame):
         bipolar: bool,
         max_val: float,
         palette: dict[str, Any],
+        spin_limit: float | None = None,
+        decimals: int | None = None,
+        step: float | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.attr = attr
         self.default_val = default_val
         self.bipolar = bipolar
+        self._decimals = (2 if bipolar else 1) if decimals is None else int(decimals)
+        self._step = (0.05 if bipolar else 1.0) if step is None else float(step)
+        self._spin_limit = (2.0 if bipolar else 500.0) if spin_limit is None else float(spin_limit)
         self._palette = palette
         self._blocking = False
         self._scale = 100  # integer slider steps per 1.0 unit
@@ -257,10 +314,11 @@ class BipolarWeightRow(QFrame):
         lay.addWidget(self.name_lbl)
 
         self.slider = QSlider(Qt.Orientation.Horizontal, self)
+        lim = max(100, int(round(max_val * self._scale)))
         if bipolar:
-            self.slider.setRange(-200, 200)
+            self.slider.setRange(-lim, lim)
         else:
-            self.slider.setRange(0, max(100, int(round(max_val * self._scale))))
+            self.slider.setRange(0, lim)
         self.slider.setMinimumWidth(140)
         self.slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         lay.addWidget(self.slider, 1)
@@ -268,9 +326,9 @@ class BipolarWeightRow(QFrame):
         self.spin = QDoubleSpinBox(self)
         self.spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.spin.setLocale(QLocale.c())
-        self.spin.setDecimals(2 if bipolar else 1)
-        self.spin.setSingleStep(0.05 if bipolar else 1.0)
-        self.spin.setRange(-2.0, 2.0) if bipolar else self.spin.setRange(0.0, 500.0)
+        self.spin.setDecimals(self._decimals)
+        self.spin.setSingleStep(self._step)
+        self.spin.setRange(-self._spin_limit, self._spin_limit) if bipolar else self.spin.setRange(0.0, self._spin_limit)
         self.spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
         self.spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.spin.setFixedWidth(86)
@@ -280,7 +338,7 @@ class BipolarWeightRow(QFrame):
         self.slider.installEventFilter(self._no_wheel)
         self.spin.installEventFilter(self._no_wheel)
 
-        def_str = f"{default_val:+.2f}" if bipolar else f"{default_val:.1f}"
+        def_str = f"{default_val:+.2f}" if self._decimals >= 2 else f"{default_val:.1f}"
         self.def_lbl = QLabel(f"def {def_str}", self)
         self.def_lbl.setObjectName("MutedLabel")
         self.def_lbl.setFixedWidth(92)
@@ -288,7 +346,8 @@ class BipolarWeightRow(QFrame):
 
         self.btn_rst = QPushButton("↺", self)
         self.btn_rst.setToolTip(f"Reset {attr} to default ({def_str})")
-        self.btn_rst.setFixedSize(26, 22)
+        self.btn_rst.setFixedSize(26, 24)
+        self.btn_rst.setStyleSheet("padding: 0px;")
         self.btn_rst.clicked.connect(lambda: self.resetClicked.emit(self.attr))
         lay.addWidget(self.btn_rst)
 
@@ -314,13 +373,22 @@ class BipolarWeightRow(QFrame):
         border = pal.get("warn", "#d29922") if modified else "transparent"
         self.setStyleSheet(f"BipolarWeightRow {{ border: 1px solid {border}; border-radius: 5px; background: transparent; }}")
 
+    def _sync_slider_bounds(self, iv: int) -> None:
+        max_cap = int(round(self._spin_limit * self._scale))
+        if self.bipolar:
+            need = min(max_cap, abs(iv))
+            if need > self.slider.maximum() or -need < self.slider.minimum():
+                lim = max(need, self.slider.maximum())
+                self.slider.setRange(-lim, lim)
+        elif iv > self.slider.maximum():
+            self.slider.setMaximum(min(max_cap, iv))
+
     def set_value(self, val: float) -> None:
         self._blocking = True
         try:
             self.spin.setValue(val)
             iv = int(round(val * self._scale))
-            if not self.bipolar and iv > self.slider.maximum():
-                self.slider.setMaximum(iv)
+            self._sync_slider_bounds(iv)
             self.slider.setValue(max(self.slider.minimum(), min(self.slider.maximum(), iv)))
             self._update_visuals(val)
         finally:
@@ -329,7 +397,7 @@ class BipolarWeightRow(QFrame):
     def _from_slider(self, iv: int) -> None:
         if self._blocking:
             return
-        val = round(iv / self._scale, 2 if self.bipolar else 1)
+        val = round(iv / self._scale, self._decimals)
         self._blocking = True
         try:
             self.spin.setValue(val)
@@ -344,8 +412,7 @@ class BipolarWeightRow(QFrame):
         self._blocking = True
         try:
             iv = int(round(val * self._scale))
-            if not self.bipolar and iv > self.slider.maximum():
-                self.slider.setMaximum(iv)
+            self._sync_slider_bounds(iv)
             self.slider.setValue(max(self.slider.minimum(), min(self.slider.maximum(), iv)))
             self._update_visuals(val)
         finally:
@@ -583,6 +650,7 @@ class SettingsDialog(QDialog):
         self.custom_weights: dict[str, dict[str, float]] = copy.deepcopy(self.dwrs_cfg.get("custom_weights") or {})
         self.custom_curves: dict[str, dict[str, list[float]]] = copy.deepcopy(self.dwrs_cfg.get("custom_curves") or {})
         self.custom_role_mods: dict[str, dict[str, float]] = copy.deepcopy(self.dwrs_cfg.get("custom_role_mods") or {})
+        self.custom_role_weights: dict[str, dict[str, float]] = copy.deepcopy(self.dwrs_cfg.get("custom_role_weights") or {})
 
         self._cur_curve_pool = "outfield"
         self._cur_curve_attr = ""
@@ -696,9 +764,23 @@ class SettingsDialog(QDialog):
         g1.setHorizontalSpacing(12)
         g1.setVerticalSpacing(6)
         self.cb_rating_mode = QComboBox(c1)
-        self.cb_rating_mode.addItem("FM27 Positional (Default)", "strict")
-        self.cb_rating_mode.addItem("FM27 Role-Adjusted (79 roles)", "empirical")
-        self.cb_rating_mode.addItem("FM26 Classic (Role Share + Key/Pref)", "legacy")
+        _mode_items = (
+            ("FM27 Positional (Default)", "strict"),
+            ("FM27 Positional + Role Mix (79 roles)", "empirical"),
+            ("FM26 Classic (Role Share + Key/Pref)", "legacy"),
+            ("Positional Blank (All 0 — Manual)", "positional_blank"),
+            ("Role-Only Blank (All 0 — Manual)", "role_blank"),
+        )
+        _tip_col = "#60a5fa" if self.palette.get("key") != "daylight" else "#1d4ed8"
+        for m_lbl, m_key in _mode_items:
+            self.cb_rating_mode.addItem(m_lbl, m_key)
+            idx = self.cb_rating_mode.count() - 1
+            t_title, t_body = RATING_MODE_TOOLTIPS[m_key]
+            self.cb_rating_mode.setItemData(
+                idx,
+                format_tooltip_html(t_title, t_body, title_color=_tip_col),
+                Qt.ItemDataRole.ToolTipRole,
+            )
         self.cb_rating_mode.currentIndexChanged.connect(self._on_rating_mode_changed)
 
         self.lbl_rating_info = QLabel("", c1)
@@ -712,16 +794,57 @@ class SettingsDialog(QDialog):
         self.chk_hidden_hg = QCheckBox("Include Hidden Match Attributes (Consistency, Important Matches, Pressure, Professionalism)", c1)
         self.chk_hidden_hg.toggled.connect(self._update_status_pill)
 
-        # Legacy-only knobs container
+        # Shared Role Share / Tilt Scale container (visible in FM27 Role-Adjusted & FM26 Classic)
+        self.role_share_box = QFrame(c1)
+        self.role_share_box.setStyleSheet("QFrame { background: transparent; border: none; }")
+        rs_lay = QGridLayout(self.role_share_box)
+        rs_lay.setContentsMargins(0, 6, 0, 2)
+        rs_lay.setHorizontalSpacing(10)
+        rs_lay.setVerticalSpacing(6)
+        self._share_syncing = False
+
+        self.lbl_role_share = QLabel("Outfield Role Share:", self.role_share_box)
+        self.sl_role_share = QSlider(Qt.Orientation.Horizontal, self.role_share_box)
+        self.sl_role_share.setRange(0, 95)
+        self.sl_role_share.setMinimumWidth(140)
+        self.sp_role_share = QDoubleSpinBox(self.role_share_box)
+        self.sp_role_share.setRange(0.0, 0.95)
+        self.sp_role_share.setDecimals(2)
+        self.sp_role_share.setSingleStep(0.01)
+        self.sp_role_share.setFixedWidth(72)
+        self.lbl_role_share_badge = QLabel("", self.role_share_box)
+        self.lbl_role_share_badge.setMinimumWidth(132)
+
+        self.lbl_gk_role_share = QLabel("GK Role Share:", self.role_share_box)
+        self.sl_gk_role_share = QSlider(Qt.Orientation.Horizontal, self.role_share_box)
+        self.sl_gk_role_share.setRange(0, 95)
+        self.sl_gk_role_share.setMinimumWidth(140)
+        self.sp_gk_role_share = QDoubleSpinBox(self.role_share_box)
+        self.sp_gk_role_share.setRange(0.0, 0.95)
+        self.sp_gk_role_share.setDecimals(2)
+        self.sp_gk_role_share.setSingleStep(0.01)
+        self.sp_gk_role_share.setFixedWidth(72)
+        self.lbl_gk_role_share_badge = QLabel("", self.role_share_box)
+        self.lbl_gk_role_share_badge.setMinimumWidth(132)
+
+        self.btn_share_1to1 = QPushButton("Normal 1:1", self.role_share_box)
+        self.btn_share_1to1.clicked.connect(self._reset_role_shares_1to1)
+
+        rs_lay.addWidget(self.lbl_role_share, 0, 0)
+        rs_lay.addWidget(self.sl_role_share, 0, 1)
+        rs_lay.addWidget(self.sp_role_share, 0, 2)
+        rs_lay.addWidget(self.lbl_role_share_badge, 0, 3)
+        rs_lay.addWidget(self.btn_share_1to1, 0, 4, 2, 1, Qt.AlignmentFlag.AlignVCenter)
+        rs_lay.addWidget(self.lbl_gk_role_share, 1, 0)
+        rs_lay.addWidget(self.sl_gk_role_share, 1, 1)
+        rs_lay.addWidget(self.sp_gk_role_share, 1, 2)
+        rs_lay.addWidget(self.lbl_gk_role_share_badge, 1, 3)
+        rs_lay.setColumnStretch(1, 1)
+
+        # Legacy-only Key / Preferable multipliers container (FM26 Classic only)
         self.legacy_box = QWidget(c1)
         lg = QGridLayout(self.legacy_box)
         lg.setContentsMargins(0, 4, 0, 0)
-        self.sp_role_share = QDoubleSpinBox(self.legacy_box)
-        self.sp_role_share.setRange(0.0, 0.95)
-        self.sp_role_share.setSingleStep(0.05)
-        self.sp_gk_role_share = QDoubleSpinBox(self.legacy_box)
-        self.sp_gk_role_share.setRange(0.0, 0.95)
-        self.sp_gk_role_share.setSingleStep(0.05)
         self.sp_key_factor = QDoubleSpinBox(self.legacy_box)
         self.sp_key_factor.setRange(1.0, 4.0)
         self.sp_key_factor.setSingleStep(0.1)
@@ -732,15 +855,30 @@ class SettingsDialog(QDialog):
             sp.setLocale(QLocale.c())
             sp.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
             sp.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            sp.valueChanged.connect(self._update_status_pill)
-        lg.addWidget(QLabel("Outfield Role Share:"), 0, 0)
-        lg.addWidget(self.sp_role_share, 0, 1)
-        lg.addWidget(QLabel("GK Role Share:"), 0, 2)
-        lg.addWidget(self.sp_gk_role_share, 0, 3)
-        lg.addWidget(QLabel("Key Attribute Multiplier:"), 1, 0)
-        lg.addWidget(self.sp_key_factor, 1, 1)
-        lg.addWidget(QLabel("Preferable Multiplier:"), 1, 2)
-        lg.addWidget(self.sp_pref_factor, 1, 3)
+        self.sp_key_factor.valueChanged.connect(self._update_status_pill)
+        self.sp_pref_factor.valueChanged.connect(self._update_status_pill)
+        self.sl_role_share.valueChanged.connect(lambda iv: self._on_share_slider("out", iv))
+        self.sp_role_share.valueChanged.connect(lambda v: self._on_share_spin("out", v))
+        self.sl_gk_role_share.valueChanged.connect(lambda iv: self._on_share_slider("gk", iv))
+        self.sp_gk_role_share.valueChanged.connect(lambda v: self._on_share_spin("gk", v))
+        lbl_kf = QLabel("Key Attribute Multiplier:", self.legacy_box)
+        lbl_pf = QLabel("Preferable Multiplier:", self.legacy_box)
+        kf_tip = format_tooltip_html(
+            "Key Attribute Multiplier (FM26 Classic)",
+            "Multiplies base attribute weight for attributes marked as Key in a role's FM26 definition (default 1.50×).",
+        )
+        pf_tip = format_tooltip_html(
+            "Preferable Multiplier (FM26 Classic)",
+            "Multiplies base attribute weight for attributes marked as Preferable in a role's FM26 definition (default 1.20×).",
+        )
+        lbl_kf.setToolTip(kf_tip)
+        self.sp_key_factor.setToolTip(kf_tip)
+        lbl_pf.setToolTip(pf_tip)
+        self.sp_pref_factor.setToolTip(pf_tip)
+        lg.addWidget(lbl_kf, 0, 0)
+        lg.addWidget(self.sp_key_factor, 0, 1)
+        lg.addWidget(lbl_pf, 0, 2)
+        lg.addWidget(self.sp_pref_factor, 0, 3)
 
         g1.addWidget(QLabel("Rating Model:"), 0, 0)
         g1.addWidget(self.cb_rating_mode, 0, 1)
@@ -749,6 +887,7 @@ class SettingsDialog(QDialog):
         l1.addLayout(g1)
         l1.addWidget(self.lbl_rating_info)
         l1.addWidget(self.chk_hidden_hg)
+        l1.addWidget(self.role_share_box)
         l1.addWidget(self.legacy_box)
         lay.addWidget(c1)
 
@@ -838,7 +977,7 @@ class SettingsDialog(QDialog):
         row1 = QHBoxLayout()
         row1.setSpacing(6)
         self.btn_mode_pos = QPushButton("10 Position Groups", w)
-        self.btn_mode_role = QPushButton("79 Individual Roles (Tilts)", w)
+        self.btn_mode_role = QPushButton("79 Individual Roles", w)
         self.btn_mode_pos.setCheckable(True)
         self.btn_mode_role.setCheckable(True)
         self.btn_mode_pos.setChecked(True)
@@ -853,14 +992,43 @@ class SettingsDialog(QDialog):
         self.cb_weight_target.setItemDelegate(self._weight_target_delegate)
         self.cb_weight_target.currentIndexChanged.connect(self._render_weight_rows)
 
+        self.btn_zero_group = QPushButton("Set All to 0", w)
+        self.btn_zero_group.clicked.connect(self._zero_current_weight_target)
+
         self.btn_rst_group = QPushButton("Reset Selected", w)
         self.btn_rst_group.clicked.connect(self._reset_current_weight_target)
 
         row1.addWidget(self.btn_mode_pos)
         row1.addWidget(self.btn_mode_role)
         row1.addWidget(self.cb_weight_target, 1)
+        row1.addWidget(self.btn_zero_group)
         row1.addWidget(self.btn_rst_group)
         lay.addLayout(row1)
+
+        # Standalone Role-Only toggle bar (visible only in 79 Individual Roles mode)
+        self.role_standalone_bar = QFrame(w)
+        self.role_standalone_bar.setObjectName("Card")
+        sb_lay = QHBoxLayout(self.role_standalone_bar)
+        sb_lay.setContentsMargins(10, 5, 10, 5)
+        sb_lay.setSpacing(10)
+        self.chk_role_standalone = QCheckBox(
+            "Use ONLY this role's own weights (ignore Position Group & Role Share)",
+            self.role_standalone_bar,
+        )
+        self.chk_role_standalone.setToolTip(
+            format_tooltip_html(
+                "Standalone Role-Only Weights",
+                "When checked, this single role completely ignores its Position Group weights and the Role Share slider.\n"
+                "It uses 100% ONLY the attribute weights (-500 to +500) you set right here for this role — every other role and position stays untouched.\n\n"
+                "Tip: Click 'Set All to 0' right above to clear ONLY this role to zero and build it from scratch.",
+                title_color="#fbbf24" if self.palette.get("key") != "daylight" else "#b45309",
+            )
+        )
+        self.chk_role_standalone.toggled.connect(self._on_role_standalone_toggled)
+        sb_lay.addWidget(self.chk_role_standalone)
+        sb_lay.addStretch(1)
+        self.role_standalone_bar.setVisible(False)
+        lay.addWidget(self.role_standalone_bar)
 
         row2 = QHBoxLayout()
         row2.setSpacing(10)
@@ -899,6 +1067,7 @@ class SettingsDialog(QDialog):
         self._weight_mode = mode
         self.btn_mode_pos.setChecked(mode == "pos")
         self.btn_mode_role.setChecked(mode == "role")
+        self.role_standalone_bar.setVisible(mode == "role")
         self._populate_weight_targets()
         self._render_weight_rows()
 
@@ -924,45 +1093,138 @@ class SettingsDialog(QDialog):
             entries.append((abs(cv - dv), str(attr), dv, cv))
         entries.sort(key=lambda t: (-t[0], t[1].lower()))
 
-        short_parts: list[str] = []
+        # Detect all-zero override or zeroed-then-customized pattern for crisp badges
+        eff_keys = set(defaults.keys()) | set(overrides.keys())
+        all_eff_zero = bool(eff_keys) and all(
+            abs(float(overrides[k]) if k in overrides else float(defaults.get(k, 0.0))) < 1e-4
+            for k in eff_keys
+        )
+        zeroed_entries = [e for e in entries if abs(e[3]) < 1e-4 and abs(e[2]) >= 1e-4]
+        nonzero_entries = [e for e in entries if abs(e[3]) >= 1e-4]
+
         tip_lines: list[str] = []
-        use_short = len(entries) > 1
-        for idx, (_delta, attr, dv, cv) in enumerate(entries):
-            lbl = SHORT_LABEL.get(attr, attr) if use_short else attr
+        if all_eff_zero:
+            tip_lines.append(f"All values set to 0 (cleared {len(zeroed_entries)} defaults)")
+        for _delta, attr, dv, cv in entries:
             if is_role:
                 if abs(dv) < 1e-4:
-                    ch_short = f"{lbl} {cv:+.2f}"
                     ch_full = f"• {attr}: 0.00 → {cv:+.2f}"
                 else:
-                    ch_short = f"{lbl} {dv:+.2f}→{cv:+.2f}"
                     ch_full = f"• {attr}: {dv:+.2f} → {cv:+.2f}"
             else:
                 d_s = self._fmt_num_compact(dv)
                 c_s = self._fmt_num_compact(cv)
                 diff = cv - dv
-                ch_short = f"{lbl} {d_s}→{c_s}"
                 ch_full = f"• {attr}: {d_s} → {c_s} ({diff:+.1f})"
             tip_lines.append(ch_full)
-            if idx < 2:
-                short_parts.append(ch_short)
+
+        if all_eff_zero:
+            return "All 0", "\n".join(tip_lines)
+
+        badge_source = (
+            nonzero_entries
+            if (len(zeroed_entries) >= 4 and nonzero_entries)
+            else entries
+        )
+        short_parts: list[str] = []
+        use_short = len(entries) > 1
+        for idx, (_delta, attr, dv, cv) in enumerate(badge_source):
+            if idx >= 2:
+                break
+            lbl = SHORT_LABEL.get(attr, attr) if use_short else attr
+            if is_role:
+                ch_short = f"{lbl} {cv:+.2f}" if abs(dv) < 1e-4 else f"{lbl} {dv:+.2f}→{cv:+.2f}"
+            else:
+                ch_short = f"{lbl} {self._fmt_num_compact(dv)}→{self._fmt_num_compact(cv)}"
+            short_parts.append(ch_short)
 
         badge = ", ".join(short_parts)
-        extra = len(entries) - len(short_parts)
-        if extra > 0:
-            badge += f" (+{extra})"
+        if badge_source is nonzero_entries:
+            rem_nz = len(nonzero_entries) - len(short_parts)
+            tail = f"+{rem_nz}, {len(zeroed_entries)} zeroed" if rem_nz > 0 else f"+{len(zeroed_entries)} zeroed"
+            badge += f" ({tail})"
+        else:
+            extra = len(entries) - len(short_parts)
+            if extra > 0:
+                badge += f" (+{extra})"
         return badge, "\n".join(tip_lines)
 
+    def _cur_rating_mode(self) -> str:
+        if hasattr(self, "cb_rating_mode"):
+            return str(self.cb_rating_mode.currentData() or "strict")
+        return str(self.dwrs_cfg.get("rating_mode", "strict"))
+
     def _apply_weight_target_item_style(self, idx: int, base_label: str, target_id: str) -> None:
+        mode = self._cur_rating_mode()
+        tip_title = ""
         if self._weight_mode == "pos":
-            grp = next((g for g in self.pos_meta.get("groups", []) if g["id"] == target_id), None)
-            defaults = grp.get("defaults", {}) if grp else {}
-            ov = self.custom_weights.get(target_id, {})
-            badge, tip_body = self._format_target_changes(ov, defaults, is_role=False)
+            if mode == "positional_blank":
+                ov = {k: v for k, v in self.custom_weights.get(target_id, {}).items() if abs(float(v)) >= 1e-4}
+                entries = sorted(
+                    [(abs(float(v)), str(a), float(v)) for a, v in ov.items()],
+                    key=lambda t: (-t[0], t[1].lower()),
+                )
+                if not entries:
+                    badge, tip_body = "", ""
+                else:
+                    use_short = len(entries) > 1
+                    top_parts = [
+                        f"{SHORT_LABEL.get(a, a) if use_short else a} {self._fmt_num_compact(v)}"
+                        for _, a, v in entries[:2]
+                    ]
+                    extra = len(entries) - len(top_parts)
+                    badge = ", ".join(top_parts) + (f" (+{extra})" if extra > 0 else "")
+                    tip_lines = ["Positional Blank — manual weights set for this position:"]
+                    tip_lines.extend(f"• {a}: {self._fmt_num_compact(v)}" for _, a, v in entries)
+                    tip_body = "\n".join(tip_lines)
+                    tip_title = f"{base_label.strip()} — {len(entries)} Weights Set"
+            else:
+                grp = next((g for g in self.pos_meta.get("groups", []) if g["id"] == target_id), None)
+                defaults = grp.get("defaults", {}) if grp else {}
+                ov = self.custom_weights.get(target_id, {})
+                badge, tip_body = self._format_target_changes(ov, defaults, is_role=False)
+                tip_title = f"{base_label.strip()} — {len(ov)} Modified"
+        elif mode == "role_blank" or target_id in self.custom_role_weights:
+            sw = self.custom_role_weights.get(target_id, {})
+            entries = sorted(
+                [(abs(float(v)), str(a), float(v)) for a, v in sw.items() if abs(float(v)) >= 1e-4],
+                key=lambda t: (-t[0], t[1].lower()),
+            )
+            if not entries:
+                if mode == "role_blank":
+                    badge, tip_body = "", ""
+                else:
+                    badge = "Role-Only: All 0"
+                    tip_body = "Uses ONLY this role's own weights (ignores Position Group & Role Share).\nAll attributes are currently 0."
+                    tip_title = f"{base_label.strip()} — Role-Only (All 0)"
+            else:
+                use_short = len(entries) > 1
+                top_parts = [
+                    f"{SHORT_LABEL.get(a, a) if use_short else a} {self._fmt_num_compact(v)}"
+                    for _, a, v in entries[:2]
+                ]
+                extra = len(entries) - len(top_parts)
+                prefix = "" if mode == "role_blank" else "Role-Only: "
+                badge = prefix + ", ".join(top_parts) + (f" (+{extra})" if extra > 0 else "")
+                hdr = (
+                    "Role-Only Blank — manual weights set for this role:"
+                    if mode == "role_blank"
+                    else "Uses ONLY this role's own weights (ignores Position Group & Role Share):"
+                )
+                tip_lines = [hdr]
+                tip_lines.extend(f"• {a}: {self._fmt_num_compact(v)}" for _, a, v in entries)
+                tip_body = "\n".join(tip_lines)
+                tip_title = (
+                    f"{base_label.strip()} — {len(entries)} Weights Set"
+                    if mode == "role_blank"
+                    else f"{base_label.strip()} — Role-Only ({len(entries)} attrs)"
+                )
         else:
             rspec = next((r for r in self.role_meta.get("roles", []) if r["id"] == target_id), None)
             defaults = rspec.get("defaults", {}) if rspec else {}
             ov = self.custom_role_mods.get(target_id, {})
             badge, tip_body = self._format_target_changes(ov, defaults, is_role=True)
+            tip_title = f"{base_label.strip()} — {len(ov)} Modified"
 
         display_text = f"{base_label}  ● {badge}" if badge else base_label
         self.cb_weight_target.setItemText(idx, display_text)
@@ -973,7 +1235,7 @@ class SettingsDialog(QDialog):
             item.setData(badge, _ROLE_CHANGE_BADGE)
             if badge:
                 tip_html = format_tooltip_html(
-                    f"{base_label.strip()} — {len(ov)} Modified",
+                    tip_title,
                     tip_body,
                     title_color="#fbbf24" if self.palette.get("key") != "daylight" else "#b45309",
                 )
@@ -996,14 +1258,21 @@ class SettingsDialog(QDialog):
         self.cb_weight_target.blockSignals(True)
         self.cb_weight_target.clear()
         if self._weight_mode == "pos":
-            self.lbl_weight_hint.setText("Adjust attribute importance for each of the 10 position groups (0 = ignored).")
+            self.lbl_weight_hint.setText("Adjust attribute importance for each of the 10 position groups (positive = desired, 0 = ignored, negative = penalized).")
+            self.btn_zero_group.setToolTip("Set every attribute weight for this position group to 0.0 so you can customize from scratch.")
             for grp in self.pos_meta.get("groups", []):
                 gid = grp["id"]
                 base_label = f"{gid} — {grp['label']}"
                 self.cb_weight_target.addItem(base_label, gid)
                 self._apply_weight_target_item_style(self.cb_weight_target.count() - 1, base_label, gid)
         else:
-            self.lbl_weight_hint.setText("Fine-tune per-role tilts (-2.00 to +2.00) grouped by pitch position (GK → ST). Active in FM27 Role-Adjusted mode.")
+            out_m = max(0.0, min(2.0, float(self.sp_role_share.value()) / 0.33))
+            gk_m = max(0.0, min(3.0, float(self.sp_gk_role_share.value()) / 0.20))
+            self.lbl_weight_hint.setText(
+                f"Fine-tune per-role tilts (-2.00 to +2.00) grouped by pitch position (GK → ST). "
+                f"Active in FM27 Positional + Role Mix (current scale: Outfield {out_m:.2f}× · GK {gk_m:.2f}×)."
+            )
+            self.btn_zero_group.setToolTip("Set every tilt modifier for this role to 0.00 so you can customize from scratch.")
             pos_label_map = {gid: lbl for gid, lbl, _, _ in CANONICAL_POSITION_GROUPS}
             last_stratum = None
             for r in self.role_meta.get("roles", []):
@@ -1045,40 +1314,40 @@ class SettingsDialog(QDialog):
         q = self.le_weight_filter.text().strip().lower()
         show_zero = self.chk_show_zero.isChecked()
 
+        mode = self._cur_rating_mode()
         if self._weight_mode == "pos":
             grp = next((g for g in self.pos_meta.get("groups", []) if g["id"] == target), None)
             if grp is None:
                 return
             attrs = self.pos_meta.get("gk_attrs", []) if grp.get("is_gk") else self.pos_meta.get("outfield_attrs", [])
-            defaults = grp.get("defaults", {})
-            overrides = self.custom_weights.get(target, {})
-            max_w = max([float(v) for v in defaults.values()] + [float(v) for v in overrides.values()] + [30.0])
-            slider_max = max(40.0, round(max_w * 1.5, 0))
-            ordered = sorted(
-                attrs,
-                key=lambda a: (-(overrides.get(a, defaults.get(a, 0.0))), a.lower()),
+            is_pos_blank = mode == "positional_blank"
+            if is_pos_blank:
+                self.lbl_weight_hint.setText(
+                    "Positional Blank mode: all 10 positions start at 0 (no defaults, tilts, or share). Set only the exact weights (-500 to +500) you want."
+                )
+            elif mode == "role_blank":
+                self.lbl_weight_hint.setText(
+                    "Role-Only Blank mode is active — 10 Position Groups are ignored. Switch to 79 Individual Roles to edit weights per role."
+                )
+            else:
+                self.lbl_weight_hint.setText(
+                    "Adjust attribute importance for each of the 10 position groups (positive = desired, 0 = ignored, negative = penalized)."
+                )
+            defaults = {} if is_pos_blank else grp.get("defaults", {})
+            overrides = (
+                {k: v for k, v in self.custom_weights.get(target, {}).items() if abs(float(v)) >= 1e-4}
+                if is_pos_blank
+                else self.custom_weights.get(target, {})
             )
-            for attr in ordered:
-                if q and q not in attr.lower():
-                    continue
-                dval = float(defaults.get(attr, 0.0))
-                cur = float(overrides[attr]) if attr in overrides else dval
-                if not show_zero and cur <= 0.0 and dval <= 0.0 and attr not in overrides:
-                    continue
-                row = BipolarWeightRow(attr, cur, dval, bipolar=False, max_val=slider_max, palette=self.palette, parent=self.weight_container)
-                row.valueChanged.connect(lambda a, v, gid=target, dv=dval: self._set_pos_weight(gid, a, v, dv))
-                row.resetClicked.connect(lambda a, gid=target: self._reset_pos_attr(gid, a))
-                self.weight_rows_lay.addWidget(row)
-        else:
-            rspec = next((r for r in self.role_meta.get("roles", []) if r["id"] == target), None)
-            if rspec is None:
-                return
-            attrs = self.role_meta.get("gk_attrs", []) if rspec.get("is_gk") else self.role_meta.get("outfield_attrs", [])
-            defaults = rspec.get("defaults", {})
-            overrides = self.custom_role_mods.get(target, {})
+            max_w = max([abs(float(v)) for v in defaults.values()] + [abs(float(v)) for v in overrides.values()] + [30.0])
+            slider_max = min(500.0, max(40.0, round(max_w * 1.5, 0)))
             ordered = sorted(
                 attrs,
-                key=lambda a: (-abs(overrides.get(a, defaults.get(a, 0.0))), a.lower()),
+                key=lambda a: (
+                    -abs(overrides.get(a, defaults.get(a, 0.0))),
+                    0 if overrides.get(a, defaults.get(a, 0.0)) >= 0 else 1,
+                    a.lower(),
+                ),
             )
             for attr in ordered:
                 if q and q not in attr.lower():
@@ -1087,10 +1356,111 @@ class SettingsDialog(QDialog):
                 cur = float(overrides[attr]) if attr in overrides else dval
                 if not show_zero and abs(cur) < 1e-4 and abs(dval) < 1e-4 and attr not in overrides:
                     continue
-                row = BipolarWeightRow(attr, cur, dval, bipolar=True, max_val=2.0, palette=self.palette, parent=self.weight_container)
-                row.valueChanged.connect(lambda a, v, rid=target, dv=dval: self._set_role_mod(rid, a, v, dv))
-                row.resetClicked.connect(lambda a, rid=target: self._reset_role_attr(rid, a))
+                row = BipolarWeightRow(
+                    attr,
+                    cur,
+                    dval,
+                    bipolar=True,
+                    max_val=slider_max,
+                    spin_limit=500.0,
+                    decimals=1,
+                    step=1.0,
+                    palette=self.palette,
+                    parent=self.weight_container,
+                )
+                row.valueChanged.connect(lambda a, v, gid=target, dv=dval: self._set_pos_weight(gid, a, v, dv))
+                row.resetClicked.connect(lambda a, gid=target: self._reset_pos_attr(gid, a))
                 self.weight_rows_lay.addWidget(row)
+        else:
+            rspec = next((r for r in self.role_meta.get("roles", []) if r["id"] == target), None)
+            if rspec is None:
+                return
+            attrs = self.role_meta.get("gk_attrs", []) if rspec.get("is_gk") else self.role_meta.get("outfield_attrs", [])
+            is_role_blank = mode == "role_blank"
+            is_standalone = is_role_blank or (target in self.custom_role_weights)
+            self.chk_role_standalone.blockSignals(True)
+            self.chk_role_standalone.setChecked(is_standalone)
+            self.chk_role_standalone.setEnabled(not is_role_blank)
+            self.chk_role_standalone.setText(
+                "Role-Only Blank active — all 79 roles start at 0 and use ONLY their own weights (Position Groups & Share ignored)"
+                if is_role_blank
+                else "Use ONLY this role's own weights (ignore Position Group & Role Share)"
+            )
+            self.chk_role_standalone.blockSignals(False)
+
+            if is_standalone:
+                sw = self.custom_role_weights.get(target, {})
+                if is_role_blank:
+                    self.lbl_weight_hint.setText(
+                        "Role-Only Blank mode: every role starts at 0. Set only the exact weights (-500 to +500) you want for this role (other roles stay untouched)."
+                    )
+                else:
+                    self.lbl_weight_hint.setText(
+                        "Role-Only mode ON: uses 100% ONLY the weights below for this role (ignores Position Group & Role Share). Positive = desired, 0 = ignored, negative = penalized."
+                    )
+                self.btn_zero_group.setToolTip(
+                    "Set every attribute weight for ONLY this role to 0.0 so you can build it from scratch (all other roles stay untouched)."
+                )
+                max_w = max([abs(float(v)) for v in sw.values()] + [30.0])
+                slider_max = min(500.0, max(40.0, round(max_w * 1.5, 0)))
+                ordered = sorted(
+                    attrs,
+                    key=lambda a: (
+                        -abs(float(sw.get(a, 0.0))),
+                        0 if float(sw.get(a, 0.0)) >= 0 else 1,
+                        a.lower(),
+                    ),
+                )
+                for attr in ordered:
+                    if q and q not in attr.lower():
+                        continue
+                    cur = float(sw.get(attr, 0.0))
+                    if not show_zero and abs(cur) < 1e-4:
+                        continue
+                    row = BipolarWeightRow(
+                        attr,
+                        cur,
+                        0.0,
+                        bipolar=True,
+                        max_val=slider_max,
+                        spin_limit=500.0,
+                        decimals=1,
+                        step=1.0,
+                        palette=self.palette,
+                        parent=self.weight_container,
+                    )
+                    row.valueChanged.connect(lambda a, v, rid=target: self._set_role_standalone_weight(rid, a, v))
+                    row.resetClicked.connect(lambda a, rid=target: self._reset_role_standalone_attr(rid, a))
+                    self.weight_rows_lay.addWidget(row)
+            else:
+                if mode == "positional_blank":
+                    self.lbl_weight_hint.setText(
+                        "Positional Blank mode is active — role tilts are ignored. Switch to 10 Position Groups to edit weights."
+                    )
+                else:
+                    out_m = max(0.0, min(2.0, float(self.sp_role_share.value()) / 0.33))
+                    gk_m = max(0.0, min(3.0, float(self.sp_gk_role_share.value()) / 0.20))
+                    self.lbl_weight_hint.setText(
+                        f"Tilt mode (layered onto {rspec.get('stratum', '')} Position Group · scale Outfield {out_m:.2f}× / GK {gk_m:.2f}×). Check the box above for 100% standalone weights."
+                    )
+                self.btn_zero_group.setToolTip("Set every tilt modifier for this role to 0.00 so you can customize from scratch.")
+                defaults = rspec.get("defaults", {})
+                overrides = self.custom_role_mods.get(target, {})
+                ordered = sorted(
+                    attrs,
+                    key=lambda a: (-abs(overrides.get(a, defaults.get(a, 0.0))), a.lower()),
+                )
+                for attr in ordered:
+                    if q and q not in attr.lower():
+                        continue
+                    dval = float(defaults.get(attr, 0.0))
+                    cur = float(overrides[attr]) if attr in overrides else dval
+                    if not show_zero and abs(cur) < 1e-4 and abs(dval) < 1e-4 and attr not in overrides:
+                        continue
+                    row = BipolarWeightRow(attr, cur, dval, bipolar=True, max_val=2.0, palette=self.palette, parent=self.weight_container)
+                    row.valueChanged.connect(lambda a, v, rid=target, dv=dval: self._set_role_mod(rid, a, v, dv))
+                    row.resetClicked.connect(lambda a, rid=target: self._reset_role_attr(rid, a))
+                    self.weight_rows_lay.addWidget(row)
 
         self.weight_rows_lay.addStretch(1)
 
@@ -1134,6 +1504,85 @@ class SettingsDialog(QDialog):
         self._render_weight_rows()
         self._update_status_pill()
 
+    def _on_role_standalone_toggled(self, checked: bool) -> None:
+        if self._weight_mode != "role":
+            return
+        rid = self.cb_weight_target.currentData()
+        if not rid:
+            return
+        if checked:
+            if rid not in self.custom_role_weights:
+                rspec = next((r for r in self.role_meta.get("roles", []) if r["id"] == rid), None)
+                seed = dict(rspec.get("base_weights", {})) if rspec else {}
+                self.custom_role_weights[rid] = seed
+        else:
+            self.custom_role_weights.pop(rid, None)
+        self._refresh_weight_target_item(rid)
+        self._render_weight_rows()
+        self._update_status_pill()
+
+    def _set_role_standalone_weight(self, rid: str, attr: str, val: float) -> None:
+        is_role_blank = self._cur_rating_mode() == "role_blank"
+        bucket = self.custom_role_weights.setdefault(rid, {})
+        if abs(val) < 1e-4:
+            bucket.pop(attr, None)
+            if is_role_blank and not bucket:
+                self.custom_role_weights.pop(rid, None)
+        else:
+            bucket[attr] = round(val, 4)
+        self._refresh_weight_target_item(rid)
+        self._update_status_pill()
+
+    def _reset_role_standalone_attr(self, rid: str, attr: str) -> None:
+        if rid in self.custom_role_weights:
+            self.custom_role_weights[rid].pop(attr, None)
+            if self._cur_rating_mode() == "role_blank" and not self.custom_role_weights[rid]:
+                self.custom_role_weights.pop(rid, None)
+        self._refresh_weight_target_item(rid)
+        self._render_weight_rows()
+        self._update_status_pill()
+
+    def _zero_current_weight_target(self) -> None:
+        target = self.cb_weight_target.currentData()
+        if not target:
+            return
+        mode = self._cur_rating_mode()
+        if self._weight_mode == "pos":
+            if mode == "positional_blank":
+                self.custom_weights.pop(target, None)
+            else:
+                grp = next((g for g in self.pos_meta.get("groups", []) if g["id"] == target), None)
+                if grp is None:
+                    return
+                defaults = grp.get("defaults", {})
+                zero_map = {str(a): 0.0 for a, v in defaults.items() if abs(float(v)) >= 1e-4}
+                if zero_map:
+                    self.custom_weights[target] = zero_map
+                else:
+                    self.custom_weights.pop(target, None)
+        elif mode == "role_blank":
+            self.custom_role_weights.pop(target, None)
+        elif target in self.custom_role_weights:
+            # Standalone Role-Only mode: clear ONLY this role's direct weights to 0 (stay in Role-Only mode)
+            self.custom_role_weights[target] = {}
+        else:
+            rspec = next((r for r in self.role_meta.get("roles", []) if r["id"] == target), None)
+            if rspec is None:
+                return
+            defaults = rspec.get("defaults", {})
+            zero_map = {str(a): 0.0 for a, v in defaults.items() if abs(float(v)) >= 1e-4}
+            if zero_map:
+                self.custom_role_mods[target] = zero_map
+            else:
+                self.custom_role_mods.pop(target, None)
+        if not self.chk_show_zero.isChecked():
+            self.chk_show_zero.blockSignals(True)
+            self.chk_show_zero.setChecked(True)
+            self.chk_show_zero.blockSignals(False)
+        self._refresh_weight_target_item(target)
+        self._render_weight_rows()
+        self._update_status_pill()
+
     def _reset_current_weight_target(self) -> None:
         target = self.cb_weight_target.currentData()
         if not target:
@@ -1142,6 +1591,7 @@ class SettingsDialog(QDialog):
             self.custom_weights.pop(target, None)
         else:
             self.custom_role_mods.pop(target, None)
+            self.custom_role_weights.pop(target, None)
         self._populate_weight_targets()
         for i in range(self.cb_weight_target.count()):
             if self.cb_weight_target.itemData(i) == target:
@@ -1173,11 +1623,17 @@ class SettingsDialog(QDialog):
 
         self.le_curve_search = QLineEdit(w)
         self.le_curve_search.setPlaceholderText("Search attribute…")
+        self.le_curve_search.setMinimumWidth(250)
+        self.le_curve_search.setMaximumWidth(290)
         self.le_curve_search.textChanged.connect(self._populate_curve_list)
         left.addWidget(self.le_curve_search)
 
         self.curve_list = QListWidget(w)
-        self.curve_list.setMaximumWidth(210)
+        self.curve_list.setMinimumWidth(250)
+        self.curve_list.setMaximumWidth(290)
+        self.curve_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._curve_list_delegate = _WeightTargetDelegate(self.palette, self.curve_list)
+        self.curve_list.setItemDelegate(self._curve_list_delegate)
         self.curve_list.currentItemChanged.connect(self._on_curve_attr_selected)
         left.addWidget(self.curve_list, 1)
         lay.addLayout(left)
@@ -1188,9 +1644,13 @@ class SettingsDialog(QDialog):
         hdr = QHBoxLayout()
         self.lbl_curve_title = QLabel("Select an attribute", w)
         self.lbl_curve_title.setObjectName("CardTitle")
+        self.btn_curve_zero = QPushButton("Set All to 0", w)
+        self.btn_curve_zero.setToolTip("Set all 20 points (1–20) of this attribute's curve to 0.00 so you can customize specific levels.")
+        self.btn_curve_zero.clicked.connect(self._zero_selected_curve)
         self.btn_curve_reset = QPushButton("Reset Curve", w)
         self.btn_curve_reset.clicked.connect(self._reset_selected_curve)
         hdr.addWidget(self.lbl_curve_title, 1)
+        hdr.addWidget(self.btn_curve_zero)
         hdr.addWidget(self.btn_curve_reset)
         right.addLayout(hdr)
 
@@ -1228,13 +1688,14 @@ class SettingsDialog(QDialog):
 
         # 20 numeric inputs (2 rows x 10)
         grid = QGridLayout()
-        grid.setHorizontalSpacing(4)
-        grid.setVerticalSpacing(4)
+        grid.setHorizontalSpacing(5)
+        grid.setVerticalSpacing(6)
         self._curve_spins.clear()
         for i in range(20):
             r_i, c_i = divmod(i, 10)
             cell = QVBoxLayout()
-            cell.setSpacing(1)
+            cell.setContentsMargins(0, 0, 0, 0)
+            cell.setSpacing(2)
             lb = QLabel(str(i + 1), w)
             lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lb.setObjectName("MutedLabel")
@@ -1245,6 +1706,7 @@ class SettingsDialog(QDialog):
             sp.setSingleStep(0.05)
             sp.setAlignment(Qt.AlignmentFlag.AlignCenter)
             sp.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+            sp.setStyleSheet("padding: 4px 2px;")
             sp.valueChanged.connect(lambda _v, idx=i: self._on_curve_spin_changed(idx))
             cell.addWidget(lb)
             cell.addWidget(sp)
@@ -1256,6 +1718,135 @@ class SettingsDialog(QDialog):
         lay.addLayout(right, 1)
         return w
 
+    @staticmethod
+    def _curve_preset_points(preset: str) -> list[float]:
+        import math
+        pts: list[float] = []
+        for i in range(20):
+            t = i / 19.0
+            if preset == "linear":
+                v = t
+            elif preset == "steep":
+                v = t ** 2.2
+            elif preset == "diminish":
+                v = t ** 0.55
+            elif preset == "scurve":
+                v = 1.0 / (1.0 + math.exp(-10.0 * (t - 0.52)))
+                v = (v - 1.0 / (1.0 + math.exp(5.2))) / (1.0 / (1.0 + math.exp(-4.8)) - 1.0 / (1.0 + math.exp(5.2)))
+            elif preset == "thresh":
+                v = 0.0 if (i + 1) < 12 else ((i + 1 - 11) / 9.0)
+            else:
+                v = 0.5
+            pts.append(round(max(0.0, min(1.0, v)), 4))
+        return pts
+
+    def _describe_curve_change(self, cur: list[float], defs: list[float]) -> tuple[str, str]:
+        """Return (short_badge, tooltip_body) summarizing how a 20-point curve differs from its default."""
+        if len(cur) != 20 or len(defs) != 20 or all(abs(a - b) < 1e-4 for a, b in zip(cur, defs)):
+            return "", ""
+        import math
+
+        changed = [(i + 1, defs[i], cur[i]) for i in range(20) if abs(cur[i] - defs[i]) > 0.004]
+        badge = ""
+        shape_desc = ""
+
+        if all(abs(v) <= 1e-4 for v in cur):
+            badge = "All 0"
+            shape_desc = "All 20 points set to 0.00"
+        else:
+            preset_labels = (
+                ("linear", "Linear", "Preset: Linear"),
+                ("steep", "Elite Steep", "Preset: Elite Steep"),
+                ("diminish", "Diminishing", "Preset: Diminishing"),
+                ("scurve", "S-Curve", "Preset: S-Curve"),
+                ("thresh", "Thresh 12+", "Preset: Threshold 12+"),
+                ("flat", "Flat 0.50", "Preset: Flat (0.50)"),
+            )
+            for pkey, plbl, pdesc in preset_labels:
+                ref = self._curve_preset_points(pkey)
+                if max(abs(a - b) for a, b in zip(cur, ref)) <= 0.007:
+                    badge = plbl
+                    shape_desc = pdesc
+                    break
+
+        if not badge:
+            if max(cur) - min(cur) <= 0.002:
+                badge = f"Flat {cur[0]:.2f}"
+                shape_desc = f"Flat constant curve ({cur[0]:.2f})"
+            else:
+                # Check Power Shape (t ** pw)
+                pw_samples: list[float] = []
+                for idx in (4, 9, 14):
+                    t = idx / 19.0
+                    v = cur[idx]
+                    if 0.005 < v < 0.995:
+                        pw_samples.append(math.log(v) / math.log(t))
+                if pw_samples:
+                    pw = sum(pw_samples) / len(pw_samples)
+                    if 0.25 <= pw <= 4.0:
+                        err = max(abs(cur[i] - ((i / 19.0) ** pw)) for i in range(20))
+                        if err <= 0.009:
+                            badge = f"Pow {pw:.2f}"
+                            shape_desc = f"Power Shape (p = {pw:.2f})"
+
+        if not badge:
+            if cur[0] - cur[19] >= 0.15 and sum(1 for i in range(19) if cur[i + 1] <= cur[i] + 0.02) >= 16:
+                badge = "Inverted"
+                shape_desc = f"Inverted curve ({cur[0]:.2f} → {cur[19]:.2f})"
+            elif len(changed) == 1:
+                lvl, dv, cv = changed[0]
+                badge = f"@{lvl}→{cv:.2f}"
+                shape_desc = f"Level {lvl} edited ({dv:.2f} → {cv:.2f})"
+            elif 2 <= len(changed) <= 4:
+                avg_d = sum(cv - dv for _, dv, cv in changed) / len(changed)
+                badge = f"{len(changed)} pts ({avg_d:+.2f})"
+                shape_desc = f"{len(changed)} points edited (avg {avg_d:+.2f})"
+            else:
+                avg_d = sum(cur[i] - defs[i] for i in range(20)) / 20.0
+                badge = f"Custom ({avg_d:+.2f})" if abs(avg_d) >= 0.015 else "Custom"
+                shape_desc = f"Custom curve ({len(changed)} pts modified, avg {avg_d:+.2f})"
+
+        tip_lines = [shape_desc]
+        if 1 <= len(changed) <= 6:
+            for lvl, dv, cv in changed:
+                tip_lines.append(f"• Level {lvl}: {dv:.2f} → {cv:.2f}")
+        else:
+            for idx in (0, 4, 9, 14, 19):
+                tip_lines.append(f"• Level {idx + 1}: {defs[idx]:.2f} → {cur[idx]:.2f}")
+        return badge, "\n".join(tip_lines)
+
+    def _update_curve_pool_buttons(self) -> None:
+        out_n = len(self.custom_curves.get("outfield", {}))
+        gk_n = len(self.custom_curves.get("gk", {}))
+        self.btn_pool_out.setText(f"Outfield ({out_n})" if out_n else "Outfield")
+        self.btn_pool_gk.setText(f"Goalkeeper ({gk_n})" if gk_n else "Goalkeeper")
+
+    def _apply_curve_item_style(self, item: QListWidgetItem, attr: str) -> None:
+        cur, defs = self._get_curve_pair(self._cur_curve_pool, attr)
+        badge, tip_body = self._describe_curve_change(cur, defs)
+        item.setData(Qt.ItemDataRole.UserRole, attr)
+        item.setData(_ROLE_BASE_TEXT, attr)
+        item.setData(_ROLE_CHANGE_BADGE, badge)
+        item.setText(f"{attr}  ● {badge}" if badge else attr)
+        if badge:
+            pool_lbl = "Goalkeeper" if self._cur_curve_pool == "gk" else "Outfield"
+            tip_html = format_tooltip_html(
+                f"{attr} ({pool_lbl}) — {badge}",
+                tip_body,
+                title_color="#fbbf24" if self.palette.get("key") != "daylight" else "#b45309",
+            )
+            item.setToolTip(tip_html)
+        else:
+            item.setToolTip("")
+
+    def _refresh_curve_list_item(self, attr: str) -> None:
+        for i in range(self.curve_list.count()):
+            item = self.curve_list.item(i)
+            if item is not None and str(item.data(Qt.ItemDataRole.UserRole) or "") == attr:
+                self._apply_curve_item_style(item, attr)
+                break
+        self._update_curve_pool_buttons()
+
     def _switch_curve_pool(self, pool: str) -> None:
         self._cur_curve_pool = pool
         self.btn_pool_out.setChecked(pool == "outfield")
@@ -1266,18 +1857,22 @@ class SettingsDialog(QDialog):
         q = self.le_curve_search.text().strip().lower()
         pmeta = self.curve_meta.get(self._cur_curve_pool, {})
         attrs = pmeta.get("attrs", [])
-        ov = self.custom_curves.get(self._cur_curve_pool, {})
+        prev_attr = self._cur_curve_attr
         self.curve_list.blockSignals(True)
         self.curve_list.clear()
+        sel_row = 0
         for attr in attrs:
             if q and q not in attr.lower():
                 continue
-            item = QListWidgetItem(f"{attr} ★" if attr in ov else attr)
-            item.setData(Qt.ItemDataRole.UserRole, attr)
+            item = QListWidgetItem(attr)
+            self._apply_curve_item_style(item, attr)
             self.curve_list.addItem(item)
+            if attr == prev_attr:
+                sel_row = self.curve_list.count() - 1
         self.curve_list.blockSignals(False)
+        self._update_curve_pool_buttons()
         if self.curve_list.count() > 0:
-            self.curve_list.setCurrentRow(0)
+            self.curve_list.setCurrentRow(sel_row)
             self._on_curve_attr_selected(self.curve_list.currentItem(), None)
 
     def _get_curve_pair(self, pool: str, attr: str) -> tuple[list[float], list[float]]:
@@ -1316,6 +1911,7 @@ class SettingsDialog(QDialog):
                 self.custom_curves.pop(self._cur_curve_pool, None)
         else:
             bucket[self._cur_curve_attr] = [round(float(x), 6) for x in pts]
+        self._refresh_curve_list_item(self._cur_curve_attr)
         self._update_status_pill()
 
     def _on_canvas_curve_dragged(self, pts: list[float]) -> None:
@@ -1333,24 +1929,16 @@ class SettingsDialog(QDialog):
     def _apply_curve_preset(self, preset: str) -> None:
         if not self._cur_curve_attr:
             return
-        pts: list[float] = []
-        for i in range(20):
-            t = i / 19.0
-            if preset == "linear":
-                v = t
-            elif preset == "steep":
-                v = t ** 2.2
-            elif preset == "diminish":
-                v = t ** 0.55
-            elif preset == "scurve":
-                import math
-                v = 1.0 / (1.0 + math.exp(-10.0 * (t - 0.52)))
-                v = (v - 1.0 / (1.0 + math.exp(5.2))) / (1.0 / (1.0 + math.exp(-4.8)) - 1.0 / (1.0 + math.exp(5.2)))
-            elif preset == "thresh":
-                v = 0.0 if (i + 1) < 12 else ((i + 1 - 11) / 9.0)
-            else:
-                v = 0.5
-            pts.append(round(max(0.0, min(1.0, v)), 4))
+        pts = self._curve_preset_points(preset)
+        _, defs = self._get_curve_pair(self._cur_curve_pool, self._cur_curve_attr)
+        self.curve_canvas.set_curves(pts, defs)
+        self._sync_curve_spins(pts)
+        self._store_curve(pts)
+
+    def _zero_selected_curve(self) -> None:
+        if not self._cur_curve_attr:
+            return
+        pts = [0.0] * 20
         _, defs = self._get_curve_pair(self._cur_curve_pool, self._cur_curve_attr)
         self.curve_canvas.set_curves(pts, defs)
         self._sync_curve_spins(pts)
@@ -1377,6 +1965,7 @@ class SettingsDialog(QDialog):
         cur, defs = self._get_curve_pair(self._cur_curve_pool, self._cur_curve_attr)
         self.curve_canvas.set_curves(cur, defs)
         self._sync_curve_spins(cur)
+        self._refresh_curve_list_item(self._cur_curve_attr)
         self._update_status_pill()
 
     # ── Tab 4: Dev Age Curve ─────────────────────────────────────────
@@ -1421,8 +2010,12 @@ class SettingsDialog(QDialog):
         lay.addLayout(grid)
 
         rst_row = QHBoxLayout()
+        btn_zero_age = QPushButton("Set All to 0", w)
+        btn_zero_age.setToolTip("Set every age growth factor (15–29+) to 0.000 so you can customize specific ages.")
+        btn_zero_age.clicked.connect(self._zero_dev_age_curve)
         btn_rst_age = QPushButton("Reset Age Curve to Model Defaults", w)
         btn_rst_age.clicked.connect(self._reset_dev_age_curve)
+        rst_row.addWidget(btn_zero_age)
         rst_row.addWidget(btn_rst_age)
         rst_row.addStretch(1)
         lay.addLayout(rst_row)
@@ -1449,6 +2042,13 @@ class SettingsDialog(QDialog):
                 gk.append(v_lo + (v_hi - v_lo) * frac)
         self.dev_age_canvas.set_series(out, gk)
         self._update_status_pill()
+
+    def _zero_dev_age_curve(self) -> None:
+        for sp in self._age_spins.values():
+            sp.blockSignals(True)
+            sp.setValue(0.0)
+            sp.blockSignals(False)
+        self._refresh_dev_age_chart()
 
     def _reset_dev_age_curve(self) -> None:
         mode = self.cb_dev_mode.currentData() or "empirical"
@@ -1698,8 +2298,16 @@ class SettingsDialog(QDialog):
         self._set_combo_data(self.cb_rating_mode, str(d.get("rating_mode", "strict")))
         self.sp_min_pos.setValue(int(d.get("min_position_rating", 15)))
         self.chk_hidden_hg.setChecked(bool(d.get("include_hidden_hg", True)))
-        self.sp_role_share.setValue(float(d.get("role_share", 0.33)))
-        self.sp_gk_role_share.setValue(float(d.get("gk_role_share", 0.2)))
+        self._share_syncing = True
+        try:
+            rs_v = float(d.get("role_share", 0.33))
+            gks_v = float(d.get("gk_role_share", 0.2))
+            self.sp_role_share.setValue(rs_v)
+            self.sl_role_share.setValue(max(0, min(95, int(round(rs_v * 100.0)))))
+            self.sp_gk_role_share.setValue(gks_v)
+            self.sl_gk_role_share.setValue(max(0, min(95, int(round(gks_v * 100.0)))))
+        finally:
+            self._share_syncing = False
         self.sp_key_factor.setValue(float(d.get("key_factor", 1.5)))
         self.sp_pref_factor.setValue(float(d.get("preferable_factor", 1.2)))
         self._on_rating_mode_changed()
@@ -1758,15 +2366,183 @@ class SettingsDialog(QDialog):
         self.le_facepack.setText(self.facepack_dir)
 
         # Weights, curves, weighings dropdown
+        cur_rmode = self._cur_rating_mode()
+        if cur_rmode == "role_blank":
+            self._weight_mode = "role"
+        elif cur_rmode == "positional_blank":
+            self._weight_mode = "pos"
+        self.btn_mode_pos.setChecked(self._weight_mode == "pos")
+        self.btn_mode_role.setChecked(self._weight_mode == "role")
+        self.role_standalone_bar.setVisible(self._weight_mode == "role")
         self._populate_weight_targets()
         self._render_weight_rows()
         self._populate_curve_list()
         self._refresh_weighing_combo()
 
+    def _on_share_slider(self, which: str, iv: int) -> None:
+        if self._share_syncing:
+            return
+        self._share_syncing = True
+        try:
+            val = round(iv / 100.0, 2)
+            if which == "out":
+                self.sp_role_share.setValue(val)
+            else:
+                self.sp_gk_role_share.setValue(val)
+        finally:
+            self._share_syncing = False
+        self._refresh_role_share_ui()
+        self._update_status_pill()
+
+    def _on_share_spin(self, which: str, val: float) -> None:
+        if self._share_syncing:
+            return
+        self._share_syncing = True
+        try:
+            iv = max(0, min(95, int(round(float(val) * 100.0))))
+            if which == "out":
+                self.sl_role_share.setValue(iv)
+            else:
+                self.sl_gk_role_share.setValue(iv)
+        finally:
+            self._share_syncing = False
+        self._refresh_role_share_ui()
+        self._update_status_pill()
+
+    def _reset_role_shares_1to1(self) -> None:
+        self._share_syncing = True
+        try:
+            self.sp_role_share.setValue(0.33)
+            self.sl_role_share.setValue(33)
+            self.sp_gk_role_share.setValue(0.20)
+            self.sl_gk_role_share.setValue(20)
+        finally:
+            self._share_syncing = False
+        self._refresh_role_share_ui()
+        self._update_status_pill()
+
+    def _refresh_role_share_ui(self) -> None:
+        mode = str(self.cb_rating_mode.currentData() or "strict")
+        out_v = float(self.sp_role_share.value())
+        gk_v = float(self.sp_gk_role_share.value())
+        pal = self.palette
+        is_emp = mode == "empirical"
+
+        self.role_share_box.setVisible(mode in ("empirical", "legacy"))
+        self.legacy_box.setVisible(mode == "legacy")
+        self.btn_share_1to1.setVisible(is_emp)
+
+        if is_emp:
+            out_m = max(0.0, min(2.0, out_v / 0.33))
+            gk_m = max(0.0, min(3.0, gk_v / 0.20))
+
+            def _badge_style(mult: float, cap: float) -> tuple[str, str]:
+                if abs(mult - 1.0) < 0.02:
+                    return "1.00× (Normal 1:1)", pal.get("good", "#3fb950")
+                if mult <= 0.005:
+                    return "Off (No Tilts)", pal.get("muted", "#96a4b8")
+                if mult >= cap - 0.01:
+                    return f"{cap:.2f}× (Max)", pal.get("warn", "#d29922")
+                if mult < 1.0:
+                    return f"{mult:.2f}× (Softer)", pal.get("warn", "#d29922")
+                return f"{mult:.2f}× (Stronger)", pal.get("warn", "#d29922")
+
+            out_txt, out_col = _badge_style(out_m, 2.0)
+            gk_txt, gk_col = _badge_style(gk_m, 3.0)
+            self.lbl_role_share.setText("Outfield Role Tilt Strength:")
+            self.lbl_gk_role_share.setText("Goalkeeper Role Tilt Strength:")
+            self.lbl_role_share_badge.setText(out_txt)
+            self.lbl_role_share_badge.setStyleSheet(f"color: {out_col}; font-weight: 700;")
+            self.lbl_gk_role_share_badge.setText(gk_txt)
+            self.lbl_gk_role_share_badge.setStyleSheet(f"color: {gk_col}; font-weight: 700;")
+
+            out_tip = format_tooltip_html(
+                "Outfield Role Tilt Strength",
+                "Controls how much individual outfield role tilts (edited in Weights & Roles → 79 Individual Roles) shift a player's rating away from the general Position Group rating.\n\n"
+                "• 0.33 = Normal 1:1 (Recommended): Every role tilt applies at 100% exactly as set — no extra boost or reduction.\n"
+                "• 0.00 = Off (No Role Tilts): Turns off ALL outfield role tilts (both built-in defaults and your custom tilts). Every role in the same position (e.g. Poacher, Target Forward, Deep-Lying Forward) will score identically using only the Position Group weights.\n"
+                "• 0.01–0.32 = Softer: Makes differences between roles subtler than 1:1.\n"
+                "• 0.34–0.66+ = Stronger (up to 2× max): Makes role tilts hit up to twice as hard so role specialists stand out further.\n\n"
+                "Tip: Want a single role to ignore Position Groups and Role Share completely? Open Weights & Roles → 79 Individual Roles, pick that role, and check 'Use ONLY this role's own weights'.",
+                title_color="#60a5fa" if pal.get("key") != "daylight" else "#1d4ed8",
+            )
+            gk_tip = format_tooltip_html(
+                "Goalkeeper Role Tilt Strength",
+                "Controls how much individual Goalkeeper role tilts shift a keeper's rating away from the general Goalkeeper position rating.\n\n"
+                "• 0.20 = Normal 1:1 (Recommended): Every GK role tilt applies at 100% exactly as set — no extra boost or reduction.\n"
+                "• 0.00 = Off (No GK Tilts): Turns off ALL GK role tilts (both built-in defaults and custom), so every GK role scores identically using only the GK Position Group weights.\n"
+                "• 0.01–0.19 = Softer: Makes differences between GK roles subtler.\n"
+                "• 0.21–0.60+ = Stronger (up to 3× max): Makes Sweeper Keeper vs traditional Goalkeeper tilts up to three times stronger.",
+                title_color="#60a5fa" if pal.get("key") != "daylight" else "#1d4ed8",
+            )
+            btn_tip = format_tooltip_html(
+                "Reset Both to Normal 1:1 (100%)",
+                "Snaps Outfield back to 0.33 (1.00×) and Goalkeeper back to 0.20 (1.00×) so all 79 role tilts apply at exact 1:1 strength without extra scaling.",
+            )
+            self.btn_share_1to1.setToolTip(btn_tip)
+        else:
+            self.lbl_role_share.setText("Outfield Role Share:")
+            self.lbl_gk_role_share.setText("GK Role Share:")
+            self.lbl_role_share_badge.setText(f"{int(round(out_v * 100))}% role")
+            self.lbl_role_share_badge.setStyleSheet(f"color: {pal.get('muted', '#96a4b8')}; font-weight: 600;")
+            self.lbl_gk_role_share_badge.setText(f"{int(round(gk_v * 100))}% role")
+            self.lbl_gk_role_share_badge.setStyleSheet(f"color: {pal.get('muted', '#96a4b8')}; font-weight: 600;")
+
+            out_tip = format_tooltip_html(
+                "Outfield Role Share (FM26 Classic)",
+                "How much of an outfield player's FM26 Classic rating comes from that role's Key & Preferable attributes vs the overall general attribute rating.\n\n"
+                "• Default 0.33: 33% role-specific Key/Preferable attributes, 67% overall curve.\n"
+                "• 0.00: Ignores role Key/Preferable highlights completely (all outfield roles score identically).\n"
+                "• Higher values make FM's highlighted Key & Preferable attributes dominate the score.",
+            )
+            gk_tip = format_tooltip_html(
+                "GK Role Share (FM26 Classic)",
+                "How much of a Goalkeeper's FM26 Classic rating comes from differences between GK roles' Key & Preferable attributes vs general Goalkeeper weights.\n\n"
+                "• Default 0.20: 20% GK role-specific highlights, 80% base Goalkeeper weights.\n"
+                "• 0.00: All GK roles score identically using only the base Goalkeeper weights.",
+            )
+
+        for w_out in (self.lbl_role_share, self.sl_role_share, self.sp_role_share, self.lbl_role_share_badge):
+            w_out.setToolTip(out_tip)
+        for w_gk in (self.lbl_gk_role_share, self.sl_gk_role_share, self.sp_gk_role_share, self.lbl_gk_role_share_badge):
+            w_gk.setToolTip(gk_tip)
+
+        if self._weight_mode == "role" and hasattr(self, "lbl_weight_hint"):
+            cur_target = self.cb_weight_target.currentData() if hasattr(self, "cb_weight_target") else None
+            if cur_target not in self.custom_role_weights:
+                out_m = max(0.0, min(2.0, out_v / 0.33))
+                gk_m = max(0.0, min(3.0, gk_v / 0.20))
+                self.lbl_weight_hint.setText(
+                    f"Tilt mode (layered onto Position Group · scale Outfield {out_m:.2f}× / GK {gk_m:.2f}×). Check the box above for 100% standalone weights."
+                )
+
     def _on_rating_mode_changed(self) -> None:
         mode = str(self.cb_rating_mode.currentData() or "strict")
         self.lbl_rating_info.setText(RATING_MODE_INFO.get(mode, ""))
-        self.legacy_box.setVisible(mode == "legacy")
+        if mode in RATING_MODE_TOOLTIPS:
+            t_title, t_body = RATING_MODE_TOOLTIPS[mode]
+            t_html = format_tooltip_html(
+                t_title,
+                t_body,
+                title_color="#60a5fa" if self.palette.get("key") != "daylight" else "#1d4ed8",
+            )
+            self.cb_rating_mode.setToolTip(t_html)
+            self.lbl_rating_info.setToolTip(t_html)
+        self._refresh_role_share_ui()
+        if hasattr(self, "cb_weight_target") and self.cb_weight_target.count() > 0:
+            if mode == "positional_blank" and self._weight_mode != "pos":
+                self._switch_weight_mode("pos")
+            elif mode == "role_blank" and self._weight_mode != "role":
+                self._switch_weight_mode("role")
+            else:
+                cur_target = self.cb_weight_target.currentData()
+                self._populate_weight_targets()
+                if cur_target is not None:
+                    for i in range(self.cb_weight_target.count()):
+                        if self.cb_weight_target.itemData(i) == cur_target:
+                            self.cb_weight_target.setCurrentIndex(i)
+                            break
+                self._render_weight_rows()
         self._update_status_pill()
 
     def _on_dev_mode_changed(self) -> None:
@@ -1792,6 +2568,7 @@ class SettingsDialog(QDialog):
             "custom_weights": normalize_custom_weights(self.custom_weights),
             "custom_curves": normalize_custom_curves(self.custom_curves),
             "custom_role_mods": normalize_custom_role_mods(self.custom_role_mods),
+            "custom_role_weights": normalize_custom_role_weights(self.custom_role_weights),
         }
         dev_out = {
             "dev_mode": dmode,
@@ -1842,13 +2619,23 @@ class SettingsDialog(QDialog):
         parts: list[str] = []
         w_cnt = sum(len(v) for v in self.custom_weights.values())
         r_cnt = sum(len(v) for v in self.custom_role_mods.values())
+        rw_cnt = len(self.custom_role_weights)
         c_cnt = sum(len(v) for v in self.custom_curves.values())
         if w_cnt:
             parts.append(f"{w_cnt} position weight{'s' if w_cnt != 1 else ''}")
         if r_cnt:
             parts.append(f"{r_cnt} role tilt{'s' if r_cnt != 1 else ''}")
+        if rw_cnt:
+            parts.append(f"{rw_cnt} role-only profile{'s' if rw_cnt != 1 else ''}")
         if c_cnt:
             parts.append(f"{c_cnt} curve{'s' if c_cnt != 1 else ''}")
+        if mode == "empirical":
+            out_v = float(self.sp_role_share.value())
+            gk_v = float(self.sp_gk_role_share.value())
+            if abs(out_v - 0.33) > 0.004 or abs(gk_v - 0.20) > 0.004:
+                out_m = max(0.0, min(2.0, out_v / 0.33))
+                gk_m = max(0.0, min(3.0, gk_v / 0.20))
+                parts.append(f"tilt scale {out_m:.2f}×/{gk_m:.2f}×")
         if not self.chk_hidden_hg.isChecked():
             parts.append("hidden excluded")
         if self.cb_dev_mode.currentData() != "empirical":
@@ -1856,6 +2643,12 @@ class SettingsDialog(QDialog):
         if parts:
             self.status_pill.setObjectName("PillWarn")
             self.status_pill.setText(f"{model_name} · Customized: {', '.join(parts)}")
+        elif mode == "positional_blank":
+            self.status_pill.setObjectName("PillOk")
+            self.status_pill.setText("Positional Blank — all 10 positions start at 0 (set weights in Weights & Roles)")
+        elif mode == "role_blank":
+            self.status_pill.setObjectName("PillOk")
+            self.status_pill.setText("Role-Only Blank — all 79 roles start at 0 (set weights in Weights & Roles)")
         else:
             self.status_pill.setObjectName("PillOk")
             self.status_pill.setText(f"Using default {model_name} — no custom changes made")
@@ -1930,6 +2723,7 @@ class SettingsDialog(QDialog):
         self.custom_weights = copy.deepcopy(self.dwrs_cfg.get("custom_weights") or {})
         self.custom_curves = copy.deepcopy(self.dwrs_cfg.get("custom_curves") or {})
         self.custom_role_mods = copy.deepcopy(self.dwrs_cfg.get("custom_role_mods") or {})
+        self.custom_role_weights = copy.deepcopy(self.dwrs_cfg.get("custom_role_weights") or {})
         self._weighing_presets = list(res.get("weighings", {}).get("presets", []))
         self._load_all_controls()
         self._update_status_pill()
@@ -1969,6 +2763,7 @@ class SettingsDialog(QDialog):
         self.custom_weights = {}
         self.custom_curves = {}
         self.custom_role_mods = {}
+        self.custom_role_weights = {}
         self._load_all_controls()
         self._update_status_pill()
 

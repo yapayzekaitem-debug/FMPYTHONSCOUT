@@ -47,6 +47,7 @@ from dwrs import (
     decode_pos_mask,
     normalize_custom_curves,
     normalize_custom_role_mods,
+    normalize_custom_role_weights,
     normalize_custom_weights,
 )
 from exporter_io import ExportedFilter, load_export, merge_exports, parse_export_text, player_export_id
@@ -87,6 +88,7 @@ FORMULA_DEFAULTS = {
         "custom_weights": {},
         "custom_curves": {},
         "custom_role_mods": {},
+        "custom_role_weights": {},
     },
     "development": {
         "dev_mode": "empirical",
@@ -471,23 +473,71 @@ _SAVE_DB_INSERT_COLS = (
 _SAVE_DB_INSERT_PH = ",".join("?" for _ in _SAVE_DB_INSERT_COLS.split(","))
 
 
-def _trim_working_set() -> None:
-    """Compact process heap and release freed pages back to the OS on Windows."""
-    _gc.collect()
+_WIN_TRIM_INIT = False
+_WIN_GET_HEAPS: Any = None
+_WIN_HEAP_COMPACT: Any = None
+_WIN_EMPTY_WS: Any = None
+_WIN_SET_WS: Any = None
+_WIN_GET_PROC: Any = None
+_WIN_NEG1: int = 0
+_WIN_HEAP_BUF: Any = None
+
+
+def _init_win_trim() -> None:
+    global _WIN_TRIM_INIT, _WIN_GET_HEAPS, _WIN_HEAP_COMPACT
+    global _WIN_EMPTY_WS, _WIN_SET_WS, _WIN_GET_PROC, _WIN_NEG1, _WIN_HEAP_BUF
+    if _WIN_TRIM_INIT:
+        return
+    _WIN_TRIM_INIT = True
     if os.name != "nt":
         return
     try:
         import ctypes
         from ctypes import wintypes
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.GetProcessHeap.restype = wintypes.HANDLE
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.GetProcessHeaps.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        k32.GetProcessHeaps.restype = wintypes.DWORD
         k32.HeapCompact.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         k32.HeapCompact.restype = ctypes.c_size_t
-        k32.HeapCompact(k32.GetProcessHeap(), 0)
-        k32.GetCurrentProcess.restype = wintypes.HANDLE
         k32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
-        neg1 = ctypes.c_size_t(-1).value
-        k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), neg1, neg1)
+        k32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+        empty_ws = getattr(k32, "K32EmptyWorkingSet", None)
+        if empty_ws is not None:
+            empty_ws.argtypes = [wintypes.HANDLE]
+            empty_ws.restype = wintypes.BOOL
+        _WIN_GET_PROC = k32.GetCurrentProcess
+        _WIN_GET_HEAPS = k32.GetProcessHeaps
+        _WIN_HEAP_COMPACT = k32.HeapCompact
+        _WIN_EMPTY_WS = empty_ws
+        _WIN_SET_WS = k32.SetProcessWorkingSetSize
+        _WIN_NEG1 = ctypes.c_size_t(-1).value
+        _WIN_HEAP_BUF = (wintypes.HANDLE * 64)()
+    except Exception:
+        pass
+
+
+def _trim_working_set() -> None:
+    """Compact all process heaps and flush pageable working-set pages cleanly on Windows."""
+    _gc.collect()
+    _gc.collect()
+    if os.name != "nt":
+        return
+    _init_win_trim()
+    if _WIN_GET_PROC is None:
+        return
+    try:
+        if _WIN_GET_HEAPS is not None and _WIN_HEAP_COMPACT is not None and _WIN_HEAP_BUF is not None:
+            n = int(_WIN_GET_HEAPS(len(_WIN_HEAP_BUF), _WIN_HEAP_BUF))
+            for i in range(min(n, len(_WIN_HEAP_BUF))):
+                h = _WIN_HEAP_BUF[i]
+                if h:
+                    _WIN_HEAP_COMPACT(h, 0)
+        proc = _WIN_GET_PROC()
+        if _WIN_EMPTY_WS is not None and _WIN_EMPTY_WS(proc):
+            return
+        if _WIN_SET_WS is not None:
+            _WIN_SET_WS(proc, _WIN_NEG1, _WIN_NEG1)
     except Exception:
         pass
 
@@ -1614,8 +1664,13 @@ class AnalyzerState:
         """Drop transient slab buffers and return freed pages to the OS after parallel workers go idle."""
         self.trim_memory(drop_role_cache=False)
 
-    def trim_memory(self, *, drop_role_cache: bool = False) -> None:
-        """Release transient query slab / caches and return freed OS pages cleanly."""
+    def trim_memory(self, *, drop_role_cache: bool = False, release_workers: bool = False) -> None:
+        """Release transient query slab / caches / idle workers and return freed OS pages cleanly."""
+        if release_workers and self._parallel is not None:
+            try:
+                self._parallel.release_if_idle()
+            except Exception:
+                pass
         if self._lock.acquire(blocking=False):
             try:
                 self._slab = None
@@ -1725,6 +1780,8 @@ class AnalyzerState:
                         sec_src["custom_curves"] = normalize_custom_curves(sec_src["custom_curves"])
                     if "custom_role_mods" in sec_src:
                         sec_src["custom_role_mods"] = normalize_custom_role_mods(sec_src["custom_role_mods"])
+                    if "custom_role_weights" in sec_src:
+                        sec_src["custom_role_weights"] = normalize_custom_role_weights(sec_src["custom_role_weights"])
                 target.update(sec_src)
         if config.get("privacy", {}).get("exclude_hidden_from_ratings"):
             if isinstance(config.get("dwrs"), dict):
@@ -1769,6 +1826,7 @@ class AnalyzerState:
             custom_weights=dwrs_cfg.get("custom_weights"),
             custom_curves=dwrs_cfg.get("custom_curves"),
             custom_role_mods=dwrs_cfg.get("custom_role_mods"),
+            custom_role_weights=dwrs_cfg.get("custom_role_weights"),
         )
 
     def load_save(self, path: Path, *, include_stats: bool = True, _cancel_inflight: bool = True) -> None:
@@ -2301,9 +2359,11 @@ class AnalyzerState:
                 cw = dwrs_d.get("custom_weights", {}) if isinstance(dwrs_d, dict) else {}
                 cc = dwrs_d.get("custom_curves", {}) if isinstance(dwrs_d, dict) else {}
                 cm = dwrs_d.get("custom_role_mods", {}) if isinstance(dwrs_d, dict) else {}
+                crw = dwrs_d.get("custom_role_weights", {}) if isinstance(dwrs_d, dict) else {}
                 w_cnt = sum(len(v) for v in cw.values() if isinstance(v, dict)) if isinstance(cw, dict) else 0
                 c_cnt = sum(len(v) for v in cc.values() if isinstance(v, dict)) if isinstance(cc, dict) else 0
                 m_cnt = sum(len(v) for v in cm.values() if isinstance(v, dict)) if isinstance(cm, dict) else 0
+                rw_cnt = len(crw) if isinstance(crw, dict) else 0
                 out.append({
                     "name": f.stem,
                     "filename": f.name,
@@ -2315,6 +2375,7 @@ class AnalyzerState:
                     "custom_weights_count": w_cnt,
                     "custom_curves_count": c_cnt,
                     "custom_role_mods_count": m_cnt,
+                    "custom_role_weights_count": rw_cnt,
                 })
             except Exception:
                 continue
@@ -2346,6 +2407,7 @@ class AnalyzerState:
                 dwrs_out["custom_weights"] = normalize_custom_weights(dwrs_out.get("custom_weights"))
                 dwrs_out["custom_curves"] = normalize_custom_curves(dwrs_out.get("custom_curves"))
                 dwrs_out["custom_role_mods"] = normalize_custom_role_mods(dwrs_out.get("custom_role_mods"))
+                dwrs_out["custom_role_weights"] = normalize_custom_role_weights(dwrs_out.get("custom_role_weights"))
             if isinstance(src.get("development"), dict):
                 dev_out.update(src["development"])
             bundle = {
@@ -2397,6 +2459,7 @@ class AnalyzerState:
                 dwrs_clean["custom_weights"] = normalize_custom_weights(dwrs_clean.get("custom_weights"))
                 dwrs_clean["custom_curves"] = normalize_custom_curves(dwrs_clean.get("custom_curves"))
                 dwrs_clean["custom_role_mods"] = normalize_custom_role_mods(dwrs_clean.get("custom_role_mods"))
+                dwrs_clean["custom_role_weights"] = normalize_custom_role_weights(dwrs_clean.get("custom_role_weights"))
                 update_payload["dwrs"] = dwrs_clean
             if isinstance(data.get("development"), dict):
                 update_payload["development"] = {**FORMULA_DEFAULTS["development"], **data["development"]}
@@ -3114,7 +3177,8 @@ class AnalyzerState:
         custom = self.config["dwrs"].get("custom_weights") or {}
         curves = self.config["dwrs"].get("custom_curves") or {}
         rmods = self.config["dwrs"].get("custom_role_mods") or {}
-        if str(self.config["dwrs"].get("rating_mode", "strict")) == "strict":
+        rmode = str(self.config["dwrs"].get("rating_mode", "strict"))
+        if rmode in ("strict", "positional_blank"):
             return self.engine
         eng = self._strict_engines.get(inc_hg)
         if eng is None:
@@ -3131,6 +3195,8 @@ class AnalyzerState:
         return eng
 
     def _strict_scores_for_vec(self, vec: tuple[int, ...]) -> dict[str, float]:
+        if str(self.config["dwrs"].get("rating_mode", "strict")) == "role_blank":
+            return {}
         eng = self._strict_engine()
         out: dict[str, float] = {}
         for role_id, pos_label in _STRICT_CANONICAL_ROLES:

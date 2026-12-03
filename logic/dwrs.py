@@ -217,7 +217,7 @@ def decode_pos_mask(mask: int) -> str:
 
 ROLE_KEY_RATIO = 1.5
 MINIMUM_COVERAGE = 0.7
-VALID_RATING_MODES = ("empirical", "strict", "legacy")
+VALID_RATING_MODES = ("empirical", "strict", "legacy", "positional_blank", "role_blank")
 STRICT_DROP_OUTFIELD: frozenset[str] = frozenset(
     {"Determination", "Decisions", "Composure", "Heading", "Important Matches"}
 )
@@ -289,7 +289,7 @@ def normalize_custom_weights(raw: Any) -> dict[str, dict[str, float]]:
                 num = float(val)
             except (TypeError, ValueError):
                 continue
-            if num == num and 0.0 <= num <= 500.0:  # finite and bounded
+            if num == num and -500.0 <= num <= 500.0:  # finite and bounded (negative = penalize high attribute)
                 cleaned[attr] = round(num, 4)
         if cleaned:
             out[gk] = cleaned
@@ -351,6 +351,30 @@ def normalize_custom_role_mods(raw: Any) -> dict[str, dict[str, float]]:
                 cleaned[attr] = round(num, 4)
         if cleaned:
             out[role_id.strip()] = cleaned
+    return out
+
+
+def normalize_custom_role_weights(raw: Any) -> dict[str, dict[str, float]]:
+    """Sanitize optional standalone per-role direct weights (-500..+500) that bypass Position Groups & Role Share."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    for role_id, attr_map in raw.items():
+        rid = str(role_id).strip() if isinstance(role_id, str) else ""
+        if not rid or not isinstance(attr_map, dict):
+            continue
+        cleaned: dict[str, float] = {}
+        for attr, val in attr_map.items():
+            if not isinstance(attr, str) or isinstance(val, bool):
+                continue
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                continue
+            if num == num and -500.0 <= num <= 500.0 and abs(num) >= 1e-6:
+                cleaned[attr] = round(num, 4)
+        # Preserve empty dict {} when a role is explicitly enabled in standalone mode (e.g. after Set All to 0)
+        out[rid] = cleaned
     return out
 
 
@@ -458,6 +482,7 @@ class DwrsEngine:
         custom_weights: dict[str, dict[str, float]] | None = None,
         custom_curves: dict[str, dict[str, list[float]]] | None = None,
         custom_role_mods: dict[str, dict[str, float]] | None = None,
+        custom_role_weights: dict[str, dict[str, float]] | None = None,
     ) -> None:
         self.rating_mode = normalize_rating_mode(rating_mode)
         self.role_share = float(role_share)
@@ -469,6 +494,7 @@ class DwrsEngine:
         self.custom_weights: dict[str, dict[str, float]] = normalize_custom_weights(custom_weights)
         self.custom_curves: dict[str, dict[str, list[float]]] = normalize_custom_curves(custom_curves)
         self.custom_role_mods: dict[str, dict[str, float]] = normalize_custom_role_mods(custom_role_mods)
+        self.custom_role_weights: dict[str, dict[str, float]] = normalize_custom_role_weights(custom_role_weights)
 
         with open(definitions_path, encoding="utf-8") as f:
             defs = json.load(f)
@@ -493,7 +519,7 @@ class DwrsEngine:
 
     @cached_property
     def base_curves(self) -> dict[str, RatingCurve]:
-        if self.rating_mode in ("empirical", "strict"):
+        if self.rating_mode in ("empirical", "strict", "positional_blank", "role_blank"):
             emp = self._empirical_data
             st_weights = emp["strata"]["ST"]
             raw_curves = emp["outfield_curves"]
@@ -530,7 +556,7 @@ class DwrsEngine:
 
     @cached_property
     def plans(self) -> dict[str, RolePlan]:
-        if self.rating_mode in ("empirical", "strict"):
+        if self.rating_mode in ("empirical", "strict", "positional_blank", "role_blank"):
             return self._compile_empirical()
         return self._compile_legacy()
 
@@ -550,10 +576,12 @@ class DwrsEngine:
         role_specs: dict[str, dict[str, Any]] = emp["roles"]
         linear_shape = tuple(i / 19.0 for i in range(20))
         strict = self.rating_mode == "strict"
+        pos_blank = self.rating_mode == "positional_blank"
+        role_blank = self.rating_mode == "role_blank"
 
-        # Strict mode zeros all within-stratum role-to-role guesses; Empirical scales by role_share.
-        out_mult = 0.0 if strict else max(0.0, min(2.0, self.role_share / 0.33))
-        gk_mult = 0.0 if strict else max(0.0, min(3.0, self.gk_role_share / 0.20))
+        # Strict / blank modes disable empirical role-tilt guesses; Empirical scales by role_share.
+        out_mult = 0.0 if (strict or pos_blank or role_blank) else max(0.0, min(2.0, self.role_share / 0.33))
+        gk_mult = 0.0 if (strict or pos_blank or role_blank) else max(0.0, min(3.0, self.gk_role_share / 0.20))
 
         compiled: dict[str, RolePlan] = {}
         for role in self.valid_roles:
@@ -572,27 +600,49 @@ class DwrsEngine:
             ref_floor = 40.0 if is_gk else 35.0
             curves = gk_curves if is_gk else out_curves
 
-            weights = dict(base_map)
-            if strict and not is_gk:
-                for drop in STRICT_DROP_OUTFIELD:
-                    weights.pop(drop, None)
-                for drop in STRICT_STRATUM_DROPS.get(spec["stratum"], ()):
-                    weights.pop(drop, None)
-            group_key = STRATUM_TO_GROUP.get(spec["stratum"], spec["stratum"])
-            custom_overrides = self.custom_weights.get(group_key)
-            if custom_overrides:
-                for c_attr, c_val in custom_overrides.items():
-                    if c_val <= 0.0:
-                        weights.pop(c_attr, None)
-                    else:
-                        weights[c_attr] = c_val
-            if share_mult > 0.0:
-                for attr, mod in mods.items():
-                    if attr in HIDDEN_EMPIRICAL_ATTRS and not self.include_hidden_hg:
-                        continue
-                    cur = weights.get(attr, 0.0)
-                    delta = float(mod) * max(cur, ref_floor) * share_mult
-                    weights[attr] = max(0.0, cur + delta)
+            if role_blank:
+                # Role-Only Blank: every role starts at 0 and uses 100% ONLY its own custom_role_weights.
+                rw_map = self.custom_role_weights.get(role) or {}
+                weights = {k: v for k, v in rw_map.items() if abs(v) >= 1e-6}
+                custom_overrides = weights
+            elif pos_blank:
+                # Positional Blank: every position group starts at 0 and uses 100% ONLY its own custom_weights.
+                group_key = STRATUM_TO_GROUP.get(spec["stratum"], spec["stratum"])
+                pw_map = self.custom_weights.get(group_key) or {}
+                weights = {k: v for k, v in pw_map.items() if abs(v) >= 1e-6}
+                custom_overrides = weights
+            elif (standalone_weights := self.custom_role_weights.get(role)) is not None:
+                # Standalone role-only weights: uses ONLY this role's direct custom weights (1:1),
+                # ignoring Position Group base weights, built-in role tilts, and Outfield/GK Role Share.
+                weights = {k: v for k, v in standalone_weights.items() if abs(v) >= 1e-6}
+                custom_overrides = weights
+            else:
+                weights = dict(base_map)
+                if strict and not is_gk:
+                    for drop in STRICT_DROP_OUTFIELD:
+                        weights.pop(drop, None)
+                    for drop in STRICT_STRATUM_DROPS.get(spec["stratum"], ()):
+                        weights.pop(drop, None)
+                group_key = STRATUM_TO_GROUP.get(spec["stratum"], spec["stratum"])
+                custom_overrides = self.custom_weights.get(group_key)
+                if custom_overrides:
+                    for c_attr, c_val in custom_overrides.items():
+                        if abs(c_val) < 1e-6:
+                            weights.pop(c_attr, None)
+                        else:
+                            weights[c_attr] = c_val
+                if share_mult > 0.0:
+                    for attr, mod in mods.items():
+                        if attr in HIDDEN_EMPIRICAL_ATTRS and not self.include_hidden_hg and not (custom_overrides and attr in custom_overrides):
+                            continue
+                        cur = weights.get(attr, 0.0)
+                        is_custom = bool(
+                            (role_mod_overrides and attr in role_mod_overrides)
+                            or (custom_overrides and attr in custom_overrides)
+                        )
+                        delta = float(mod) * max(abs(cur), ref_floor) * share_mult
+                        nxt = cur + delta
+                        weights[attr] = nxt if is_custom else max(0.0, nxt)
 
             attr_map: dict[str, tuple[float, list[float]]] = {}
             prof_item: tuple[float, tuple[float, ...]] | None = None
@@ -602,34 +652,35 @@ class DwrsEngine:
             denom = 0.0
 
             for attr, w in weights.items():
-                if w <= 0.0:
+                if abs(w) < 1e-6:
                     continue
                 if attr in HIDDEN_EMPIRICAL_ATTRS and not self.include_hidden_hg and not (custom_overrides and attr in custom_overrides):
                     continue
                 shape = curves.get(attr, linear_shape)
+                aw = abs(w)
                 if attr == "PacAccSynergy":
                     pac_shape = out_curves["Pace"]
                     acc_shape = out_curves["Acceleration"]
                     pac_acc_synergy = (w, (0.0,) + pac_shape, (0.0,) + acc_shape)
-                    denom += w
+                    denom += aw
                     continue
-                table = (0.0,) + tuple(max(0.0, min(w, w * shape[x])) for x in range(20))
+                contribs = [aw * shape[x] for x in range(20)] if w > 0.0 else [aw * (1.0 - shape[x]) for x in range(20)]
+                table = (0.0,) + tuple(max(0.0, min(aw, c)) for c in contribs)
                 if attr == "Professionalism":
-                    prof_item = (w, table)
-                    denom += w
+                    prof_item = (aw, table)
+                    denom += aw
                     continue
                 if attr == "Sportsmanship":
-                    sport_item = (w, table)
-                    denom += w
+                    sport_item = (aw, table)
+                    denom += aw
                     continue
                 if attr == "Weak Foot":
-                    weak_foot_item = (w, table)
-                    denom += w
+                    weak_foot_item = (aw, table)
+                    denom += aw
                     continue
                 if attr in ATTR_INDEX:
-                    contribs = [w * shape[x] for x in range(20)]
-                    attr_map[attr] = (w, contribs)
-                    denom += w
+                    attr_map[attr] = (aw, contribs)
+                    denom += aw
 
             plan_attrs = tuple(
                 AttributePlan(attr=a, weight=w, contributions=tuple(c))
@@ -773,22 +824,26 @@ class DwrsEngine:
         emp = self._empirical_data
         strata = emp["strata"]
         strict = self.rating_mode == "strict"
+        pos_blank = self.rating_mode == "positional_blank"
         groups_out: list[dict[str, Any]] = []
         for group_id, label, stratum_key, is_gk in CANONICAL_POSITION_GROUPS:
-            base = dict(strata[stratum_key])
-            if strict and not is_gk:
-                for drop in STRICT_DROP_OUTFIELD:
-                    base.pop(drop, None)
-                for drop in STRICT_STRATUM_DROPS.get(stratum_key, ()):
-                    base.pop(drop, None)
-            if not self.include_hidden_hg:
-                for h in HIDDEN_EMPIRICAL_ATTRS:
-                    base.pop(h, None)
-            defaults = {k: round(float(v), 4) for k, v in base.items() if float(v) > 0.0}
+            if pos_blank:
+                defaults = {}
+            else:
+                base = dict(strata[stratum_key])
+                if strict and not is_gk:
+                    for drop in STRICT_DROP_OUTFIELD:
+                        base.pop(drop, None)
+                    for drop in STRICT_STRATUM_DROPS.get(stratum_key, ()):
+                        base.pop(drop, None)
+                if not self.include_hidden_hg:
+                    for h in HIDDEN_EMPIRICAL_ATTRS:
+                        base.pop(h, None)
+                defaults = {k: round(float(v), 4) for k, v in base.items() if abs(float(v)) >= 1e-6}
             effective = dict(defaults)
             overrides = self.custom_weights.get(group_id, {})
             for k, v in overrides.items():
-                if v <= 0.0:
+                if abs(v) < 1e-6:
                     effective.pop(k, None)
                 else:
                     effective[k] = round(float(v), 4)
@@ -833,23 +888,38 @@ class DwrsEngine:
         return result
 
     def role_mods_metadata(self) -> dict[str, Any]:
-        """Return default and effective per-role attribute tilt modifiers ordered by canonical position."""
+        """Return default and effective per-role attribute tilt modifiers and standalone weights ordered by canonical position."""
         emp = self._empirical_data
+        strata = emp.get("strata", {})
         role_specs: dict[str, dict[str, Any]] = emp.get("roles", {})
         pos_order = {gid: idx for idx, (gid, _lbl, _sk, _gk) in enumerate(CANONICAL_POSITION_GROUPS)}
+        role_blank = self.rating_mode == "role_blank"
         roles_out: list[dict[str, Any]] = []
         for role in self.valid_roles:
             is_gk = role in self.gk_roles
             spec = role_specs.get(role, {})
-            defaults = {k: round(float(v), 4) for k, v in spec.get("mods", {}).items() if abs(float(v)) >= 1e-6}
-            overrides = self.custom_role_mods.get(role, {})
+            defaults = {} if role_blank else {k: round(float(v), 4) for k, v in spec.get("mods", {}).items() if abs(float(v)) >= 1e-6}
+            overrides = {} if role_blank else self.custom_role_mods.get(role, {})
             effective = dict(defaults)
             for k, v in overrides.items():
                 if abs(v) < 1e-6:
                     effective.pop(k, None)
                 else:
                     effective[k] = round(float(v), 4)
-            stratum_grp = STRATUM_TO_GROUP.get(str(spec.get("stratum", "")), str(spec.get("stratum", "")))
+            stratum_key = str(spec.get("stratum", ""))
+            stratum_grp = STRATUM_TO_GROUP.get(stratum_key, stratum_key)
+            # Compute starting direct weights (stratum base + 1:1 default tilts) for pre-filling standalone mode
+            if role_blank:
+                base_w: dict[str, float] = {}
+            else:
+                base_w = {k: round(float(v), 1) for k, v in strata.get(stratum_key, {}).items() if abs(float(v)) >= 1e-6}
+                ref_floor = 40.0 if is_gk else 35.0
+                for attr, mod in defaults.items():
+                    cur = base_w.get(attr, 0.0)
+                    nxt = max(0.0, cur + float(mod) * max(abs(cur), ref_floor))
+                    if nxt >= 1e-6:
+                        base_w[attr] = round(nxt, 1)
+            is_standalone = role_blank or (role in self.custom_role_weights)
             roles_out.append({
                 "id": role,
                 "name": self.role_display.get(role, role),
@@ -859,6 +929,9 @@ class DwrsEngine:
                 "defaults": defaults,
                 "effective": effective,
                 "overrides": dict(overrides),
+                "base_weights": base_w,
+                "standalone": is_standalone,
+                "standalone_weights": dict(self.custom_role_weights.get(role, {})),
             })
         roles_out.sort(key=lambda r: (pos_order.get(r["stratum"], 99), 0 if r["phase"] == "ip" else 1, r["name"].lower(), r["id"]))
         return {
@@ -996,8 +1069,13 @@ class DwrsEngine:
             va = vec[_IDX_ACC]
             if vp and va:
                 w_syn, pac_s, acc_s = plan.pac_acc_synergy
-                absolute += w_syn * pac_s[vp] * acc_s[va]
-                known += w_syn
+                if w_syn >= 0.0:
+                    absolute += w_syn * pac_s[vp] * acc_s[va]
+                    known += w_syn
+                else:
+                    aw_syn = -w_syn
+                    absolute += aw_syn * (1.0 - pac_s[vp] * acc_s[va])
+                    known += aw_syn
         if known <= 0.0 or known < plan.min_coverage:
             return None
         val = (absolute / known) * 100.0
@@ -1158,8 +1236,13 @@ class DwrsEngine:
             mp, ok_p = self._range_mean(attr_values.get("Pace", 0), pac_s)
             ma, ok_a = self._range_mean(attr_values.get("Acceleration", 0), acc_s)
             if ok_p and ok_a:
-                absolute += w_syn * mp * ma
-                known += w_syn
+                if w_syn >= 0.0:
+                    absolute += w_syn * mp * ma
+                    known += w_syn
+                else:
+                    aw_syn = -w_syn
+                    absolute += aw_syn * (1.0 - mp * ma)
+                    known += aw_syn
 
         if plan.prof_item is not None:
             m, ok = self._range_mean(attr_values.get("Professionalism", 0), plan.prof_item[1])

@@ -744,6 +744,88 @@ class TestSetupWizard(unittest.TestCase):
         self.assertIn('id="rowActionHint"', html)
         self.assertIn("onPlayerRowContext", js)
 
+    def test_negative_positional_weights_all_zero_and_dense_sparse_parity(self):
+        from dwrs import ATTR_INDEX, ATTR_VEC_LEN, DwrsEngine, normalize_custom_weights
+
+        # 1) Normalization preserves negative values (-500..+500) and explicit 0.0, rejects out-of-range
+        norm = normalize_custom_weights({"ST": {"Aggression": -25.0, "Pace": 0.0, "Finishing": 40.0, "Flair": -600.0}})
+        self.assertEqual(norm["ST"], {"Aggression": -25.0, "Pace": 0.0, "Finishing": 40.0})
+
+        data_dir = Path(ui.__file__).resolve().parent / "data"
+        base_eng = DwrsEngine(
+            data_dir / "definitions_fm27.json",
+            data_dir / "harvestgreen-comparison.json",
+            rating_mode="strict",
+        )
+        st_defaults = next(g["defaults"] for g in base_eng.position_weights_metadata()["groups"] if g["id"] == "ST")
+
+        # 2) Zeroing every ST weight returns None cleanly (no division by zero)
+        all_zero_st = {k: 0.0 for k in st_defaults}
+        eng_zero = DwrsEngine(
+            data_dir / "definitions_fm27.json",
+            data_dir / "harvestgreen-comparison.json",
+            rating_mode="strict",
+            custom_weights={"ST": all_zero_st},
+        )
+        full_vec = tuple([12] * ATTR_VEC_LEN)
+        self.assertIsNone(eng_zero.evaluate_vec(full_vec, "CFD-IP"))
+        self.assertIsNone(eng_zero.evaluate_dict({a: 12 for a in ATTR_INDEX}, "CFD-IP"))
+
+        # 3) Pure negative positional weight: Aggression = -50 => Aggression=1 scores 100, Aggression=20 scores 0
+        only_neg_st = {**all_zero_st, "Aggression": -50.0}
+        eng_neg = DwrsEngine(
+            data_dir / "definitions_fm27.json",
+            data_dir / "harvestgreen-comparison.json",
+            rating_mode="strict",
+            custom_weights={"ST": only_neg_st},
+        )
+        st_meta = next(g for g in eng_neg.position_weights_metadata()["groups"] if g["id"] == "ST")
+        self.assertEqual(st_meta["effective"], {"Aggression": -50.0})
+
+        def make_vec(overrides: dict[str, int], default_v: int = 10) -> tuple[int, ...]:
+            arr = [default_v] * ATTR_VEC_LEN
+            for k, v in overrides.items():
+                arr[ATTR_INDEX[k]] = v
+            return tuple(arr)
+
+        calm_d = {a: 10 for a in ATTR_INDEX}
+        calm_d["Aggression"] = 1
+        hot_d = {a: 10 for a in ATTR_INDEX}
+        hot_d["Aggression"] = 20
+
+        s_calm_d = eng_neg.evaluate_dict(calm_d, "CFD-IP")
+        s_hot_d = eng_neg.evaluate_dict(hot_d, "CFD-IP")
+        s_calm_v = eng_neg.evaluate_vec(make_vec({"Aggression": 1}), "CFD-IP")
+        s_hot_v = eng_neg.evaluate_vec(make_vec({"Aggression": 20}), "CFD-IP")
+        # Sparse vector (with 0s in unrelated attributes) must match dense vector and dict identically
+        s_calm_sp = eng_neg.evaluate_vec(make_vec({"Aggression": 1}, default_v=0), "CFD-IP")
+        self.assertAlmostEqual(s_calm_d, 100.0, places=3)
+        self.assertAlmostEqual(s_hot_d, 0.0, places=3)
+        self.assertAlmostEqual(s_calm_v, s_calm_d, places=3)
+        self.assertAlmostEqual(s_hot_v, s_hot_d, places=3)
+        self.assertAlmostEqual(s_calm_sp, s_calm_d, places=3)
+
+        # 4) Mixed positive + negative + negative PacAccSynergy: exact dense/sparse/dict parity & monotonicity
+        mixed_st = {**all_zero_st, "Pace": 50.0, "Aggression": -25.0, "PacAccSynergy": -25.0}
+        eng_mix = DwrsEngine(
+            data_dir / "definitions_fm27.json",
+            data_dir / "harvestgreen-comparison.json",
+            rating_mode="strict",
+            custom_weights={"ST": mixed_st},
+        )
+        p_a = {a: 10 for a in ATTR_INDEX}
+        p_a.update({"Pace": 18, "Acceleration": 10, "Aggression": 4})
+        p_b = dict(p_a, Aggression=19)
+        va_dense = make_vec({"Pace": 18, "Acceleration": 10, "Aggression": 4}, default_v=10)
+        va_sparse = make_vec({"Pace": 18, "Acceleration": 10, "Aggression": 4}, default_v=0)
+        vb_dense = make_vec({"Pace": 18, "Acceleration": 10, "Aggression": 19}, default_v=10)
+        da = eng_mix.evaluate_dict(p_a, "CFD-IP")
+        db = eng_mix.evaluate_dict(p_b, "CFD-IP")
+        self.assertGreater(da, db)
+        self.assertAlmostEqual(eng_mix.evaluate_vec(va_dense, "CFD-IP"), da, places=3)
+        self.assertAlmostEqual(eng_mix.evaluate_vec(va_sparse, "CFD-IP"), da, places=3)
+        self.assertAlmostEqual(eng_mix.evaluate_vec(vb_dense, "CFD-IP"), db, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

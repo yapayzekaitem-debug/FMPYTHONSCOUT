@@ -57,10 +57,14 @@ def compile_plan_offset_eval(spec: tuple[Any, ...]) -> Any:
         terms.append(f"{tname}[b[o+{idx}]]")
     if pac_acc is not None:
         w_syn, pac_idx, acc_idx, pac_s, acc_s = pac_acc
-        ns["wsyn"] = w_syn
         ns["psyn"] = pac_s
         ns["asyn"] = acc_s
-        terms.append(f"wsyn*psyn[b[o+{pac_idx}]]*asyn[b[o+{acc_idx}]]")
+        if w_syn >= 0.0:
+            ns["wsyn"] = w_syn
+            terms.append(f"wsyn*psyn[b[o+{pac_idx}]]*asyn[b[o+{acc_idx}]]")
+        else:
+            ns["wsyn"] = -w_syn
+            terms.append(f"wsyn*(1.0 - psyn[b[o+{pac_idx}]]*asyn[b[o+{acc_idx}]])")
     if prof_item is not None:
         p_idx, _wp, t_p = prof_item
         ns["tp"] = t_p
@@ -92,8 +96,13 @@ def compile_plan_offset_eval(spec: tuple[Any, ...]) -> Any:
         "        vp = b[o + pac_idx]\n"
         "        va = b[o + acc_idx]\n"
         "        if vp and va:\n"
-        "            absolute += w_syn * pac_s[vp] * acc_s[va]\n"
-        "            known += w_syn\n"
+        "            if w_syn >= 0.0:\n"
+        "                absolute += w_syn * pac_s[vp] * acc_s[va]\n"
+        "                known += w_syn\n"
+        "            else:\n"
+        "                aw_syn = -w_syn\n"
+        "                absolute += aw_syn * (1.0 - pac_s[vp] * acc_s[va])\n"
+        "                known += aw_syn\n"
         "    if prof_item is not None:\n"
         "        p_idx, w_p, t_p = prof_item\n"
         "        vp = b[o + p_idx]\n"

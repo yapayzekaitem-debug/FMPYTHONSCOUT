@@ -189,12 +189,72 @@ class QtUiParityTests(unittest.TestCase):
                     self.assertEqual(eff_keys[-3:], ["role:AM-OOP", "role:WM", "role:CFD-IP"])
                     win.target_roles = []
 
-                    # 2. SettingsDialog status pill names chosen rating model accurately
+                    # 2. SettingsDialog status pill, negative pos weights, curve badges, & Set All to 0 controls
                     st = state.status_payload()
                     sdlg = SettingsDialog(state, st, win._palette, win)
                     self.assertEqual(sdlg.status_pill.text(), "Using default FM27 Positional — no custom changes made")
+                    self.assertTrue(sdlg.role_share_box.isHidden())
+                    self.assertTrue(sdlg.legacy_box.isHidden())
                     sdlg._set_combo_data(sdlg.cb_rating_mode, "empirical")
-                    self.assertEqual(sdlg.status_pill.text(), "Using default FM27 Role-Adjusted — no custom changes made")
+                    self.assertEqual(sdlg.status_pill.text(), "Using default FM27 Positional + Role Mix — no custom changes made")
+                    self.assertFalse(sdlg.role_share_box.isHidden())
+                    self.assertTrue(sdlg.legacy_box.isHidden())
+                    self.assertEqual(sdlg.lbl_role_share_badge.text(), "1.00× (Normal 1:1)")
+                    self.assertEqual(sdlg.lbl_gk_role_share_badge.text(), "1.00× (Normal 1:1)")
+                    self.assertIn("Normal 1:1", sdlg.sp_role_share.toolTip())
+                    sdlg.sl_role_share.setValue(0)
+                    self.assertEqual(sdlg.lbl_role_share_badge.text(), "Off (No Tilts)")
+                    sdlg.sl_role_share.setValue(66)
+                    self.assertAlmostEqual(sdlg.sp_role_share.value(), 0.66, places=2)
+                    self.assertEqual(sdlg.lbl_role_share_badge.text(), "2.00× (Max)")
+                    self.assertIn("tilt scale 2.00×", sdlg.status_pill.text())
+                    sdlg._reset_role_shares_1to1()
+                    self.assertAlmostEqual(sdlg.sp_role_share.value(), 0.33, places=2)
+                    self.assertEqual(sdlg.lbl_role_share_badge.text(), "1.00× (Normal 1:1)")
+                    sdlg._set_combo_data(sdlg.cb_rating_mode, "legacy")
+                    self.assertFalse(sdlg.role_share_box.isHidden())
+                    self.assertFalse(sdlg.legacy_box.isHidden())
+                    self.assertEqual(sdlg.lbl_role_share_badge.text(), "33% role")
+                    sdlg._set_combo_data(sdlg.cb_rating_mode, "empirical")
+
+                    # Curves list: live badges for preset, power, single point, Set All to 0, and Reset
+                    from qt_ui.settings_dialog import _ROLE_CHANGE_BADGE
+                    sdlg._apply_curve_preset("steep")
+                    it0 = sdlg.curve_list.currentItem()
+                    self.assertEqual(it0.data(_ROLE_CHANGE_BADGE), "Elite Steep")
+                    self.assertIn("Outfield (1)", sdlg.btn_pool_out.text())
+                    sdlg._on_power_slider(180)
+                    self.assertEqual(it0.data(_ROLE_CHANGE_BADGE), "Pow 1.80")
+                    sdlg._zero_selected_curve()
+                    self.assertEqual(it0.data(_ROLE_CHANGE_BADGE), "All 0")
+                    self.assertTrue(all(sp.value() == 0.0 for sp in sdlg._curve_spins))
+                    sdlg._reset_selected_curve()
+                    self.assertEqual(it0.data(_ROLE_CHANGE_BADGE), "")
+                    self.assertEqual(sdlg.btn_pool_out.text(), "Outfield")
+
+                    # Positional weights: Set All to 0 + negative values (-25.0)
+                    sdlg._switch_weight_mode("pos")
+                    sdlg._zero_current_weight_target()
+                    cur_gid = sdlg.cb_weight_target.currentData()
+                    self.assertIn("All 0", sdlg.cb_weight_target.currentText())
+                    sdlg._set_pos_weight(cur_gid, "Aggression", -25.0, 0.0)
+                    self.assertEqual(sdlg.custom_weights[cur_gid]["Aggression"], -25.0)
+                    self.assertIn("-25", sdlg.cb_weight_target.currentText())
+                    sdlg._reset_current_weight_target()
+                    self.assertNotIn(cur_gid, sdlg.custom_weights)
+
+                    # Role tilts: Set All to 0 + Reset
+                    sdlg._switch_weight_mode("role")
+                    cur_rid = sdlg.cb_weight_target.currentData()
+                    sdlg._zero_current_weight_target()
+                    sdlg._reset_current_weight_target()
+                    self.assertNotIn(cur_rid, sdlg.custom_role_mods)
+
+                    # Dev Age: Set All to 0 + Reset
+                    sdlg._zero_dev_age_curve()
+                    self.assertTrue(all(sp.value() == 0.0 for sp in sdlg._age_spins.values()))
+                    sdlg._reset_dev_age_curve()
+                    self.assertGreater(sdlg._age_spins["18"].value(), 0.5)
                     sdlg.close()
 
                     # 3. SetupWizardDialog Step 2 auto-installs 1-column UID view into FM27 views folder

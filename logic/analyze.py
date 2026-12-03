@@ -110,6 +110,7 @@ def default_universal_config() -> dict[str, Any]:
             "custom_weights": {},
             "custom_curves": {},
             "custom_role_mods": {},
+            "custom_role_weights": {},
         },
         "development": {
             "dev_mode": "empirical",

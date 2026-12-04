@@ -18,7 +18,7 @@ LOGIC_DIR = Path(__file__).resolve().parent
 # Primary path inside logic/data/native/ is synced automatically by v1.0.0/v1.0.1+ in-app updaters.
 NATIVE_DIRS: tuple[Path, ...] = (LOGIC_DIR / "data" / "native", LOGIC_DIR / "native")
 
-_EXPECTED_CORE_VERSION = 102
+_EXPECTED_CORE_VERSION = 103
 
 PLAYER_ROW_STRUCT = struct.Struct("<Qq5Ii4I2i11Ii8H19B5x")
 SEASON_STAT_STRUCT = struct.Struct("<6Id")
@@ -154,6 +154,48 @@ def _load_native_core() -> Any | None:
                 ctypes.c_size_t,   # out_cap
             ]
             lib.fm_decode_season_stats.restype = ctypes.c_int64
+
+            lib.fm_import_save_to_sqlite.argtypes = [
+                ctypes.c_char_p,   # db_ptr
+                ctypes.c_size_t,   # db_len
+                ctypes.c_size_t,   # name_pools_end
+                ctypes.c_void_p,   # first_ptr
+                ctypes.c_size_t,   # first_len
+                ctypes.c_void_p,   # surname_ptr
+                ctypes.c_size_t,   # surname_len
+                ctypes.c_void_p,   # common_ptr
+                ctypes.c_size_t,   # common_len
+                ctypes.c_uint32,   # clock_year
+                ctypes.c_uint8,    # clock_month
+                ctypes.c_uint8,    # clock_day
+                ctypes.c_char_p,   # save_layout_ptr
+                ctypes.c_size_t,   # save_layout_len
+                ctypes.c_char_p,   # club_layout_ptr
+                ctypes.c_size_t,   # club_layout_len
+                ctypes.c_char_p,   # season_frames_ptr
+                ctypes.c_size_t,   # season_frames_len
+                ctypes.c_char_p,   # season_layout_ptr
+                ctypes.c_size_t,   # season_layout_len
+                ctypes.c_uint8,    # min_pos_rating
+                ctypes.c_char_p,   # dev_blob_ptr
+                ctypes.c_size_t,   # dev_blob_len
+                ctypes.c_char_p,   # sum_blob_ptr
+                ctypes.c_size_t,   # sum_blob_len
+                ctypes.c_char_p,   # extras_ptr
+                ctypes.c_size_t,   # extras_len
+                ctypes.c_char_p,   # sqlite_path_ptr
+                ctypes.c_size_t,   # sqlite_path_len
+                ctypes.c_char_p,   # sqlite_hint_ptr
+                ctypes.c_size_t,   # sqlite_hint_len
+                ctypes.c_uint32,   # managed_db_id_hint
+                ctypes.c_uint32,   # managed_uid_override
+                ctypes.c_void_p,   # out_managed_uid (*mut i64)
+                ctypes.c_void_p,   # out_managed_nation_id (*mut i64)
+                ctypes.c_void_p,   # out_managed_name_ptr (*mut u8)
+                ctypes.c_size_t,   # out_managed_name_cap
+                ctypes.c_void_p,   # out_managed_name_len (*mut usize)
+            ]
+            lib.fm_import_save_to_sqlite.restype = ctypes.c_int64
             return lib
         except OSError:
             continue
@@ -1094,5 +1136,250 @@ def decode_save_players_rust(
         return bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], count
     finally:
         _LIB.fm_free_save_result(handle)
+
+
+def _pack_record_steps(steps: Sequence[Any]) -> bytes:
+    parts = [_PACK_U16(len(steps))]
+    for s in steps:
+        if getattr(s, "strings", 0):
+            raise ValueError("Unsupported RecordStep.strings != 0 in ClubTableLayout")
+        parts.append(struct.pack("<BHH", int(s.count_bytes), int(s.lead_bytes), int(s.tail_bytes)))
+    return b"".join(parts)
+
+
+def _pack_club_table_layout(tl: Any) -> bytes:
+    parts = [
+        struct.pack(
+            "<HIIBBHHI",
+            int(tl.header_bytes),
+            int(tl.count_range[0]),
+            int(tl.count_range[1]),
+            int(tl.ordinary_variant),
+            int(tl.extended_variant),
+            int(tl.extended_prefix_bytes),
+            int(tl.prefix_bytes),
+            int(tl.max_name_bytes),
+        ),
+        _pack_record_steps(tl.after_names),
+        struct.pack(
+            "<BBBI",
+            int(tl.base_finance_tag),
+            int(tl.full_finance_tag),
+            int(tl.empty_finance_tag),
+            int(tl.base_finance_bytes),
+        ),
+        _pack_record_steps(tl.full_finance),
+        _pack_record_steps(tl.after_finance),
+        _PACK_U32(int(tl.max_entries)),
+    ]
+    return b"".join(parts)
+
+
+def pack_club_layouts_blob(club_layouts: Any, full_save_min_bytes: int) -> bytes:
+    """Serialize fmsave ClubLayouts (records, table, fallback_table, team_lists, statuses) for Rust."""
+    rec = club_layouts.records
+    tl = club_layouts.team_lists
+    st = club_layouts.statuses
+    parts: list[bytes] = [
+        struct.pack("<IHI", 0x464D4342, 1, int(full_save_min_bytes)),  # 'FMCB' v1
+        _pack_bytes_u16(bytes(rec.anchor)),
+        struct.pack(
+            "<10i4I",
+            int(rec.anchor_offset),
+            int(rec.club_index_offset),
+            int(rec.uid_offset),
+            int(rec.uid_copy_offset),
+            int(rec.zero_byte_offset),
+            int(rec.nation_offset),
+            int(rec.fa_nation_offset),
+            int(rec.nation_copy_offset),
+            int(rec.city_offset),
+            int(rec.long_name_offset),
+            int(rec.nation_id_range[0]),
+            int(rec.nation_id_range[1]),
+            int(rec.max_name_bytes),
+            int(rec.stop_gap_bytes),
+        ),
+        _pack_club_table_layout(club_layouts.table),
+    ]
+    if club_layouts.fallback_table is not None:
+        parts.append(b"\x01")
+        parts.append(_pack_club_table_layout(club_layouts.fallback_table))
+    else:
+        parts.append(b"\x00")
+    parts.extend([
+        _pack_bytes_u16(bytes(tl.null_date_triple)),
+        _pack_bytes_u16(bytes(tl.float_anchor)),
+        struct.pack(
+            "<iIiHBHBHiBBIIBB",
+            int(tl.float_anchor_offset),
+            int(tl.minimum_float_anchor_record_offset),
+            int(tl.counts_offset),
+            int(tl.first_entry_bytes),
+            int(tl.first_entry_lead_byte),
+            int(tl.second_entry_bytes),
+            int(tl.second_entry_lead_byte),
+            int(tl.filler_bytes),
+            int(tl.gender_offset_from_team_count),
+            int(tl.team_count_range[0]),
+            int(tl.team_count_range[1]),
+            int(tl.team_id_range[0]),
+            int(tl.team_id_range[1]),
+            int(tl.affiliate_count_range[0]),
+            int(tl.affiliate_count_range[1]),
+        ),
+        struct.pack(
+            "<iIiBBiHHII",
+            int(st.ordinal_offset),
+            int(st.ordinal_limit),
+            int(st.kind_offset),
+            int(st.normal_kind),
+            int(st.stub_kind),
+            int(st.reputation_offset),
+            int(st.reputation_range[0]),
+            int(st.reputation_range[1]),
+            int(st.search_window_bytes),
+            int(st.maximum_leading_misses),
+        ),
+    ])
+    return b"".join(parts)
+
+
+def pack_write_extras_blob(
+    nations: dict[int, tuple[str, str, str]],
+    roles: Sequence[str],
+    squad_labels: dict[int, str],
+    attr_indices: tuple[int, int, int, int],
+    meta_pairs: Sequence[tuple[str, str]],
+) -> bytes:
+    """Serialize nation table, role names, squad labels, attr indices, and meta pairs for Rust SQLite writer."""
+    parts: list[bytes] = [
+        struct.pack("<IBBBBI", 0x464D4558, *attr_indices, len(nations)),  # 'FMEX'
+    ]
+    for nid, (flag, lbl, key) in nations.items():
+        parts.append(_PACK_U32(int(nid)))
+        parts.append(_pack_bytes_u16(flag.encode("utf-8")))
+        parts.append(_pack_bytes_u16(lbl.encode("utf-8")))
+        parts.append(_pack_bytes_u16(key.encode("utf-8")))
+    parts.append(_PACK_U16(len(roles)))
+    for r in roles:
+        parts.append(_pack_bytes_u16(r.encode("utf-8")))
+    parts.append(_PACK_U16(len(squad_labels)))
+    for code, lbl in squad_labels.items():
+        parts.append(_PACK_U16(int(code)))
+        parts.append(_pack_bytes_u16(lbl.encode("utf-8")))
+    parts.append(_PACK_U16(len(meta_pairs)))
+    for k, v in meta_pairs:
+        parts.append(_pack_bytes_u16(k.encode("utf-8")))
+        parts.append(_pack_bytes_u16(v.encode("utf-8")))
+    return b"".join(parts)
+
+
+def _sqlite_lib_hint() -> bytes:
+    """Locate Python's already-loaded SQLite shared library path as a fallback hint for Rust."""
+    if os.name == "nt":
+        for base in (Path(sys.base_prefix), Path(sys.executable).parent):
+            for cand in (base / "DLLs" / "sqlite3.dll", base / "sqlite3.dll"):
+                if cand.is_file():
+                    return str(cand).encode("utf-8")
+    return b""
+
+
+def import_save_direct_rust(
+    game_db: bytes,
+    name_pools: Any,
+    save_layout_blob: bytes,
+    club_layout_blob: bytes,
+    season_frames_blob: bytes,
+    season_layout_blob: bytes,
+    clock: Any,
+    engine: DwrsEngine,
+    dev_cfg: dict[str, Any],
+    min_pos_rating: int,
+    extras_blob: bytes,
+    db_path: Path,
+    *,
+    managed_db_id_hint: int | None = None,
+    managed_uid_override: int | None = None,
+) -> tuple[int, int | None, str, int | None]:
+    """Run concurrent clubs+players+stats decode, DWRS/Dev evaluation, and direct SQLite write in Rust.
+
+    Returns (player_count, managed_club_uid, managed_club_name, managed_nation_id).
+    """
+    if _LIB is None or not hasattr(_LIB, "fm_import_save_to_sqlite"):
+        raise RuntimeError("fm_rust_core v103 direct importer unavailable")
+
+    def _u64_arr(vals: Any) -> tuple[array, int]:
+        a = array("Q", vals)
+        if sys.byteorder != "little":
+            a.byteswap()
+        return a, (a.buffer_info()[0] if len(a) else 0)
+
+    fn_arr, fn_ptr = _u64_arr(name_pools.first_names.entry_offsets)
+    sn_arr, sn_ptr = _u64_arr(name_pools.surnames.entry_offsets)
+    cn_arr, cn_ptr = _u64_arr(name_pools.common_names.entry_offsets)
+
+    from dev import compile_dev_kernel
+    dev_blob = pack_dev_blob(compile_dev_kernel(dev_cfg))
+    sum_blob = pack_summary_blob(engine.summary_dispatch)
+    db_path_b = str(db_path).encode("utf-8")
+    hint_b = _sqlite_lib_hint()
+
+    out_m_uid = ctypes.c_int64(-1)
+    out_m_nat = ctypes.c_int64(-1)
+    out_m_name = ctypes.create_string_buffer(256)
+    out_m_nlen = ctypes.c_size_t(0)
+
+    rc = int(
+        _LIB.fm_import_save_to_sqlite(
+            game_db,
+            len(game_db),
+            int(name_pools.end_offset),
+            fn_ptr,
+            len(fn_arr),
+            sn_ptr,
+            len(sn_arr),
+            cn_ptr,
+            len(cn_arr),
+            int(clock.year),
+            int(clock.month),
+            int(clock.day),
+            save_layout_blob,
+            len(save_layout_blob),
+            club_layout_blob,
+            len(club_layout_blob),
+            season_frames_blob if season_frames_blob else None,
+            len(season_frames_blob),
+            season_layout_blob if season_layout_blob else None,
+            len(season_layout_blob),
+            int(min_pos_rating),
+            dev_blob,
+            len(dev_blob),
+            sum_blob,
+            len(sum_blob),
+            extras_blob,
+            len(extras_blob),
+            db_path_b,
+            len(db_path_b),
+            hint_b if hint_b else None,
+            len(hint_b),
+            0xFFFFFFFF if managed_db_id_hint is None else int(managed_db_id_hint),
+            0xFFFFFFFF if managed_uid_override is None else int(managed_uid_override),
+            ctypes.byref(out_m_uid),
+            ctypes.byref(out_m_nat),
+            ctypes.addressof(out_m_name),
+            256,
+            ctypes.byref(out_m_nlen),
+        )
+    )
+    del fn_arr, sn_arr, cn_arr
+    if rc < 0:
+        raise RuntimeError(f"Rust direct SQLite import failed (rc={rc})")
+
+    m_uid = None if int(out_m_uid.value) < 0 else int(out_m_uid.value)
+    m_nat = None if int(out_m_nat.value) < 0 else int(out_m_nat.value)
+    nlen = int(out_m_nlen.value)
+    m_name = out_m_name.raw[:nlen].decode("utf-8", "replace") if nlen > 0 else ""
+    return rc, m_uid, m_name, m_nat
 
 

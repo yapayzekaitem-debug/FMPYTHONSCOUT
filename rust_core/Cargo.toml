@@ -1,6 +1,6 @@
 [package]
 name = "fm_rust_core"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "Zero-copy SoA Rayon + SIMD batch rating & development compute kernel for FMPYTHONSCOUT"
 
@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 rayon = "1.10"
+memchr = "2"
 
 [profile.release]
 opt-level = 3

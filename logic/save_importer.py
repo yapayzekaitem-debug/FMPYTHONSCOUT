@@ -196,7 +196,7 @@ def _nations_tuple_meta(all_ids: tuple[int, ...]) -> tuple[str, str, str, str, s
         ", ".join(codes),
         ",".join(keys),
         " ".join(search_parts).lower(),
-        ",".join(map(str, frozenset(all_ids))),
+        ",".join(map(str, dict.fromkeys(all_ids))),
     )
 
 
@@ -734,6 +734,157 @@ def _write_save_db(rows: Iterable[tuple], meta: dict[str, Any], path: Path, data
         staging.unlink(missing_ok=True)
 
 
+def _try_rust_direct_sqlite_import(
+    save: Any,
+    p: Path,
+    expected_key: str,
+    include_stats: bool,
+    config: dict[str, Any],
+    database: Path,
+    reader: Any,
+) -> tuple[Any, int, int | None, str, int | None, str]:
+    """Tier 1+2+3 fast path: concurrent Rust clubs + AVX2/NEON players + stats + direct SQLite write."""
+    import tempfile
+    from fmsave._container import read_chosen_region_frames, region_frame_heads
+    from fmsave._layouts import (
+        FULL_SAVE_MINIMUM_GAME_DB_BYTES,
+        ContractLayout,
+        PersonBlockLayout,
+        PlayerRecordLayout,
+        SaveSummaryLayout,
+        SeasonStatsLayout,
+        find_layout,
+    )
+    from fmsave._save import read_structured_summary
+    from fmsave.models.contracts import SquadStatus
+    from fmsave.readers._common import GAME_DB_SECTION, SAVE_SUMMARY_SECTION, SPAN_REGION
+    from fmsave.readers.clubs import find_club_layouts
+    from rust_bridge import (
+        HAS_RUST_CORE,
+        check_save_parser_compatibility,
+        import_save_direct_rust,
+        pack_club_layouts_blob,
+        pack_save_layout_blob,
+        pack_season_layout_blob,
+        pack_write_extras_blob,
+    )
+
+    if not HAS_RUST_CORE:
+        raise RuntimeError("Rust core unavailable")
+    info = save.info
+    compat = check_save_parser_compatibility(core_analyze.fmsave, info)
+    if not compat.get("compatible"):
+        raise RuntimeError(compat.get("detail") or "Rust save decoder incompatible")
+
+    schema = info.section_schemas.get(GAME_DB_SECTION)
+    build = info.build
+    p_lay = find_layout(PlayerRecordLayout, GAME_DB_SECTION, schema, build).layout
+    per_lay = find_layout(PersonBlockLayout, GAME_DB_SECTION, schema, build).layout
+    c_lay = find_layout(ContractLayout, GAME_DB_SECTION, schema, build).layout
+    club_lays = find_club_layouts(schema, build)
+    save_blob = pack_save_layout_blob(p_lay, per_lay, c_lay)
+    club_blob = pack_club_layouts_blob(club_lays, FULL_SAVE_MINIMUM_GAME_DB_BYTES)
+
+    season_frames_blob = b""
+    season_layout_blob = b""
+    if include_stats:
+        s_lay = find_layout(SeasonStatsLayout, SPAN_REGION, None, build).layout
+        season_layout_blob = pack_season_layout_blob(s_lay)
+        hdr = b"\x03\x01tad." + struct.pack("<H", int(s_lay.section_schema))
+        idx = save._container_index
+        spans = [sp for sp, hd in region_frame_heads(idx, SPAN_REGION, len(hdr)) if hd == hdr]
+        if not spans:
+            raise RuntimeError("Missing season-statistics frame")
+        frames = list(read_chosen_region_frames(idx, SPAN_REGION, spans))
+        season_frames_blob = struct.pack("<I", len(frames)) + b"".join(
+            struct.pack("<I", len(f)) + f for f in frames
+        )
+
+    ctx = save._context
+    managed_db_id_hint: int | None = None
+    managed_uid_override: int | None = None
+    try:
+        if info.game == "FM27":
+            with ctx.section(SAVE_SUMMARY_SECTION) as ss:
+                sum_lay = find_layout(
+                    SaveSummaryLayout,
+                    SAVE_SUMMARY_SECTION,
+                    info.section_schemas.get(SAVE_SUMMARY_SECTION),
+                    build,
+                ).layout
+                structured = read_structured_summary(ss, sum_lay, build)
+                if structured is not None and structured.profiles:
+                    managed_db_id_hint = int(structured.profiles[0][2])
+    except Exception:
+        managed_db_id_hint = None
+
+    if managed_db_id_hint is None:
+        # Non-FM27 or empty structured summary: use fmsave managed_clubs() as safe fallback
+        mc = save.managed_clubs()
+        if mc:
+            managed_uid_override = int(mc[0].club_uid)
+
+    engine = build_engine(config["dwrs"])
+    minimum = int(config["dwrs"].get("min_position_rating", 15))
+    nations_map = {
+        int(nid): _nat_meta(int(nid))
+        for nid in core_analyze.NATION_CODES.keys()
+    }
+    squad_labels = {
+        int(m.value): m.name.replace("_", " ").title()
+        for m in SquadStatus
+        if int(m.value) >= 0
+    }
+    base_meta = [
+        ("source_key", expected_key),
+        ("save_path", str(p)),
+        ("save_name", p.name),
+        ("game", str(info.game)),
+        ("build", str(info.build)),
+        ("game_date", str(info.game_date)),
+        ("stats_ready", "1" if include_stats else "0"),
+        ("parser_used", "rust"),
+        *((k, str(v)) for k, v in _cache_signatures(config).items()),
+    ]
+    extras_blob = pack_write_extras_blob(
+        nations_map,
+        engine.valid_roles,
+        squad_labels,
+        (IDX_PACE, IDX_ACC, IDX_STA, IDX_JMP),
+        base_meta,
+    )
+
+    with tempfile.NamedTemporaryFile(dir=database.parent, prefix="save-", suffix=".db", delete=False) as f:
+        staging = Path(f.name)
+    try:
+        # Hold game_db loan FIRST so name_pools() reuses the already-decompressed buffer (0 double decompress!)
+        with ctx.section(GAME_DB_SECTION) as game_db:
+            name_pools = ctx.name_pools()
+            count, managed_uid, club_name, nation_id = import_save_direct_rust(
+                game_db,
+                name_pools,
+                save_blob,
+                club_blob,
+                season_frames_blob,
+                season_layout_blob,
+                info.game_date,
+                engine,
+                config["development"],
+                minimum,
+                extras_blob,
+                staging,
+                managed_db_id_hint=managed_db_id_hint,
+                managed_uid_override=managed_uid_override,
+            )
+        if source_key(p, reader) != expected_key:
+            raise OSError(f"Save changed during import: {p}")
+        staging.replace(database)
+    finally:
+        staging.unlink(missing_ok=True)
+
+    return info, count, managed_uid, club_name, nation_id, "rust"
+
+
 def import_save(
     p: Path,
     expected_key: str,
@@ -758,6 +909,21 @@ def import_save(
         warnings.simplefilter("ignore")
         with core_analyze.open_save_in_memory(p, reader) as save:
             info = save.info
+            can_try_rust = (
+                req_mode == "rust"
+                and hasattr(save, "_context")
+                and hasattr(save, "_container_index")
+            )
+            if can_try_rust:
+                try:
+                    return _try_rust_direct_sqlite_import(
+                        save, p, expected_key, include_stats, config, database, reader
+                    )
+                except OSError:
+                    raise
+                except Exception:
+                    pass
+
             managed = save.managed_clubs()
             managed_uid = managed[0].club_uid if managed else None
             clubs = list(save.clubs())
@@ -768,11 +934,6 @@ def import_save(
             club_name = club.name if club is not None else ""
             nation_id = getattr(club, "nation_id", None)
 
-            can_try_rust = (
-                req_mode == "rust"
-                and hasattr(save, "_context")
-                and hasattr(save, "_container_index")
-            )
             if can_try_rust:
                 try:
                     rows_iter, count = _rust_import_rows_and_count(

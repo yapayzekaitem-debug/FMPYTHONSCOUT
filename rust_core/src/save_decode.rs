@@ -238,28 +238,7 @@ fn ymd_pack(y: u32, m: u8, d: u8) -> u32 {
 
 #[inline(always)]
 fn find_subslice(hay: &[u8], start: usize, end: usize, needle: &[u8]) -> Option<usize> {
-    let end = end.min(hay.len());
-    if start >= end || needle.is_empty() || end - start < needle.len() {
-        return None;
-    }
-    let slice = &hay[start..end];
-    if needle.len() == 4 {
-        let n0 = needle[0];
-        let target = [needle[0], needle[1], needle[2], needle[3]];
-        let limit = slice.len() - 4;
-        let mut i = 0;
-        while i <= limit {
-            if slice[i] == n0 && slice[i + 1] == target[1] && slice[i + 2] == target[2] && slice[i + 3] == target[3] {
-                return Some(start + i);
-            }
-            i += 1;
-        }
-        return None;
-    }
-    slice
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|rel| start + rel)
+    crate::simd_scan::find_subslice(hay, start, end.min(hay.len()), needle)
 }
 
 #[inline(always)]
@@ -268,11 +247,7 @@ fn rfind_subslice(hay: &[u8], start: usize, end: usize, needle: &[u8]) -> Option
     if start >= end || needle.is_empty() || end - start < needle.len() {
         return None;
     }
-    let slice = &hay[start..end];
-    slice
-        .windows(needle.len())
-        .rposition(|w| w == needle)
-        .map(|rel| start + rel)
+    memchr::memmem::rfind(&hay[start..end], needle).map(|rel| start + rel)
 }
 
 // -----------------------------------------------------------------------------
@@ -876,6 +851,7 @@ fn scan_player_records(
         .map(|s| (s, (s + chunk_bytes).min(n)))
         .collect();
 
+    let finder = crate::simd_scan::build_finder(marker);
     let marker_hits_res: Result<Vec<Vec<(usize, u32, u32)>>, ()> = with_worker_pool(|| {
         marker_chunks
             .par_iter()
@@ -883,7 +859,11 @@ fn scan_player_records(
                 let mut local = Vec::new();
                 let search_end = (ce + mlen - 1).min(n);
                 let mut pos = cs;
-                while let Some(hit) = find_subslice(db, pos, search_end, marker) {
+                while pos < search_end {
+                    let Some(rel) = finder.find(&db[pos..search_end]) else {
+                        break;
+                    };
+                    let hit = pos + rel;
                     if hit >= ce {
                         break;
                     }
@@ -921,30 +901,13 @@ fn scan_player_records(
             .map(|s| (s, (s + chunk_bytes).min(n)))
             .collect();
 
-        // Find flagged runs per chunk in parallel, then merge runs spanning chunk boundaries
+        // Find flagged runs per chunk in parallel using runtime-dispatched AVX2/NEON SIMD,
+        // then merge runs spanning chunk boundaries.
         let chunk_runs: Vec<Vec<(usize, usize)>> = with_worker_pool(|| {
             comp_chunks
                 .par_iter()
                 .map(|&(cs, ce)| {
-                    let mut runs = Vec::new();
-                    let slice = &db[cs..ce];
-                    let mut in_run = false;
-                    let mut rs = 0usize;
-                    for (k, &b) in slice.iter().enumerate() {
-                        if b >= hull_lo && b <= hull_hi {
-                            if !in_run {
-                                rs = cs + k;
-                                in_run = true;
-                            }
-                        } else if in_run {
-                            runs.push((rs, cs + k));
-                            in_run = false;
-                        }
-                    }
-                    if in_run {
-                        runs.push((rs, ce));
-                    }
-                    runs
+                    crate::simd_scan::find_flagged_runs_simd(&db[cs..ce], cs, hull_lo, hull_hi)
                 })
                 .collect()
         });
@@ -2298,6 +2261,45 @@ pub unsafe extern "C" fn fm_decode_save_players(
         return std::ptr::null_mut();
     };
 
+    let Some(res) = decode_players_from_records(
+        db,
+        &spec,
+        &records,
+        first_pool,
+        surname_pool,
+        common_pool,
+        clock_year,
+        clock_month,
+        clock_day,
+        team_ids,
+        team_club_uids,
+        hg_idx_keys,
+        hg_idx_vals,
+    ) else {
+        set_st(-2);
+        return std::ptr::null_mut();
+    };
+
+    set_st(0);
+    Box::into_raw(Box::new(res))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_players_from_records(
+    db: &[u8],
+    spec: &FullLayoutSpec,
+    records: &[ScannedRec],
+    first_pool: &[u64],
+    surname_pool: &[u64],
+    common_pool: &[u64],
+    clock_year: u32,
+    clock_month: u8,
+    clock_day: u8,
+    team_ids: &[u32],
+    team_club_uids: &[u32],
+    hg_idx_keys: &[u32],
+    hg_idx_vals: &[u32],
+) -> Option<DecodedSaveResult> {
     let clock_ymd = ymd_pack(clock_year, clock_month, clock_day);
     let scale_lut = build_scale_table();
     let unambiguous: Vec<&ScannedRec> = records.iter().filter(|r| !r.ambiguous).collect();
@@ -2604,8 +2606,7 @@ pub unsafe extern "C" fn fm_decode_save_players(
     });
 
     let Ok(chunks) = chunks_res else {
-        set_st(-2);
-        return std::ptr::null_mut();
+        return None;
     };
 
     let total_vars: usize = chunks.iter().map(|c| c.vars.len()).sum();
@@ -2645,8 +2646,7 @@ pub unsafe extern "C" fn fm_decode_save_players(
         dense_buf.extend_from_slice(&ch.denses);
     }
 
-    set_st(0);
-    Box::into_raw(Box::new(DecodedSaveResult {
+    Some(DecodedSaveResult {
         count: rows.len(),
         rows,
         var_buf,
@@ -2655,7 +2655,7 @@ pub unsafe extern "C" fn fm_decode_save_players(
         dev_buf,
         age_buf,
         dense_buf,
-    }))
+    })
 }
 
 #[no_mangle]
@@ -3016,5 +3016,389 @@ pub unsafe extern "C" fn fm_decode_season_stats(
         out_slice.copy_from_slice(&results);
     }
     count as i64
+}
+
+fn decode_season_frames_blob(
+    frames_blob: &[u8],
+    sl_blob: &[u8],
+) -> Option<HashMap<u32, OutSeasonEntry>> {
+    if frames_blob.is_empty() {
+        return Some(HashMap::new());
+    }
+    let sl = SeasonLayoutSpec::parse(sl_blob)?;
+    let n_frames = r_u32(frames_blob, 0)? as usize;
+    let mut pos = 4usize;
+    let mut valid_map: Option<HashMap<u32, OutSeasonEntry>> = None;
+
+    for _ in 0..n_frames {
+        let flen = r_u32(frames_blob, pos)? as usize;
+        pos += 4;
+        let body = frames_blob.get(pos..pos + flen)?;
+        pos += flen;
+
+        let mut header = [0u8; 8];
+        header[..6].copy_from_slice(b"\x03\x01tad.");
+        header[6..8].copy_from_slice(&sl.section_schema.to_le_bytes());
+        if !body.starts_with(&header) {
+            continue;
+        }
+        let mut cur = 8usize;
+        let end = body.len();
+        let mut keys_seen: HashSet<u32> = HashSet::new();
+        let mut agg: HashMap<u32, (OutSeasonEntry, bool, Option<f64>)> = HashMap::new();
+        let mut frame_ok = true;
+
+        while cur < end {
+            let marker = body[cur];
+            if marker == 0 {
+                break;
+            }
+            if marker != 1 || cur + 5 + sl.header_bytes > end {
+                frame_ok = false;
+                break;
+            }
+            let Some(key) = r_u32(body, cur + 1) else {
+                frame_ok = false;
+                break;
+            };
+            let is_dup = !keys_seen.insert(key);
+            if is_dup && sl.require_unique_keys {
+                frame_ok = false;
+                break;
+            }
+            cur += 5 + sl.header_bytes;
+
+            let mut dummy = OutSeasonEntry {
+                key,
+                ..Default::default()
+            };
+            let mut dummy_ov = false;
+            let mut dummy_avg: Option<f64> = None;
+            if read_stat_slots(
+                body,
+                &mut cur,
+                sl.own_slots,
+                &sl,
+                &mut dummy,
+                &mut dummy_ov,
+                &mut dummy_avg,
+            )
+            .is_none()
+            {
+                frame_ok = false;
+                break;
+            }
+            cur += sl.block_bytes;
+            let Some(other_teams) = r_u32(body, cur) else {
+                frame_ok = false;
+                break;
+            };
+            let ot = other_teams as usize;
+            if ot > sl.max_other_teams {
+                frame_ok = false;
+                break;
+            }
+            cur += 4;
+            for _ in 0..ot {
+                let team_at = cur + sl.other_team_lead_bytes;
+                if team_at + 4 > end {
+                    frame_ok = false;
+                    break;
+                }
+                cur = team_at + 4;
+                if read_stat_slots(
+                    body,
+                    &mut cur,
+                    sl.other_team_slots,
+                    &sl,
+                    &mut dummy,
+                    &mut dummy_ov,
+                    &mut dummy_avg,
+                )
+                .is_none()
+                {
+                    frame_ok = false;
+                    break;
+                }
+            }
+            if !frame_ok {
+                break;
+            }
+            let Some(items) = r_u32(body, cur) else {
+                frame_ok = false;
+                break;
+            };
+            if (items as usize) > sl.max_rating_items {
+                frame_ok = false;
+                break;
+            }
+            cur += 4 + (items as usize) * sl.rating_item_bytes;
+            if cur >= end {
+                frame_ok = false;
+                break;
+            }
+            let form = body[cur] as usize;
+            if form > sl.max_form_entries {
+                frame_ok = false;
+                break;
+            }
+            cur += 1 + form * sl.form_entry_bytes;
+
+            if !is_dup && key > 0 {
+                let pindex = key - 1;
+                let e = agg.entry(pindex).or_insert((
+                    OutSeasonEntry {
+                        key,
+                        ..Default::default()
+                    },
+                    false,
+                    None,
+                ));
+                if let Some(a) = dummy_avg {
+                    e.0.avg_rating = a;
+                    e.0.has_avg = 1;
+                }
+                e.0.caps += dummy.caps;
+                e.0.apps += dummy.apps;
+                e.0.goals += dummy.goals;
+                e.0.assists += dummy.assists;
+            }
+        }
+        if !frame_ok || cur + 1 + sl.footer_bytes != end {
+            continue;
+        }
+        if valid_map.is_some() {
+            return None; // ambiguous multiple season frames
+        }
+        let mut out_m = HashMap::with_capacity(agg.len());
+        for (pidx, (entry, _, _)) in agg {
+            out_m.insert(pidx, entry);
+        }
+        valid_map = Some(out_m);
+    }
+    valid_map
+}
+
+/// All-in-one concurrent multi-core save importer:
+/// 1) Runs Rust clubs + AVX2/NEON player scan + season stats concurrently via rayon::join.
+/// 2) Decodes all players/persons/contracts in parallel.
+/// 3) Evaluates Dev% + Positions + Best/Pure IP/OOP summaries directly on Rust SoA buffers.
+/// 4) Writes all 80 SQLite columns + meta + 12 indexes directly via dynamic sqlite3 symbols.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn fm_import_save_to_sqlite(
+    db_ptr: *const u8,
+    db_len: usize,
+    name_pools_end: usize,
+    first_ptr: *const u64,
+    first_len: usize,
+    surname_ptr: *const u64,
+    surname_len: usize,
+    common_ptr: *const u64,
+    common_len: usize,
+    clock_year: u32,
+    clock_month: u8,
+    clock_day: u8,
+    save_layout_ptr: *const u8,
+    save_layout_len: usize,
+    club_layout_ptr: *const u8,
+    club_layout_len: usize,
+    season_frames_ptr: *const u8,
+    season_frames_len: usize,
+    season_layout_ptr: *const u8,
+    season_layout_len: usize,
+    min_pos_rating: u8,
+    dev_blob_ptr: *const u8,
+    dev_blob_len: usize,
+    sum_blob_ptr: *const u8,
+    sum_blob_len: usize,
+    extras_ptr: *const u8,
+    extras_len: usize,
+    sqlite_path_ptr: *const u8,
+    sqlite_path_len: usize,
+    sqlite_hint_ptr: *const u8,
+    sqlite_hint_len: usize,
+    managed_db_id_hint: u32,
+    managed_uid_override: u32,
+    out_managed_uid: *mut i64,
+    out_managed_nation_id: *mut i64,
+    out_managed_name_ptr: *mut u8,
+    out_managed_name_cap: usize,
+    out_managed_name_len: *mut usize,
+) -> i64 {
+    if db_ptr.is_null()
+        || db_len == 0
+        || save_layout_ptr.is_null()
+        || club_layout_ptr.is_null()
+        || dev_blob_ptr.is_null()
+        || sum_blob_ptr.is_null()
+        || extras_ptr.is_null()
+        || sqlite_path_ptr.is_null()
+    {
+        return -1;
+    }
+
+    let db = slice::from_raw_parts(db_ptr, db_len);
+    let Some(save_spec) = FullLayoutSpec::parse(slice::from_raw_parts(save_layout_ptr, save_layout_len)) else {
+        return -21;
+    };
+    let Some(club_spec) = crate::club_decode::ClubLayoutsSpec::parse(
+        slice::from_raw_parts(club_layout_ptr, club_layout_len),
+    ) else {
+        return -22;
+    };
+    let Some(extras) = crate::sqlite_writer::WriteExtras::parse(
+        slice::from_raw_parts(extras_ptr, extras_len),
+    ) else {
+        return -23;
+    };
+    let Ok(db_path_str) = std::str::from_utf8(slice::from_raw_parts(sqlite_path_ptr, sqlite_path_len)) else {
+        return -1;
+    };
+    let sqlite_hint = if sqlite_hint_ptr.is_null() || sqlite_hint_len == 0 {
+        None
+    } else {
+        std::str::from_utf8(slice::from_raw_parts(sqlite_hint_ptr, sqlite_hint_len)).ok()
+    };
+
+    let first_pool = if first_len == 0 || first_ptr.is_null() { &[] } else { slice::from_raw_parts(first_ptr, first_len) };
+    let surname_pool = if surname_len == 0 || surname_ptr.is_null() { &[] } else { slice::from_raw_parts(surname_ptr, surname_len) };
+    let common_pool = if common_len == 0 || common_ptr.is_null() { &[] } else { slice::from_raw_parts(common_ptr, common_len) };
+    let season_frames = if season_frames_len == 0 || season_frames_ptr.is_null() {
+        &[]
+    } else {
+        slice::from_raw_parts(season_frames_ptr, season_frames_len)
+    };
+    let season_layout = if season_layout_len == 0 || season_layout_ptr.is_null() {
+        &[]
+    } else {
+        slice::from_raw_parts(season_layout_ptr, season_layout_len)
+    };
+    let dev_blob = slice::from_raw_parts(dev_blob_ptr, dev_blob_len);
+    let sum_blob = slice::from_raw_parts(sum_blob_ptr, sum_blob_len);
+
+    // Stage 1: Run Clubs + AVX2/NEON Player Scan + Season Stats CONCURRENTLY across all cores!
+    let ((clubs_opt, recs_opt), stats_opt) = with_worker_pool(|| {
+        rayon::join(
+            || {
+                rayon::join(
+                    || crate::club_decode::decode_clubs(db, &club_spec),
+                    || scan_player_records(db, name_pools_end, &save_spec.player),
+                )
+            },
+            || decode_season_frames_blob(season_frames, season_layout),
+        )
+    });
+
+    let Some(clubs) = clubs_opt else { return -24; };
+    let Some(records) = recs_opt else { return -25; };
+    let Some(stats_map) = stats_opt else { return -26; };
+
+    // Build sorted team_id -> club_uid (affiliate-aware) and club_index -> club_uid lookup arrays
+    let mut team_pairs: Vec<(u32, u32)> = clubs
+        .team_to_club
+        .iter()
+        .map(|(&tid, &(storing_cuid, _))| {
+            let eff_cuid = clubs
+                .affiliate_team_to_club
+                .get(&tid)
+                .map(|&(ctrl_uid, _)| ctrl_uid)
+                .unwrap_or(storing_cuid);
+            (tid, eff_cuid)
+        })
+        .collect();
+    team_pairs.sort_unstable_by_key(|&(tid, _)| tid);
+    let team_ids: Vec<u32> = team_pairs.iter().map(|&(k, _)| k).collect();
+    let team_club_uids: Vec<u32> = team_pairs.iter().map(|&(_, v)| v).collect();
+
+    let mut hg_pairs = clubs.uid_by_club_index.clone();
+    hg_pairs.sort_unstable_by_key(|&(k, _)| k);
+    let hg_idx_keys: Vec<u32> = hg_pairs.iter().map(|&(k, _)| k).collect();
+    let hg_idx_vals: Vec<u32> = hg_pairs.iter().map(|&(_, v)| v).collect();
+
+    // Stage 2: Parallel player/person/contract decoding
+    let Some(decoded) = decode_players_from_records(
+        db,
+        &save_spec,
+        &records,
+        first_pool,
+        surname_pool,
+        common_pool,
+        clock_year,
+        clock_month,
+        clock_day,
+        &team_ids,
+        &team_club_uids,
+        &hg_idx_keys,
+        &hg_idx_vals,
+    ) else {
+        return -27;
+    };
+
+    // Stage 3: Parallel Dev% + Positions + Best/Pure IP/OOP evaluation directly on SoA buffers
+    let Some((dev_out, pos_out, sum_out)) = crate::eval_all_groups_rust(
+        &decoded.attr_buf,
+        &decoded.pos_buf,
+        &decoded.dev_buf,
+        &decoded.age_buf,
+        &decoded.dense_buf,
+        decoded.count,
+        min_pos_rating,
+        dev_blob,
+        sum_blob,
+    ) else {
+        return -28;
+    };
+
+    // Resolve managed club metadata from hint
+    let managed_uid_opt: Option<u32> = if managed_uid_override != MISSING_U32 {
+        Some(managed_uid_override)
+    } else if managed_db_id_hint != MISSING_U32 {
+        clubs.uid_by_unique_id.get(&managed_db_id_hint).copied()
+    } else {
+        None
+    };
+    let (managed_name, managed_nation_opt) = match managed_uid_opt.and_then(|u| clubs.clubs_by_uid.get(&u)) {
+        Some(ce) => (ce.name.as_str(), ce.nation_id),
+        None => ("", None),
+    };
+
+    // Stage 4: Write all 80 columns + meta + 12 indexes directly into SQLite
+    let wrote = crate::sqlite_writer::write_save_db_direct(
+        db_path_str,
+        sqlite_hint,
+        &decoded.rows,
+        &decoded.var_buf,
+        &decoded.attr_buf,
+        &decoded.pos_buf,
+        &decoded.dev_buf,
+        &dev_out,
+        &pos_out,
+        &sum_out,
+        &clubs,
+        &stats_map,
+        &extras,
+        managed_uid_opt,
+        managed_name,
+        managed_nation_opt,
+    );
+    if !wrote {
+        return -10;
+    }
+
+    if !out_managed_uid.is_null() {
+        *out_managed_uid = managed_uid_opt.map(|u| u as i64).unwrap_or(-1);
+    }
+    if !out_managed_nation_id.is_null() {
+        *out_managed_nation_id = managed_nation_opt.map(|n| n as i64).unwrap_or(-1);
+    }
+    if !out_managed_name_ptr.is_null() && !out_managed_name_len.is_null() {
+        let nb = managed_name.as_bytes();
+        let copy_n = nb.len().min(out_managed_name_cap);
+        std::ptr::copy_nonoverlapping(nb.as_ptr(), out_managed_name_ptr, copy_n);
+        *out_managed_name_len = copy_n;
+    }
+
+    decoded.count as i64
 }
 

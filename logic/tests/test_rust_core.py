@@ -156,12 +156,12 @@ class TestRustCoreIntegration(unittest.TestCase):
 
         self.assertTrue(rb.HAS_RUST_CORE)
         self.assertIsNotNone(rb._LIB)
-        self.assertGreaterEqual(int(rb._LIB.fm_core_version()), 102)
+        self.assertGreaterEqual(int(rb._LIB.fm_core_version()), rb._EXPECTED_CORE_VERSION)
         compat = rb.check_save_parser_compatibility()
         if importlib.util.find_spec("fmsave") is not None:
             self.assertTrue(compat["compatible"], f"Expected compatible Rust save decoder, got: {compat}")
         else:
-            self.assertEqual(compat["core_version"], 102)
+            self.assertGreaterEqual(compat["core_version"], rb._EXPECTED_CORE_VERSION)
             self.assertEqual(compat["reason"], "fmsave_layout_api_changed")
 
         with tempfile.TemporaryDirectory() as td:

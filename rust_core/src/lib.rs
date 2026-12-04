@@ -7,9 +7,13 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod club_decode;
 mod save_decode;
+mod simd_scan;
+mod sqlite_writer;
 pub use save_decode::{
-    fm_decode_save_players, fm_decode_season_stats, fm_free_save_result, fm_save_result_buf,
+    fm_decode_save_players, fm_decode_season_stats, fm_free_save_result, fm_import_save_to_sqlite,
+    fm_save_result_buf,
 };
 
 const ATTR_STRIDE: usize = 54;
@@ -48,7 +52,7 @@ fn py_round_1(x: f64) -> f64 {
 }
 
 #[inline(always)]
-fn py_round_2(x: f64) -> f64 {
+pub(crate) fn py_round_2(x: f64) -> f64 {
     let p = x * 100.0;
     let mut y = p.round_ties_even();
     if (p - y).abs() == 0.5 {
@@ -65,6 +69,9 @@ fn py_round_2(x: f64) -> f64 {
 static POOL_SLOT: OnceLock<Mutex<Option<ThreadPool>>> = OnceLock::new();
 
 pub(crate) fn with_worker_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if rayon::current_thread_index().is_some() {
+        return f();
+    }
     let mtx = POOL_SLOT.get_or_init(|| Mutex::new(None));
     let mut guard = match mtx.lock() {
         Ok(g) => g,
@@ -92,7 +99,7 @@ pub(crate) fn with_worker_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 #[no_mangle]
 pub extern "C" fn fm_core_version() -> u32 {
-    102
+    103
 }
 
 #[no_mangle]
@@ -1478,4 +1485,84 @@ pub extern "C" fn fm_eval_groups(
     } else {
         0
     }
+}
+
+/// Internal zero-FFI entry point used by fm_import_save_to_sqlite to compute Dev% + Positions +
+/// Best/Pure IP/OOP summaries directly on Rust-owned SoA buffers across all cores.
+pub(crate) fn eval_all_groups_rust(
+    attr_buf: &[u8],
+    pos_buf: &[u8],
+    dev_buf: &[u8],
+    age_buf: &[u8],
+    dense_buf: &[u8],
+    n_players: usize,
+    min_pos_rating: u8,
+    dev_blob: &[u8],
+    sum_blob: &[u8],
+) -> Option<(Vec<f64>, Vec<u16>, Vec<u16>)> {
+    if n_players == 0 {
+        return Some((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let dev_kernel = DevKernel::parse(dev_blob)?;
+    let summary = SummaryDispatch::parse(sum_blob)?;
+    let flags: u32 = 1 | 2 | 4 | 8 | 16 | 32;
+    let mut out_dev = vec![0.0f64; n_players * 3];
+    let mut out_pos = vec![0u16; n_players * 2];
+    let mut out_sum = vec![0u16; n_players * 8];
+
+    if n_players < INLINE_THRESHOLD {
+        eval_group_chunk(
+            0,
+            n_players,
+            n_players,
+            attr_buf,
+            pos_buf,
+            dev_buf,
+            age_buf,
+            dense_buf,
+            None,
+            flags,
+            min_pos_rating,
+            Some(&dev_kernel),
+            Some(&summary),
+            Some(&mut out_dev),
+            Some(&mut out_pos),
+            Some(&mut out_sum),
+        );
+        return Some((out_dev, out_pos, out_sum));
+    }
+
+    let mut dev_chunks: Vec<&mut [f64]> = out_dev.chunks_mut(CHUNK_PLAYERS * 3).collect();
+    let mut pos_chunks: Vec<&mut [u16]> = out_pos.chunks_mut(CHUNK_PLAYERS * 2).collect();
+    let mut sum_chunks: Vec<&mut [u16]> = out_sum.chunks_mut(CHUNK_PLAYERS * 8).collect();
+    with_worker_pool(|| {
+        dev_chunks
+            .par_iter_mut()
+            .zip(pos_chunks.par_iter_mut())
+            .zip(sum_chunks.par_iter_mut())
+            .enumerate()
+            .for_each(|(cidx, ((dc, pc), sc))| {
+                let start = cidx * CHUNK_PLAYERS;
+                let len = (n_players - start).min(CHUNK_PLAYERS);
+                eval_group_chunk(
+                    start,
+                    len,
+                    n_players,
+                    attr_buf,
+                    pos_buf,
+                    dev_buf,
+                    age_buf,
+                    dense_buf,
+                    None,
+                    flags,
+                    min_pos_rating,
+                    Some(&dev_kernel),
+                    Some(&summary),
+                    Some(*dc),
+                    Some(*pc),
+                    Some(*sc),
+                );
+            });
+    });
+    Some((out_dev, out_pos, out_sum))
 }

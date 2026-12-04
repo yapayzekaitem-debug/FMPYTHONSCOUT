@@ -26,7 +26,7 @@ REQUIRED_IMPORTS: tuple[tuple[str, str], ...] = (
     ("PySide6.QtSvg", "PySide6-Essentials"),
 )
 DEFAULT_MIN_VERSIONS: dict[str, tuple[int, ...]] = {
-    "fmsave": (0, 14, 7),
+    "fmsave": (0, 17, 1),
     "PySide6-Essentials": (6, 7, 0),
 }
 
@@ -280,6 +280,205 @@ def _looks_like_windows_vcredist_error(errors: dict[str, str]) -> bool:
     return any(tok in blob for tok in ("dll load failed", "vcruntime", "msvcp140", "api-ms-win-crt", "the specified module could not be found"))
 
 
+_KEEP_QT_PYMODS_WIN = frozenset({"QtCore", "QtGui", "QtWidgets", "QtSvg"})
+_KEEP_QT_PYMODS_POSIX = frozenset({"QtCore", "QtGui", "QtWidgets", "QtSvg", "QtDBus"})
+_KEEP_QT6_DLL_STEMS = frozenset({"qt6core", "qt6gui", "qt6widgets", "qt6svg"})
+_KEEP_PLUGIN_DIRS_WIN = frozenset({"platforms", "styles", "iconengines", "imageformats"})
+_KEEP_PLUGIN_DIRS_POSIX = frozenset({
+    "platforms",
+    "styles",
+    "iconengines",
+    "imageformats",
+    "platformthemes",
+    "xcbglintegrations",
+    "egldeviceintegrations",
+    "wayland-decoration-client",
+    "wayland-graphics-integration-client",
+    "wayland-shell-integration",
+})
+_KEEP_IMAGE_PLUGINS = ("qgif", "qico", "qjpeg", "qsvg", "qwebp")
+_PRUNE_PYSIDE_DIRS_COMMON = (
+    "qml",
+    "translations",
+    "doc",
+    "glue",
+    "include",
+    "metatypes",
+    "resources",
+    "scripts",
+    "typesystems",
+    "Assistant.app",
+    "Designer.app",
+    "Linguist.app",
+)
+
+
+def _remove_path_bytes(target: Path) -> int:
+    """Remove a file or directory tree if present and return approximate bytes freed."""
+    try:
+        if target.is_symlink() or target.is_file():
+            sz = target.stat().st_size if not target.is_symlink() else 0
+            target.unlink()
+            return sz
+        if target.is_dir():
+            sz = sum(f.stat().st_size for f in target.rglob("*") if f.is_file() and not f.is_symlink())
+            shutil.rmtree(target, ignore_errors=True)
+            return sz
+    except OSError:
+        pass
+    return 0
+
+
+def _venv_site_packages(venv_dir: Path) -> Path:
+    if os.name == "nt":
+        return venv_dir / "Lib" / "site-packages"
+    return next((venv_dir / "lib").glob("python*/site-packages"), Path())
+
+
+def venv_needs_slim(venv_dir: Path = VENV_DIR) -> bool:
+    """Fast O(1) check returning True if unused PySide6 QML/OpenGLSW bloat is still present on disk."""
+    if not venv_dir.is_dir():
+        return False
+    sp = _venv_site_packages(venv_dir)
+    if not sp.is_dir():
+        return False
+    ps6 = sp / "PySide6"
+    if not ps6.is_dir():
+        return False
+    return (
+        (ps6 / "qml").is_dir()
+        or (ps6 / "translations").is_dir()
+        or (ps6 / "opengl32sw.dll").is_file()
+        or (ps6 / "Qt" / "qml").is_dir()
+    )
+
+
+def slim_venv_bloat(venv_dir: Path = VENV_DIR, *, drop_pip: bool = True) -> int:
+    """
+    Surgically strip unused QML/Quick/Designer/OpenGLSW/translations/dev-tool bloat from
+    logic/.venv while preserving 100% of QtCore/QtGui/QtWidgets/QtSvg runtime binaries and metadata.
+    Returns total bytes reclaimed.
+    """
+    if not venv_dir.is_dir():
+        return 0
+    sp = _venv_site_packages(venv_dir)
+    if not sp.is_dir():
+        return 0
+
+    freed = 0
+    ps6 = sp / "PySide6"
+    if ps6.is_dir():
+        for dname in _PRUNE_PYSIDE_DIRS_COMMON:
+            freed += _remove_path_bytes(ps6 / dname)
+        if os.name == "nt":
+            freed += _remove_path_bytes(ps6 / "lib")
+        else:
+            qt_sub = ps6 / "Qt"
+            if qt_sub.is_dir():
+                for dname in ("qml", "translations", "libexec", "resources", "metatypes"):
+                    freed += _remove_path_bytes(qt_sub / dname)
+
+        keep_pymods = _KEEP_QT_PYMODS_WIN if os.name == "nt" else _KEEP_QT_PYMODS_POSIX
+        for item in list(ps6.iterdir()):
+            if not item.is_file():
+                continue
+            name = item.name
+            low = name.lower()
+            if low.endswith((".pyi", ".exe", ".lib")):
+                freed += _remove_path_bytes(item)
+                continue
+            if low in ("opengl32sw.dll", "vcamp140.dll", "vcomp140.dll") or low.startswith(("pyside6qml", "libpyside6qml")):
+                freed += _remove_path_bytes(item)
+                continue
+            if name.startswith("Qt") and (low.endswith(".pyd") or ".abi3." in low or low.endswith(".so")):
+                mod_stem = name.split(".", 1)[0]
+                if mod_stem not in keep_pymods:
+                    freed += _remove_path_bytes(item)
+                continue
+            if os.name == "nt" and low.startswith("qt6") and low.endswith(".dll"):
+                if item.stem.lower() not in _KEEP_QT6_DLL_STEMS:
+                    freed += _remove_path_bytes(item)
+                continue
+
+        if os.name != "nt":
+            qt_lib = ps6 / "Qt" / "lib"
+            if qt_lib.is_dir():
+                keep_so_prefixes = (
+                    "libqt6core",
+                    "libqt6gui",
+                    "libqt6widgets",
+                    "libqt6svg",
+                    "libqt6dbus",
+                    "libqt6xcbqpa",
+                    "libqt6wayland",
+                    "libqt6egl",
+                    "libqt6opengl",
+                    "libicu",
+                )
+                for so_item in list(qt_lib.iterdir()):
+                    slow = so_item.name.lower()
+                    if slow.startswith("libqt6") and not slow.startswith(keep_so_prefixes):
+                        freed += _remove_path_bytes(so_item)
+
+        keep_plug_dirs = _KEEP_PLUGIN_DIRS_WIN if os.name == "nt" else _KEEP_PLUGIN_DIRS_POSIX
+        for plug_root in (ps6 / "plugins", ps6 / "Qt" / "plugins"):
+            if not plug_root.is_dir():
+                continue
+            for pdir in list(plug_root.iterdir()):
+                if pdir.is_dir() and pdir.name not in keep_plug_dirs:
+                    freed += _remove_path_bytes(pdir)
+            img_dir = plug_root / "imageformats"
+            if img_dir.is_dir():
+                for img_plug in list(img_dir.iterdir()):
+                    if img_plug.is_file():
+                        ilow = img_plug.stem.lower()
+                        if not any(tok in ilow for tok in _KEEP_IMAGE_PLUGINS):
+                            freed += _remove_path_bytes(img_plug)
+
+    shib = sp / "shiboken6"
+    if shib.is_dir():
+        for stub in list(shib.glob("*.pyi")):
+            freed += _remove_path_bytes(stub)
+
+    if drop_pip and importlib.util.find_spec("ensurepip") is not None:
+        freed += _remove_path_bytes(sp / "pip")
+        for dist in list(sp.glob("pip-*.dist-info")):
+            freed += _remove_path_bytes(dist)
+        scripts_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+        if scripts_dir.is_dir():
+            for pexe in list(scripts_dir.glob("pip*")):
+                if pexe.is_file():
+                    freed += _remove_path_bytes(pexe)
+
+    fmsave_dir = sp / "fmsave"
+    for pyc_dir in list(sp.rglob("__pycache__")):
+        if not pyc_dir.is_relative_to(fmsave_dir):
+            freed += _remove_path_bytes(pyc_dir)
+    for app_pyc in (venv_dir.parent / "__pycache__", venv_dir.parent.parent / "__pycache__"):
+        freed += _remove_path_bytes(app_pyc)
+
+    # Trim dead entries from PySide6 RECORD so metadata stays compact AND accurate for future pip upgrades
+    for dist_dir in sp.glob("pyside6_essentials-*.dist-info"):
+        rec = dist_dir / "RECORD"
+        if rec.is_file():
+            try:
+                old_bytes = rec.stat().st_size
+                kept_lines = []
+                for line in rec.read_text(encoding="utf-8", errors="replace").splitlines():
+                    rel_part = line.split(",", 1)[0].strip()
+                    if rel_part and (sp / rel_part).exists():
+                        kept_lines.append(line)
+                new_txt = "\n".join(kept_lines) + ("\n" if kept_lines else "")
+                rec.write_text(new_txt, encoding="utf-8")
+                new_bytes = rec.stat().st_size
+                if old_bytes > new_bytes:
+                    freed += old_bytes - new_bytes
+            except OSError:
+                pass
+
+    return freed
+
+
 def _install_requirements(venv_py: Path) -> bool:
     """Install/upgrade required packages (fmsave, PySide6-Essentials) cleanly via pip."""
     if not _ensure_venv_pip(venv_py):
@@ -287,7 +486,7 @@ def _install_requirements(venv_py: Path) -> bool:
     cmd = (
         [str(venv_py), "-B", "-m", "pip", "install", "--no-cache-dir", "--upgrade", "-r", str(REQ_FILE)]
         if REQ_FILE.is_file()
-        else [str(venv_py), "-B", "-m", "pip", "install", "--no-cache-dir", "--upgrade", "fmsave>=0.14.7", "PySide6-Essentials>=6.7.0"]
+        else [str(venv_py), "-B", "-m", "pip", "install", "--no-cache-dir", "--upgrade", "fmsave>=0.17.1", "PySide6-Essentials>=6.7.0"]
     )
     print("[FMPYTHONSCOUT] Installing/updating required packages (fmsave, PySide6-Essentials)...", flush=True)
     tail_lines: list[str] = []
@@ -347,6 +546,9 @@ def _install_requirements(venv_py: Path) -> bool:
             "Try deleting the logic/.venv folder and running app.py again.",
         )
         return False
+    freed = slim_venv_bloat(VENV_DIR)
+    if freed >= 1_048_576:
+        print(f"[FMPYTHONSCOUT] Reclaimed {freed / 1_048_576:.1f} MB of unused Qt6 runtime bloat.", flush=True)
     return True
 
 
@@ -422,6 +624,10 @@ def _ensure_environment() -> tuple[Path, Path] | None:
         print(f"[FMPYTHONSCOUT] Missing/outdated required packages detected: {', '.join(missing)}. Installing...", flush=True)
         if not _install_requirements(venv_py):
             return None
+    elif venv_needs_slim(VENV_DIR):
+        freed = slim_venv_bloat(VENV_DIR)
+        if freed >= 1_048_576:
+            print(f"[FMPYTHONSCOUT] Reclaimed {freed / 1_048_576:.1f} MB of unused Qt6 runtime bloat.", flush=True)
 
     return venv_py, venv_pyw
 

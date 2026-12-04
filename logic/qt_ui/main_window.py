@@ -57,6 +57,7 @@ from qt_ui.drawer import PlayerDrawer
 from qt_ui.settings_dialog import SettingsDialog
 from qt_ui.table_model import PlayerTableWidget
 from qt_ui.theme import build_qss, flag_pixmap, resolve_palette
+from setup_helper import resolve_exports_dir, resolve_games_dir
 from updater import spawn_library_upgrade_and_restart, spawn_restarted_app
 
 
@@ -194,7 +195,15 @@ class ExportCsvDialog(QDialog):
             self.list_w.addItem(it)
 
     def _upload_files(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "Upload FM27 Export CSV / HTML", "", "FM Exports (*.csv *.html *.htm);;All Files (*)")
+        cfg = self.state.config if hasattr(self.state, "config") and isinstance(self.state.config, dict) else {}
+        exp_dir = resolve_exports_dir(cfg)
+        start_dir = str(exp_dir if exp_dir.is_dir() else Path.home())
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Upload FM27 Export CSV / HTML",
+            start_dir,
+            "FM Exports (*.csv *.html *.htm);;All Files (*)",
+        )
         if not paths:
             return
         try:
@@ -450,7 +459,7 @@ class ScoutMainWindow(QMainWindow):
         # One-shot idle RAM trimmer (fires ONCE 2.5s after activity settles — zero periodic timers, 0% idle CPU!)
         self._mem_trim_timer = QTimer(self)
         self._mem_trim_timer.setSingleShot(True)
-        self._mem_trim_timer.setInterval(2_500)
+        self._mem_trim_timer.setInterval(1_500)
         self._mem_trim_timer.timeout.connect(self._perform_idle_mem_trim)
 
         # One-shot settled background/minimize trimmer (2-stage settle after minimize/focus-loss, then stops — 0% idle CPU!)
@@ -596,6 +605,7 @@ class ScoutMainWindow(QMainWindow):
     def _on_app_state_changed(self, state: Qt.ApplicationState) -> None:
         if state == Qt.ApplicationState.ApplicationActive:
             self._cancel_bg_trim()
+            self._schedule_mem_trim()
         else:
             self._flush_pending_bg_timers()
             self._schedule_bg_trim(minimized=self.isMinimized(), stage=1)
@@ -612,7 +622,7 @@ class ScoutMainWindow(QMainWindow):
         if hasattr(self, "_mem_trim_timer"):
             self._mem_trim_timer.start()
 
-    def _perform_idle_mem_trim(self, *, drop_role_cache: bool = False, release_workers: bool = False) -> None:
+    def _perform_idle_mem_trim(self, *, drop_role_cache: bool = False, release_workers: bool = True) -> None:
         try:
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             QPixmapCache.clear()
@@ -724,6 +734,10 @@ class ScoutMainWindow(QMainWindow):
         self.cb_save.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cb_save.activated.connect(self._on_save_combo_activated)
 
+        self.btn_browse_save = QPushButton("Browse…", bar2)
+        self.btn_browse_save.setToolTip("Browse your FM27 saves folder for a .fm save file")
+        self.btn_browse_save.clicked.connect(self._browse_save_file)
+
         self.btn_reload = QPushButton("Reload", bar2)
         self.btn_reload.setToolTip("Reload current FM27 save from disk")
         self.btn_reload.clicked.connect(self._reload_current_save)
@@ -779,6 +793,7 @@ class ScoutMainWindow(QMainWindow):
         self.sp_zoom.valueChanged.connect(self._on_zoom_spin)
 
         l2.addWidget(self.cb_save, 1)
+        l2.addWidget(self.btn_browse_save)
         l2.addWidget(self.btn_reload)
         l2.addWidget(self.btn_import_csv)
         l2.addWidget(self.cb_currency)
@@ -958,8 +973,10 @@ class ScoutMainWindow(QMainWindow):
             self._run_query(reset_page=True)
         elif not setup.get("initialized"):
             self._open_setup()
+            self._schedule_mem_trim()
         else:
             self._update_match_status()
+            self._schedule_mem_trim()
 
     def _on_exports_fs_changed(self) -> None:
         try:
@@ -988,6 +1005,7 @@ class ScoutMainWindow(QMainWindow):
         if upd.get("checked") and upd.get("has_updates") and not self._startup_update_notified:
             self._startup_update_notified = True
             self._show_startup_update_notice(upd)
+        self._schedule_mem_trim()
 
     def _sync_update_indicator(self, upd: dict[str, Any]) -> None:
         is_light = self._palette.get("key") == "daylight"
@@ -1097,7 +1115,6 @@ class ScoutMainWindow(QMainWindow):
             self.cb_save.addItem(item["name"], item["path"])
             if cur_path and str(Path(item["path"])) == str(Path(cur_path)):
                 sel_idx = idx
-        self.cb_save.addItem("Browse .fm Save File…", "__browse__")
         if sel_idx >= 0:
             self.cb_save.setCurrentIndex(sel_idx)
         elif sv:
@@ -1426,15 +1443,33 @@ class ScoutMainWindow(QMainWindow):
         self._show_toast(f"Query failed: {msg}")
 
     # ── Save Loading ─────────────────────────────────────────────────
+    def _default_save_browse_dir(self) -> str:
+        cfg = self.status.get("config") if isinstance(self.status.get("config"), dict) else {}
+        gdir = resolve_games_dir(cfg)
+        if gdir.is_dir():
+            return str(gdir)
+        sv = self.status.get("save")
+        if isinstance(sv, dict) and sv.get("path"):
+            cur_parent = Path(str(sv["path"])).parent
+            if cur_parent.is_dir():
+                return str(cur_parent)
+        if gdir.parent.is_dir():
+            return str(gdir.parent)
+        return str(Path.home())
+
+    def _browse_save_file(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select FM27 Save File",
+            self._default_save_browse_dir(),
+            "FM Saves (*.fm);;All Files (*)",
+        )
+        if chosen:
+            self._load_save_async(chosen)
+
     def _on_save_combo_activated(self, idx: int) -> None:
         data = str(self.cb_save.itemData(idx) or "")
-        if data == "__browse__":
-            chosen, _ = QFileDialog.getOpenFileName(self, "Select FM27 Save File", "", "FM Saves (*.fm);;All Files (*)")
-            if chosen:
-                self._load_save_async(chosen)
-            else:
-                self._sync_header_and_controls()
-        elif data:
+        if data:
             self._load_save_async(data)
 
     def _reload_current_save(self) -> None:

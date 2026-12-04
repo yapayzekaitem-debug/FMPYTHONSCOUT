@@ -1,8 +1,11 @@
-# Python & virtual environment
+# Python, Rust build artifacts & virtual environment
 __pycache__/
 *.py[cod]
 *$py.class
 logic/.venv/
+rust_core/target/
+*.o
+*.old_upd
 
 # User-specific runtime data, caches, exports & personal configs
 logic/config.json

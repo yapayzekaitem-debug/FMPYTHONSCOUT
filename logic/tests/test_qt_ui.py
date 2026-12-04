@@ -319,6 +319,12 @@ class QtUiParityTests(unittest.TestCase):
                     state.set_drawer_wage_period("weekly")
                     state.load_profile("TestProf")
                     self.assertEqual(state.get_drawer_wage_period(), "weekly")
+                    # Separate Browse… button next to saves dropdown (no __browse__ item inside combo)
+                    self.assertTrue(hasattr(win, "btn_browse_save"))
+                    self.assertEqual(win.btn_browse_save.text(), "Browse…")
+                    combo_data = [win.cb_save.itemData(i) for i in range(win.cb_save.count())]
+                    self.assertNotIn("__browse__", combo_data)
+                    self.assertTrue(Path(win._default_save_browse_dir()).exists())
                     drawer._on_close()
                     win.close()
                 finally:

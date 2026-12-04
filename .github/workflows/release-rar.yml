@@ -1,4 +1,4 @@
-name: Build & Attach Release RAR
+name: Build Multi-OS Rust Core & Attach Release RAR
 
 on:
   release:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & attach RAR for (e.g. v1.0.1)"
+        description: "Release tag to build & attach RAR for (e.g. v1.0.2)"
         required: true
         type: string
 
@@ -14,11 +14,41 @@ permissions:
   contents: write
 
 jobs:
-  package-rar:
-    runs-on: ubuntu-latest
+  build-native:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: native-win-x64
+            build_cmd: |
+              cd rust_core
+              cargo build --release --target x86_64-pc-windows-msvc
+              mkdir -p ../stage_native
+              cp target/x86_64-pc-windows-msvc/release/fm_rust_core.dll ../stage_native/fm_rust_core.dll
+          - os: ubuntu-22.04
+            artifact_name: native-linux-x64
+            build_cmd: |
+              cd rust_core
+              cargo build --release --target x86_64-unknown-linux-gnu
+              mkdir -p ../stage_native
+              cp target/x86_64-unknown-linux-gnu/release/libfm_rust_core.so ../stage_native/libfm_rust_core.so
+          - os: macos-latest
+            artifact_name: native-macos-universal2
+            build_cmd: |
+              rustup target add x86_64-apple-darwin aarch64-apple-darwin
+              cd rust_core
+              cargo build --release --target x86_64-apple-darwin
+              cargo build --release --target aarch64-apple-darwin
+              mkdir -p ../stage_native
+              lipo -create -output ../stage_native/libfm_rust_core.dylib \
+                target/x86_64-apple-darwin/release/libfm_rust_core.dylib \
+                target/aarch64-apple-darwin/release/libfm_rust_core.dylib
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Determine release tag
         id: meta
+        shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
@@ -29,6 +59,37 @@ jobs:
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compile native Rust core
+        shell: bash
+        run: ${{ matrix.build_cmd }}
+
+      - name: Upload native binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: stage_native/*
+
+  package-rar:
+    needs: build-native
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          TAG="${RELEASE_TAG:-$INPUT_TAG}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "asset=FMPYTHONSCOUT-${TAG}.rar" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
@@ -36,6 +97,12 @@ jobs:
         with:
           ref: ${{ steps.meta.outputs.tag }}
           fetch-depth: 0
+
+      - name: Download compiled Windows, Linux & macOS Universal2 native binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: native_artifacts
+          merge-multiple: true
 
       - name: Install rar archiver
         run: |
@@ -49,8 +116,10 @@ jobs:
         run: |
           STAGE="$(mktemp -d)"
           git archive --format=tar --prefix=FMPYTHONSCOUT/ "$TAG" | tar -x -C "$STAGE"
-          # Ensure clean universal layout (zero .git / .github / personal configs)
+          mkdir -p "$STAGE/FMPYTHONSCOUT/logic/data/native"
+          cp -f native_artifacts/* "$STAGE/FMPYTHONSCOUT/logic/data/native/"
           rm -rf "$STAGE/FMPYTHONSCOUT/.git" "$STAGE/FMPYTHONSCOUT/.github" "$STAGE/FMPYTHONSCOUT/.gitattributes"
+          ls -lh "$STAGE/FMPYTHONSCOUT/logic/data/native/"
           (cd "$STAGE" && rar a -r -m5 -idq "$GITHUB_WORKSPACE/$ASSET" FMPYTHONSCOUT)
           ls -lh "$GITHUB_WORKSPACE/$ASSET"
           rm -rf "$STAGE"

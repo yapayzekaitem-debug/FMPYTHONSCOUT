@@ -1,2 +1,2 @@
-fmsave>=0.14.7
+fmsave>=0.17.1
 PySide6-Essentials>=6.7.0

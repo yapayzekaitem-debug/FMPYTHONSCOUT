@@ -451,10 +451,27 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
 
 def _atomic_copy_file(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
+    # Skip rewrite when identical (avoids touching mapped native DLLs on Windows when unchanged)
+    try:
+        if dst.is_file() and dst.stat().st_size == src.stat().st_size and dst.read_bytes() == src.read_bytes():
+            return
+    except OSError:
+        pass
     tmp = dst.parent / f".{dst.name}.upd_tmp"
     try:
         shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
+        try:
+            os.replace(tmp, dst)
+        except PermissionError:
+            # Windows allows renaming an in-use mapped DLL on the same volume before placing the new file
+            old_bak = dst.parent / f"{dst.name}.old_upd"
+            try:
+                if old_bak.exists():
+                    old_bak.unlink()
+            except OSError:
+                pass
+            os.replace(dst, old_bak)
+            os.replace(tmp, dst)
     finally:
         if tmp.exists():
             try:
@@ -488,6 +505,12 @@ def _sync_managed_tree(src_dir: Path, dst_dir: Path) -> int:
             continue
         rel_root = rpath.relative_to(dst_dir)
         for fname in files:
+            if fname.endswith(".old_upd"):
+                try:
+                    (rpath / fname).unlink()
+                except OSError:
+                    pass
+                continue
             rel = rel_root / fname
             if rel not in kept_rels:
                 try:
@@ -619,6 +642,9 @@ def apply_github_update(
             if pyc.is_dir():
                 shutil.rmtree(pyc, ignore_errors=True)
 
+    # Reclaim unused PySide6 QML/OpenGLSW bloat immediately if upgrading from an older unslimmed .venv
+    _slim_venv_if_present(app_root)
+
     new_ver = read_local_app_version(app_root)
     if target_sha:
         _record_installed_commit(target_sha, new_ver, app_root)
@@ -630,6 +656,7 @@ def apply_github_update(
     if sync_requirements and req_changed and os.name != "nt":
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        _ensure_pip_for_python(sys.executable, env)
         res = subprocess.run(
             [sys.executable, "-B", "-m", "pip", "install", "--no-cache-dir", "-r", str(req_file)],
             capture_output=True,
@@ -639,6 +666,7 @@ def apply_github_update(
         if res.returncode != 0:
             err = (res.stderr or res.stdout or "pip requirements sync failed").strip().splitlines()
             raise RuntimeError(f"App updated, but dependency sync failed: {err[-1] if err else 'pip error'}")
+        _slim_venv_if_present(app_root)
         importlib.invalidate_caches()
         req_synced = True
 
@@ -691,6 +719,42 @@ def check_pypi_library(pkg: str) -> dict[str, Any]:
         }
 
 
+def _ensure_pip_for_python(py_exe: str, env: dict[str, str], flags: int = 0) -> None:
+    chk = subprocess.run(
+        [py_exe, "-B", "-m", "pip", "--version"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        creationflags=flags,
+    )
+    if chk.returncode != 0:
+        subprocess.run(
+            [py_exe, "-B", "-m", "ensurepip", "--upgrade"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            creationflags=flags,
+        )
+
+
+def _slim_venv_if_present(app_root: Path = APP_ROOT) -> None:
+    venv_dir = app_root / "logic" / ".venv"
+    app_py = app_root / "app.py"
+    if not venv_dir.is_dir() or not app_py.is_file():
+        return
+    try:
+        import importlib.util as _ilu
+        sys.dont_write_bytecode = True
+        spec = _ilu.spec_from_file_location("_fm_app_slim", app_py)
+        if spec is not None and spec.loader is not None:
+            mod = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if hasattr(mod, "slim_venv_bloat"):
+                mod.slim_venv_bloat(venv_dir)
+    except Exception:
+        pass
+
+
 def upgrade_pypi_packages(packages: list[str]) -> dict[str, Any]:
     """Manually upgrade allowed runtime libraries cleanly with --no-cache-dir (zero leftovers)."""
     targets: list[str] = []
@@ -703,12 +767,14 @@ def upgrade_pypi_packages(packages: list[str]) -> dict[str, Any]:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    _ensure_pip_for_python(sys.executable, env, flags)
     cmd = [sys.executable, "-B", "-m", "pip", "install", "--upgrade", "--no-cache-dir", *targets]
     res = subprocess.run(cmd, capture_output=True, text=True, env=env, creationflags=flags)
     if res.returncode != 0:
         err = (res.stderr or res.stdout or "pip upgrade failed").strip().splitlines()
         tail = err[-1] if err else "pip upgrade failed"
         raise RuntimeError(tail)
+    _slim_venv_if_present(APP_ROOT)
     importlib.invalidate_caches()
     return {
         "ok": True,
@@ -805,7 +871,12 @@ def _spawn_post_exit_pip_and_relaunch(
         "print(f'[FMPYTHONSCOUT] {desc} (please wait — FMPYTHONSCOUT will reopen automatically)...', flush=True)\n"
         "env = dict(os.environ)\n"
         "env['PYTHONDONTWRITEBYTECODE'] = '1'\n"
+        "chk = subprocess.run([py, '-B', '-m', 'pip', '--version'], cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "if chk.returncode != 0:\n"
+        "    subprocess.run([py, '-B', '-m', 'ensurepip', '--upgrade'], cwd=cwd, env=env)\n"
         "res = subprocess.run([py, '-B', '-m', 'pip', 'install', '--no-cache-dir', *pip_args], cwd=cwd, env=env)\n"
+        "if res.returncode == 0:\n"
+        "    subprocess.run([py, '-B', '-c', 'import app; app.slim_venv_bloat()'], cwd=cwd, env=env)\n"
         "if res.returncode != 0:\n"
         "    msg = f'{desc} failed. Check your internet connection and try again.'\n"
         "    print(f'[FMPYTHONSCOUT] ERROR: {msg}', flush=True)\n"

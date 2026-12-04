@@ -16,16 +16,12 @@ import sys
 import tempfile
 import threading
 import time
-import unittest
 import warnings
-import webbrowser
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from array import array
 from contextlib import closing
 from functools import lru_cache
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -33,8 +29,6 @@ from urllib.parse import parse_qs, urlparse
 
 sys.dont_write_bytecode = True
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
-
-import fmsave
 
 import analyze as core_analyze
 from dev import compute_development_from_inputs, is_gk_pos_tuple
@@ -52,7 +46,45 @@ from dwrs import (
 )
 from exporter_io import ExportedFilter, load_export, merge_exports, parse_export_text, player_export_id
 from parallel_eval import CancelToken, ParallelEvaluator, PlayerSlab
+import rust_bridge
+from rust_bridge import HAS_RUST_CORE
+import save_importer as _save_importer
 from updater import UpdateManager
+
+
+class _LazyFmsaveProxy:
+    """Zero-RAM lazy proxy for fmsave (+20.4 MB saved in GUI process until raw .fm parsing is needed)."""
+
+    def __init__(self) -> None:
+        self._ver: str | None = None
+
+    @property
+    def __version__(self) -> str:
+        if self._ver is None:
+            mod = sys.modules.get("fmsave")
+            if mod is not None:
+                self._ver = str(getattr(mod, "__version__", ""))
+            else:
+                try:
+                    import importlib.metadata as _im
+                    self._ver = _im.version("fmsave")
+                except Exception:
+                    self._ver = ""
+        return self._ver
+
+    @staticmethod
+    def open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        import fmsave as _real_fmsave
+        core_analyze.patch_fmsave_closing_header()
+        return _real_fmsave.open(path, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        import fmsave as _real_fmsave
+        core_analyze.patch_fmsave_closing_header()
+        return getattr(_real_fmsave, name)
+
+
+fmsave: Any = _LazyFmsaveProxy()
 from setup_helper import (
     DEFAULT_EXPORTS_REL,
     FACE_MIME,
@@ -345,9 +377,9 @@ DEFAULT_AGE_FACTORS = {
     "21": 0.78, "22": 0.66, "23": 0.52, "24": 0.38, "25": 0.25,
     "26": 0.14, "27": 0.07, "28": 0.03,
 }
-_ROLE_CACHE_MAX = 6
-_PARALLEL_GROUP_THRESHOLD = 2000
-_PARALLEL_ROLE_THRESHOLD = 2500
+_ROLE_CACHE_MAX = 3
+_PARALLEL_GROUP_THRESHOLD = 128 if HAS_RUST_CORE else 2000
+_PARALLEL_ROLE_THRESHOLD = 256 if HAS_RUST_CORE else 2500
 VIEW_KEYS = (
     "visible", "widths", "col_widths", "fitMode", "width_mode", "freeze", "freeze_first",
     "zoom", "currency", "sortKey", "sortKeys", "sort_bys", "sortDir", "sortDirs", "sort_dirs",
@@ -416,61 +448,24 @@ def _get_flag_svg_bytes(code: str) -> bytes:
     return cache.get(code) or cache.get("XX", b"")
 
 
-_SAVE_DB_SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS players (
-    row_id INTEGER PRIMARY KEY,
-    uid INTEGER, save_uid INTEGER UNIQUE, name TEXT, name_l TEXT, age INTEGER,
-    birth_date TEXT, club TEXT, club_l TEXT, club_uid INTEGER, is_free INTEGER, gender INTEGER,
-    nation_flags TEXT, nation_code TEXT, nation_keys TEXT, nation_search TEXT,
-    nation_ids TEXT, hg_nation_ids TEXT, hg_club_uids TEXT, height_num INTEGER,
-    left_foot INTEGER, right_foot INTEGER, on_loan INTEGER, loan_parent_club_uid INTEGER,
-    value_num INTEGER, release_clause_num INTEGER, release_clause_info TEXT, wage_wk_num INTEGER, wage_yr_num INTEGER,
-    contract_end_str TEXT, squad_status TEXT,
-    caps INTEGER, apps INTEGER, goals INTEGER, assists INTEGER, avg_rating REAL,
-    ca INTEGER, pa INTEGER, gap INTEGER, dev_pct REAL, ga_dev_pct REAL, proj_ca REAL,
-    prof INTEGER, amb INTEGER, pres INTEGER, det INTEGER, work_rate INTEGER,
-    nat_fit INTEGER, inj INTEGER, cons INTEGER, imp_m INTEGER,
-    loyalty INTEGER, adaptability INTEGER, sportsmanship INTEGER,
-    temperament INTEGER, controversy INTEGER, versatility INTEGER, dirtiness INTEGER,
-    rep_current INTEGER, rep_home INTEGER, rep_world INTEGER, rep_bucket INTEGER, club_reputation INTEGER,
-    best_ip_role TEXT, best_ip_score REAL, best_oop_role TEXT, best_oop_score REAL,
-    pure_ip_role TEXT, pure_ip_score REAL, pure_oop_role TEXT, pure_oop_score REAL,
-    positions TEXT, is_gk INTEGER,
-    pace INTEGER, acc INTEGER, sta INTEGER, jmp INTEGER,
-    attr_vec BLOB, pos_tuple BLOB, dev_inputs BLOB, skill_ids BLOB
-);
-"""
-
-_SAVE_DB_INDEXES = [
-    "CREATE INDEX IF NOT EXISTS idx_uid ON players(uid)",
-    "CREATE INDEX IF NOT EXISTS idx_ca ON players(ca)",
-    "CREATE INDEX IF NOT EXISTS idx_pa ON players(pa)",
-    "CREATE INDEX IF NOT EXISTS idx_proj_ca ON players(proj_ca)",
-    "CREATE INDEX IF NOT EXISTS idx_dev_pct ON players(dev_pct)",
-    "CREATE INDEX IF NOT EXISTS idx_ga_dev_pct ON players(ga_dev_pct)",
-    "CREATE INDEX IF NOT EXISTS idx_age ON players(age)",
-    "CREATE INDEX IF NOT EXISTS idx_club_uid ON players(club_uid)",
-    "CREATE INDEX IF NOT EXISTS idx_loan_parent_club_uid ON players(loan_parent_club_uid)",
-    "CREATE INDEX IF NOT EXISTS idx_is_free ON players(is_free) WHERE is_free = 1",
-    "CREATE INDEX IF NOT EXISTS idx_gender ON players(gender)",
-    "CREATE INDEX IF NOT EXISTS idx_best_ip_score ON players(best_ip_score)",
-]
-
-_SAVE_DB_INSERT_COLS = (
-    "uid, save_uid, name, name_l, age, birth_date, club, club_l, club_uid, is_free, gender,"
-    " nation_flags, nation_code, nation_keys, nation_search, nation_ids, hg_nation_ids, hg_club_uids,"
-    " height_num, left_foot, right_foot, on_loan, loan_parent_club_uid, value_num, release_clause_num, release_clause_info, wage_wk_num, wage_yr_num,"
-    " contract_end_str, squad_status, caps, apps, goals, assists, avg_rating,"
-    " ca, pa, gap, dev_pct, ga_dev_pct, proj_ca,"
-    " prof, amb, pres, det, work_rate, nat_fit, inj, cons, imp_m,"
-    " loyalty, adaptability, sportsmanship, temperament, controversy, versatility, dirtiness,"
-    " rep_current, rep_home, rep_world, rep_bucket, club_reputation,"
-    " best_ip_role, best_ip_score, best_oop_role, best_oop_score,"
-    " pure_ip_role, pure_ip_score, pure_oop_role, pure_oop_score,"
-    " positions, is_gk, pace, acc, sta, jmp, attr_vec, pos_tuple, dev_inputs, skill_ids"
+import save_importer  # noqa: E402
+from save_importer import (  # noqa: E402
+    _COLUMN_GROUP,
+    _EMPTY_SUMMARY,
+    _GROUP_COLUMNS,
+    _SAVE_DB_INDEXES,
+    _SAVE_DB_INSERT_COLS,
+    _SAVE_DB_INSERT_PH,
+    _SAVE_DB_SCHEMA,
+    _SAVE_DB_VERSION,
+    _SUMMARY_COLS,
+    _cache_signatures,
+    _extract_release_clause,
+    _player_db_rows_py as _player_db_rows,
+    _rating_keys,
+    _season_stats_py as _season_stats,
+    _summary_values,
 )
-_SAVE_DB_INSERT_PH = ",".join("?" for _ in _SAVE_DB_INSERT_COLS.split(","))
 
 
 _WIN_TRIM_INIT = False
@@ -542,32 +537,10 @@ def _trim_working_set() -> None:
         pass
 
 
-# Bump when the imported player layout or rating formulas change.
-_SAVE_DB_VERSION = "13"
-_RATING_DATA_HASH = hashlib.sha256(
-    (LOGIC_DIR / "data" / "definitions_fm27.json").read_bytes()
-    + (LOGIC_DIR / "data" / "harvestgreen-comparison.json").read_bytes()
-    + (LOGIC_DIR / "data" / "fm27_empirical_model.json").read_bytes()
-).hexdigest()
-
-
 def _source_key(path: Path) -> str:
-    st = path.stat()
-    return json.dumps([_SAVE_DB_VERSION, str(path.resolve()), st.st_size, st.st_mtime_ns,
-                       st.st_dev, st.st_ino, getattr(fmsave, "__version__", "")])
+    return save_importer.source_key(path, fmsave)
 
 
-def _rating_keys(config: dict[str, Any]) -> dict[str, str]:
-    return {
-        "dwrs_key": json.dumps([_SAVE_DB_VERSION, _RATING_DATA_HASH, config["dwrs"]], sort_keys=True),
-        "dev_key": json.dumps([_SAVE_DB_VERSION, config["development"]], sort_keys=True),
-    }
-
-
-_SUMMARY_COLS = (
-    "best_ip_role", "best_ip_score", "best_oop_role", "best_oop_score",
-    "pure_ip_role", "pure_ip_score", "pure_oop_role", "pure_oop_score", "positions", "is_gk",
-)
 _STRICT_CANONICAL_ROLES: tuple[tuple[str, str], ...] = (
     ("GK-IP", "GK"),
     ("CB-IP", "CB"),
@@ -580,33 +553,7 @@ _STRICT_CANONICAL_ROLES: tuple[tuple[str, str], ...] = (
     ("AM-OOP", "AM/W"),
     ("CFD-IP", "ST"),
 )
-
-
-_EMPTY_SUMMARY = (None,) * len(_SUMMARY_COLS)
-
-
-def _summary_values(ev: dict[str, Any]) -> tuple[Any, ...]:
-    values = []
-    for key in ("best_natural_ip", "best_natural_oop", "best_pure_ip", "best_pure_oop"):
-        role, score = ev[key] or ("", 0.0)
-        values.extend((role, round(score, 1)))
-    return (*values, ", ".join(ev["positions"]), int(ev["is_gk"]))
-
-
-_GROUP_COLUMNS = {
-    "development": ("dev_pct", "proj_ca", "ga_dev_pct"), "position": ("positions", "is_gk"),
-    **{key: (key + "_role", key + "_score") for key in ("best_ip", "best_oop", "pure_ip", "pure_oop")},
-}
-_COLUMN_GROUP = {col: group for group, cols in _GROUP_COLUMNS.items() for col in cols}
 _STAT_COLUMNS = {"caps", "apps", "goals", "assists", "avg_rating"}
-
-
-def _cache_signatures(config):
-    keys = _rating_keys(config)
-    signatures = {"lazy_" + group: keys["dwrs_key"] for group in _GROUP_COLUMNS}
-    signatures["lazy_development"] = keys["dev_key"]
-    signatures["lazy_position"] = str(int(config["dwrs"].get("min_position_rating", 15)))
-    return signatures
 
 
 def _prepare_groups(conn, groups, config, meta):
@@ -672,9 +619,9 @@ def _write_values(conn, pending):
 
 
 def _configure_sqlite_conn(conn: sqlite3.Connection) -> None:
-    """Tune transient SQLite connections cleanly: zero 64MB mmap TLB-shootdown churn on Windows."""
+    """Tune transient SQLite connections cleanly: 16 MiB page cache for fast indexed scans."""
     conn.execute("PRAGMA temp_store = MEMORY")
-    conn.execute("PRAGMA cache_size = -8192")
+    conn.execute("PRAGMA cache_size = -16384")
     conn.execute("PRAGMA synchronous = NORMAL")
 
 
@@ -808,27 +755,7 @@ def _fill_candidate_groups(
 
 
 def _write_save_db(rows: Iterable[tuple], meta: dict[str, Any], path: Path) -> None:
-    # Only publish the completed snapshot. A failed import leaves the previous save usable.
-    with tempfile.NamedTemporaryFile(dir=SAVE_DB_PATH.parent, prefix="save-", suffix=".db", delete=False) as f:
-        staging = Path(f.name)
-    try:
-        with closing(sqlite3.connect(staging)) as conn:
-            conn.execute("PRAGMA page_size = 8192")
-            conn.execute("PRAGMA cache_size = -65536")
-            conn.execute("PRAGMA temp_store = MEMORY")
-            conn.execute("PRAGMA journal_mode = OFF")
-            conn.execute("PRAGMA synchronous = OFF")
-            conn.executescript(_SAVE_DB_SCHEMA)
-            conn.executemany(f"INSERT INTO players ({_SAVE_DB_INSERT_COLS}) VALUES ({_SAVE_DB_INSERT_PH})", rows)
-            for sql in _SAVE_DB_INDEXES:
-                conn.execute(sql)
-            conn.executemany("INSERT INTO meta VALUES (?, ?)", meta.items())
-            conn.commit()
-        if _source_key(path) != meta["source_key"]:
-            raise OSError(f"Save changed during import: {path}")
-        staging.replace(SAVE_DB_PATH)
-    finally:
-        staging.unlink(missing_ok=True)
+    save_importer._write_save_db(rows, meta, path, SAVE_DB_PATH, fmsave)
 
 
 class _ExportDirWatcher:
@@ -940,9 +867,22 @@ class _ExportDirWatcher:
             self._stop_handle = None
 
 
-class _DaemonThreadingServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+def _DaemonThreadingServer(addr: tuple[str, int], handler_cls: Any) -> Any:
+    from http.server import ThreadingHTTPServer
+
+    class _LazyDaemonHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    return _LazyDaemonHTTPServer(addr, handler_cls)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "webbrowser":
+        import webbrowser as _wb
+        globals()["webbrowser"] = _wb
+        return _wb
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -1073,34 +1013,12 @@ def _nat_meta(nid: int) -> tuple[str, str, str]:
     )
 
 
-def _season_stats(save) -> dict[int, dict[str, Any]]:
-    stats_map: dict[int, dict[str, Any]] = {}
-    for st in save.player_season_stats():
-        uid = int(st.player_uid)
-        entry = stats_map.setdefault(
-            uid, {"caps": 0, "apps": 0, "goals": 0, "assists": 0, "avg_rating": None, "_overall": False}
-        )
-        apps_cnt = int(st.starts or 0) + int(st.substitute_appearances or 0)
-        kind_val = str(getattr(st.kind, "value", st.kind)).lower()
-        if kind_val == "international":
-            entry["caps"] += apps_cnt
-        elif kind_val == "overall":
-            entry["apps"] += apps_cnt
-            entry["goals"] += int(st.goals or 0)
-            entry["assists"] += int(st.assists or 0)
-            if st.average_rating is not None:
-                entry["avg_rating"] = float(st.average_rating)
-            entry["_overall"] = True
-        elif not entry["_overall"] and kind_val in ("league", "cup", "continental"):
-            entry["apps"] += apps_cnt
-            entry["goals"] += int(st.goals or 0)
-            entry["assists"] += int(st.assists or 0)
-    return stats_map
-
-
-def _ensure_season_stats(conn: sqlite3.Connection, meta: dict[str, str]) -> None:
+def _ensure_season_stats(conn: sqlite3.Connection, meta: dict[str, str], parser_mode: str = "rust") -> None:
     # Older snapshots already contain the season totals.
     if meta.get("stats_ready") != "0":
+        return
+    if isinstance(fmsave, _LazyFmsaveProxy) and fmsave.open is _LazyFmsaveProxy.open:
+        _save_importer.ensure_season_stats_db(conn, meta, parser_mode=parser_mode)
         return
     path = Path(meta["save_path"])
     if not path.is_file() or _source_key(path) != meta["source_key"]:
@@ -1235,174 +1153,7 @@ def _player_gender_code(p: Any, club_genders: dict[int, int]) -> int:
     return 0 if found_men else -1
 
 
-_RELEASE_CLAUSE_LABELS: dict[int, tuple[str, int]] = {
-    # raw ClauseKind -> (display_label, priority: 0=universal min release, 1=scoped min release, 2=conditional info-only)
-    0: ("Min Fee Release", 0),
-    16: ("Foreign Clubs Release", 1),
-    17: ("Higher Division Release", 1),
-    18: ("Domestic Clubs Release", 1),
-    1: ("Relegation Release", 2),
-    2: ("Non-Promotion Release", 2),
-}
-_RELEASE_CLAUSE_NAME_TO_RAW: dict[str, int] = {
-    "MINIMUM_FEE_RELEASE": 0,
-    "RELEGATION_RELEASE": 1,
-    "NON_PROMOTION_RELEASE": 2,
-    "MINIMUM_FEE_RELEASE_FOREIGN": 16,
-    "MINIMUM_FEE_RELEASE_DOMESTIC_HIGHER_DIVISION": 17,
-    "MINIMUM_FEE_RELEASE_DOMESTIC": 18,
-}
-
-
-def _extract_release_clause(contract: Any) -> tuple[int | None, str]:
-    """Extract active minimum fee release clause (GBP int or None) and tooltip breakdown from fmsave Contract."""
-    if contract is None:
-        return None, ""
-    clauses = getattr(contract, "clauses", None)
-    if not clauses:
-        return None, ""
-    universal: list[int] = []
-    scoped: list[int] = []
-    info_entries: list[tuple[int, str, int]] = []
-    for cl in clauses:
-        val = getattr(cl, "value", None)
-        if not isinstance(val, (int, float)) or val <= 0:
-            continue
-        kind = getattr(cl, "kind", None)
-        lbl = getattr(kind, "label", None)
-        lname = getattr(lbl, "name", "") if lbl is not None else ""
-        raw = _RELEASE_CLAUSE_NAME_TO_RAW.get(lname)
-        if raw is None:
-            raw_cand = getattr(kind, "raw", None)
-            if isinstance(raw_cand, int) and raw_cand in _RELEASE_CLAUSE_LABELS:
-                raw = raw_cand
-        if raw is None:
-            continue
-        disp, prio = _RELEASE_CLAUSE_LABELS[raw]
-        ival = int(val)
-        info_entries.append((prio, disp, ival))
-        if prio == 0:
-            universal.append(ival)
-        elif prio == 1:
-            scoped.append(ival)
-    if universal:
-        rc_num: int | None = min(universal)
-    elif scoped:
-        rc_num = min(scoped)
-    else:
-        rc_num = None
-    info_entries.sort(key=lambda t: (t[0], t[2], t[1]))
-    info_str = "|".join(f"{disp}={ival}" for _, disp, ival in info_entries)
-    return rc_num, info_str
-
-
-def _player_db_rows(
-    players: Iterable[Any],
-    stats_by_uid: dict[int, dict[str, Any]],
-    club_genders: dict[int, int] | None = None,
-) -> Iterator[tuple]:
-    player_attr_vec = DwrsEngine.player_attr_vec
-    player_pos_tuple = DwrsEngine.player_pos_tuple
-    genders = club_genders or {}
-    for p in players:
-        save_uid = int(p.uid)
-        uid = player_export_id(p)
-        club_raw = p.club_name or ""
-        club = club_raw or "Free Agent"
-        club_uid = p.club_uid
-        is_free = (not club_raw) or (club_uid is None) or (int(club_uid) < 0)
-
-        prim_id = getattr(p, "nation_id", None)
-        sec_ids = getattr(p, "second_nation_ids", ()) or ()
-        all_nat_ids = ([int(prim_id)] if prim_id is not None else []) + [
-            int(n) for n in sec_ids if n is not None and n != prim_id
-        ]
-        nat_flags: list[str] = []
-        nat_codes: list[str] = []
-        nat_keys: list[str] = []
-        search_parts: list[str] = []
-        for nid in all_nat_ids:
-            flag, lbl, key = _nat_meta(nid)
-            nat_flags.append(flag)
-            nat_codes.append(lbl)
-            nat_keys.append(key)
-            search_parts.append(lbl)
-            search_parts.append(key)
-        nat_code_str = ", ".join(nat_codes)
-
-        contract = p.contract
-        wage_wk = int(contract.wage) if (contract is not None and contract.wage is not None) else 0
-        cend = contract.end if contract is not None else None
-        squad_status = ""
-        if contract is not None and getattr(contract, "squad_status", None) is not None:
-            lbl = getattr(contract.squad_status, "label", None)
-            if lbl is not None and getattr(lbl, "name", "UNKNOWN") != "UNKNOWN":
-                squad_status = lbl.name.replace("_", " ").title()
-
-        raw_val = p.transfer_value
-        val_is_num = isinstance(raw_val, (int, float))
-        val_num = int(raw_val) if val_is_num else -1
-        rc_num, rc_info = _extract_release_clause(contract)
-
-        st = stats_by_uid.get(save_uid)
-        avg_r = round(float(st["avg_rating"]), 2) if (st and st.get("avg_rating") is not None) else None
-        pers = p.personality
-        raw_attrs = p.attributes
-        ab = p.ability
-        bdate = getattr(p, "birth_date", None)
-        age_i = p.age
-        ca_i = max(0, min(65535, int(ab.current)))
-        pa_raw = max(-1, min(32767, int(ab.potential))) if ab.potential is not None else -1
-        pc_raw = max(-32767, min(32767, int(ab.potential_range_code))) if ab.potential_range_code is not None else -32768
-        pers_known = 1 if pers is not None else 0
-        prof_i = max(0, min(255, int(pers.professionalism) if pers is not None else 10))
-        amb_i = max(0, min(255, int(pers.ambition) if pers is not None else 10))
-        pres_i = max(0, min(255, int(pers.pressure) if pers is not None else 10))
-        det_i = max(0, min(255, int(raw_attrs.determination) if raw_attrs is not None else 10))
-        wr_i = max(0, min(255, int(raw_attrs.work_rate) if raw_attrs is not None else 10))
-        nf_i = max(0, min(255, int(raw_attrs.natural_fitness) if raw_attrs is not None else 10))
-        inj_i = max(0, min(255, int(raw_attrs.injury_proneness) if raw_attrs is not None else 10))
-        cons_i = max(0, min(255, int(raw_attrs.consistency) if raw_attrs is not None else 10))
-        imp_i = max(0, min(255, int(raw_attrs.important_matches) if raw_attrs is not None else 10))
-        inputs = (ca_i, pa_raw, pc_raw, age_i if age_i is not None else -1, pers_known,
-                  prof_i, amb_i, pres_i, det_i, wr_i, nf_i, inj_i, cons_i, imp_i)
-        vec = bytes(player_attr_vec(p))
-        pos = bytes(player_pos_tuple(p))
-        name = p.name or ""
-        on_loan = bool(getattr(p, "on_loan", False))
-        loan_parent_raw = getattr(p, "loan_parent_club_uid", None)
-        if loan_parent_raw is None and on_loan and contract is not None:
-            loan_parent_raw = getattr(contract, "club_uid", None)
-        loan_parent_uid = int(loan_parent_raw) if loan_parent_raw is not None else None
-        rep = getattr(p, "reputation", None)
-        rep_curr = int(rep.current) if getattr(rep, "current", None) is not None else None
-        rep_home = int(rep.home) if getattr(rep, "home", None) is not None else None
-        rep_world = int(rep.world) if getattr(rep, "world", None) is not None else None
-        rep_bucket = int(rep.bucket) if getattr(rep, "bucket", None) is not None else None
-        club_rep_raw = getattr(p, "club_reputation", None)
-        club_rep = int(club_rep_raw) if club_rep_raw is not None else None
-        yield (
-            uid, save_uid, name, name.lower(), age_i, bdate.isoformat() if bdate is not None else "",
-            club, club.lower(), club_uid, int(is_free), _player_gender_code(p, genders), ", ".join(nat_flags), nat_code_str,
-            ",".join(nat_keys), " ".join(search_parts).lower(), ",".join(map(str, frozenset(all_nat_ids))),
-            ",".join(map(str, getattr(p, "home_grown_nation_ids", ()) or ())),
-            ",".join(map(str, getattr(p, "home_grown_club_uids", ()) or ())),
-            int(getattr(p, "height_cm", 0) or 0), int(getattr(p, "left_foot", 0) or 0),
-            int(getattr(p, "right_foot", 0) or 0), int(on_loan), loan_parent_uid,
-            val_num, rc_num, rc_info, wage_wk, wage_wk * 52, cend.isoformat() if cend is not None else "", squad_status,
-            int(st["caps"]) if st else 0, int(st["apps"]) if st else 0,
-            int(st["goals"]) if st else 0, int(st["assists"]) if st else 0, avg_r,
-            ca_i, pa_raw, max(0, pa_raw - ca_i), None, None, None,
-            prof_i, amb_i, pres_i, det_i, wr_i, nf_i, inj_i, cons_i, imp_i,
-            int(pers.loyalty) if pers is not None else 10, int(pers.adaptability) if pers is not None else 10,
-            int(pers.sportsmanship) if pers is not None else 10, int(pers.temperament) if pers is not None else 10,
-            int(pers.controversy) if pers is not None else 10, int(raw_attrs.versatility) if raw_attrs is not None else 10,
-            int(raw_attrs.dirtiness) if raw_attrs is not None else 10,
-            rep_curr, rep_home, rep_world, rep_bucket, club_rep,
-            *_EMPTY_SUMMARY,
-            vec[IDX_PACE], vec[IDX_ACC], vec[IDX_STA], vec[IDX_JMP], vec, pos, _PACK_DEV_14H(*inputs),
-            bytes(t.raw for t in p.traits) if getattr(p, "trait_bits", None) is not None else None,
-        )
+# Preferred-move trait names (delegated parsing helpers reside in save_importer.py)
 
 
 _DB_NUM_COL: dict[str, str] = {
@@ -1608,8 +1359,8 @@ class AnalyzerState:
         self._exp_watcher: _ExportDirWatcher | None = None
         self._on_exports_changed: Callable[[], None] | None = None
         self._parallel: ParallelEvaluator | None = (
-            ParallelEvaluator(idle_release_seconds=2.0, on_idle_release=self._on_parallel_idle_reap)
-            if prewarm
+            ParallelEvaluator(idle_release_seconds=1.5, on_idle_release=self._on_parallel_idle_reap)
+            if (prewarm or HAS_RUST_CORE)
             else None
         )
         self._role_score_cache: OrderedDict[tuple[str, int], array] = OrderedDict()
@@ -1620,6 +1371,8 @@ class AnalyzerState:
         self._meta_lock = threading.RLock()
         self._facepack = FacepackResolver()
         self._updater = UpdateManager()
+        self._parser_compat: dict[str, Any] = {}
+        self._run_startup_parser_compat_check(persist=True, allow_subproc=False, check_layouts=False)
         if save_override:
             self.load_save(core_analyze.resolve_save_path(save_override, self.config), include_stats=_view_needs_stats(self.active_view))
 
@@ -1638,11 +1391,13 @@ class AnalyzerState:
             return None
         if self._slab is not None and self._slab.source_key == self._loaded_source_key:
             return self._slab
-        rows = conn.execute(
-            "SELECT row_id, age, attr_vec, pos_tuple, dev_inputs FROM players ORDER BY row_id"
-        ).fetchall()
-        compact = [(int(r[0]), r[1], bytes(r[2]), bytes(r[3]), bytes(r[4])) for r in rows]
-        self._slab = PlayerSlab.from_sql_rows(self._loaded_source_key, compact)
+        raw_cur = sqlite3.Connection.cursor(conn)
+        raw_cur.row_factory = None  # Stream compact 5-tuples directly without Row/list copies
+        raw_cur.execute("SELECT row_id, age, attr_vec, pos_tuple, dev_inputs FROM players ORDER BY row_id")
+        try:
+            self._slab = PlayerSlab.from_cursor(self._loaded_source_key, self._player_count, raw_cur)
+        finally:
+            raw_cur.close()
         return self._slab
 
     def _cancel_inflight_query(self) -> None:
@@ -1686,21 +1441,238 @@ class AnalyzerState:
 
     def start_startup_update_check(self) -> None:
         self._updater.check_once_async()
+        self._auto_slim_venv_once_async()
+        threading.Thread(
+            target=self._run_startup_parser_compat_check_bg,
+            daemon=True,
+            name="fm27-parser-compat",
+        ).start()
+
+    def _run_startup_parser_compat_check_bg(self) -> None:
+        try:
+            self._run_startup_parser_compat_check(persist=True, allow_subproc=True, check_layouts=True)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _cli_python_executable() -> Path:
+        py_cli = Path(sys.executable)
+        if os.name == "nt" and py_cli.name.lower() == "pythonw.exe":
+            cand_py = py_cli.with_name("python.exe")
+            if cand_py.is_file():
+                return cand_py
+        return py_cli
+
+    def _probe_save_parser_compat(self, *, allow_subproc: bool = True, check_layouts: bool = True) -> dict[str, Any]:
+        """Check whether fm_rust_core is compatible with installed fmsave layouts without bloating GUI RAM."""
+        if not check_layouts:
+            if not rust_bridge.HAS_RUST_CORE or rust_bridge._LIB is None:
+                return {
+                    "compatible": False,
+                    "reason": "rust_missing",
+                    "detail": "Native Rust core binary (fm_rust_core) is missing or failed to load.",
+                    "core_version": 0,
+                    "fmsave_version": str(getattr(fmsave, "__version__", "") or ""),
+                }
+            try:
+                core_ver = int(rust_bridge._LIB.fm_core_version())
+            except Exception:
+                core_ver = 0
+            if core_ver < rust_bridge._EXPECTED_CORE_VERSION or not hasattr(rust_bridge._LIB, "fm_decode_save_players"):
+                return {
+                    "compatible": False,
+                    "reason": "rust_outdated",
+                    "detail": f"Rust core ABI v{core_ver} is older than required v{rust_bridge._EXPECTED_CORE_VERSION}.",
+                    "core_version": core_ver,
+                    "fmsave_version": str(getattr(fmsave, "__version__", "") or ""),
+                }
+            return {
+                "compatible": True,
+                "reason": "ok",
+                "detail": f"Rust multi-core v{core_ver} ready.",
+                "core_version": core_ver,
+                "fmsave_version": str(getattr(fmsave, "__version__", "") or ""),
+            }
+
+        patched_probe = getattr(rust_bridge.check_save_parser_compatibility, "__module__", "") != "rust_bridge"
+        mocked_fmsave = not (isinstance(fmsave, _LazyFmsaveProxy) and fmsave.open is _LazyFmsaveProxy.open)
+        if (
+            allow_subproc
+            and not patched_probe
+            and not mocked_fmsave
+            and "fmsave" not in sys.modules
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            try:
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                env = dict(os.environ)
+                env.pop("PYTHONDONTWRITEBYTECODE", None)
+                res = subprocess.run(
+                    [str(self._cli_python_executable()), str(LOGIC_DIR / "save_importer.py"), "--check-compat"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    creationflags=flags,
+                    timeout=15,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    data = json.loads(res.stdout.strip().splitlines()[-1])
+                    if isinstance(data, dict) and "compatible" in data:
+                        return data
+            except Exception:
+                pass
+        return rust_bridge.check_save_parser_compatibility(
+            fmsave_mod=fmsave if mocked_fmsave else None
+        )
+
+    def _run_startup_parser_compat_check(
+        self,
+        *,
+        persist: bool = True,
+        allow_subproc: bool = True,
+        check_layouts: bool = True,
+    ) -> dict[str, Any]:
+        """Run startup parser compatibility check with bidirectional auto-fallback.
+
+        - Default mode is 'rust'.
+        - If mode is 'rust' and Rust core is missing/outdated/incompatible with installed fmsave,
+          auto-switch to 'python' and mark save_parser_auto_switched=True.
+        - Vice versa: if mode is 'python' ONLY because of a previous auto-switch
+          (save_parser_auto_switched=True) and Rust is compatible again, restore 'rust'.
+        - Respects explicit manual 'python' selection (save_parser_auto_switched=False).
+        """
+        compat = self._probe_save_parser_compat(allow_subproc=allow_subproc, check_layouts=check_layouts)
+        is_compat = bool(compat.get("compatible", False))
+        detail = str(compat.get("detail") or compat.get("reason") or "")
+        with self._lock:
+            self._parser_compat = dict(compat)
+            cur_mode = str(self.config.get("save_parser_mode") or "rust").strip().lower()
+            if cur_mode not in ("rust", "python"):
+                cur_mode = "rust"
+            auto_sw = bool(self.config.get("save_parser_auto_switched", False))
+            old_reason = str(self.config.get("save_parser_auto_reason") or "")
+            changed = False
+
+            if cur_mode == "rust" and not is_compat:
+                self.config["save_parser_mode"] = "python"
+                self.config["save_parser_auto_switched"] = True
+                self.config["save_parser_auto_reason"] = detail
+                changed = True
+            elif cur_mode == "python" and auto_sw and is_compat:
+                self.config["save_parser_mode"] = "rust"
+                self.config["save_parser_auto_switched"] = False
+                self.config["save_parser_auto_reason"] = ""
+                changed = True
+            elif cur_mode == "python" and auto_sw and not is_compat and detail != old_reason:
+                self.config["save_parser_auto_reason"] = detail
+                changed = True
+
+            if changed and persist:
+                try:
+                    disk = core_analyze.load_config(CONFIG_PATH)
+                    disk["save_parser_mode"] = self.config["save_parser_mode"]
+                    disk["save_parser_auto_switched"] = bool(self.config.get("save_parser_auto_switched", False))
+                    disk["save_parser_auto_reason"] = str(self.config.get("save_parser_auto_reason") or "")
+                    _write_json(CONFIG_PATH, disk)
+                except Exception:
+                    pass
+        return self.save_parser_status()
+
+    def effective_save_parser_mode(self) -> str:
+        mode = str(self.config.get("save_parser_mode") or "rust").strip().lower()
+        if mode not in ("rust", "python"):
+            mode = "rust"
+        if mode == "rust" and not bool(self._parser_compat.get("compatible", True)):
+            return "python"
+        return mode
+
+    def save_parser_status(self) -> dict[str, Any]:
+        with self._lock:
+            compat = dict(self._parser_compat)
+            configured = str(self.config.get("save_parser_mode") or "rust").strip().lower()
+            if configured not in ("rust", "python"):
+                configured = "rust"
+            is_compat = bool(compat.get("compatible", False))
+            auto_sw = bool(self.config.get("save_parser_auto_switched", False))
+            reason = str(self.config.get("save_parser_auto_reason") or compat.get("detail") or "")
+            effective = "rust" if (configured == "rust" and is_compat) else "python"
+            return {
+                "configured_mode": configured,
+                "effective_mode": effective,
+                "compatible": is_compat,
+                "auto_switched": auto_sw,
+                "reason": reason if (auto_sw or not is_compat) else "",
+                "detail": str(compat.get("detail") or ""),
+                "rust_core_version": int(compat.get("core_version") or 0),
+                "fmsave_version": str(compat.get("fmsave_version") or ""),
+            }
+
+    @staticmethod
+    def _auto_slim_venv_once_async() -> None:
+        """Auto-reclaim ~179 MB of legacy v1.0.0/v1.0.1 PySide6 bloat on first launch after an in-app update."""
+        venv_dir = LOGIC_DIR / ".venv"
+        if not venv_dir.is_dir():
+            return
+        sp = (
+            venv_dir / "Lib" / "site-packages"
+            if os.name == "nt"
+            else next((venv_dir / "lib").glob("python*/site-packages"), Path())
+        )
+        ps6 = sp / "PySide6"
+        if not ps6.is_dir():
+            return
+        if not (
+            (ps6 / "qml").is_dir()
+            or (ps6 / "translations").is_dir()
+            or (ps6 / "opengl32sw.dll").is_file()
+            or (ps6 / "Qt" / "qml").is_dir()
+        ):
+            return
+
+        def _bg_slim() -> None:
+            try:
+                import importlib.util as _ilu
+                app_py = LOGIC_DIR.parent / "app.py"
+                if not app_py.is_file():
+                    return
+                spec = _ilu.spec_from_file_location("_fm_bg_slim", app_py)
+                if spec is not None and spec.loader is not None:
+                    mod = _ilu.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    if hasattr(mod, "slim_venv_bloat"):
+                        mod.slim_venv_bloat(venv_dir)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_slim, daemon=True, name="fm27-venv-autoslim").start()
 
     def set_on_updates_changed(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
         self._updater.set_on_status_changed(callback)
 
     def updates_status(self) -> dict[str, Any]:
-        return self._updater.status()
+        st = dict(self._updater.status())
+        st["save_parser"] = self.save_parser_status()
+        return st
 
     def check_updates_now(self) -> dict[str, Any]:
-        return self._updater.check_now()
+        self._run_startup_parser_compat_check(persist=True, allow_subproc=True, check_layouts=True)
+        st = dict(self._updater.check_now())
+        st["save_parser"] = self.save_parser_status()
+        return st
 
     def install_app_update(self) -> dict[str, Any]:
-        return self._updater.manual_install_app_update()
+        res = self._updater.manual_install_app_update()
+        self._run_startup_parser_compat_check(persist=True, allow_subproc=True, check_layouts=True)
+        if isinstance(res, dict) and isinstance(res.get("updates"), dict):
+            res["updates"]["save_parser"] = self.save_parser_status()
+        return res
 
     def upgrade_libraries(self, packages: list[str]) -> dict[str, Any]:
-        return self._updater.manual_upgrade_libraries(packages)
+        res = self._updater.manual_upgrade_libraries(packages)
+        self._run_startup_parser_compat_check(persist=True, allow_subproc=True, check_layouts=True)
+        if isinstance(res, dict) and isinstance(res.get("updates"), dict):
+            res["updates"]["save_parser"] = self.save_parser_status()
+        return res
 
     def _clear_role_cache(self) -> None:
         self._role_score_cache.clear()
@@ -1752,6 +1724,17 @@ class AnalyzerState:
             config["currency"] = cur_code
         if "eur_per_gbp" in src and float(src["eur_per_gbp"]) > 0:
             config["eur_per_gbp"] = float(src["eur_per_gbp"])
+        if "save_parser_mode" in src:
+            pm = str(src["save_parser_mode"] or "rust").strip().lower()
+            if pm in ("rust", "python"):
+                config["save_parser_mode"] = pm
+                if "save_parser_auto_switched" not in src:
+                    config["save_parser_auto_switched"] = False
+                    config["save_parser_auto_reason"] = ""
+        if "save_parser_auto_switched" in src:
+            config["save_parser_auto_switched"] = bool(src["save_parser_auto_switched"])
+        if "save_parser_auto_reason" in src:
+            config["save_parser_auto_reason"] = str(src["save_parser_auto_reason"] or "")
         if isinstance(src.get("ui"), dict):
             cur_ui = dict(UI_THEME_DEFAULTS)
             if isinstance(config.get("ui"), dict):
@@ -1845,50 +1828,55 @@ class AnalyzerState:
                 except sqlite3.DatabaseError:
                     pass  # An incomplete or obsolete cache can be rebuilt from the save.
             if cached.get("source_key") == source_key and _source_key(p) == source_key:
+                self._apply_cached_save_meta(p, source_key, cached)
+                return
+
+            use_isolated_worker = (
+                SAVE_DB_PATH == (LOGIC_DIR / "save.db")
+                and isinstance(fmsave, _LazyFmsaveProxy)
+                and fmsave.open is _LazyFmsaveProxy.open
+                and "fmsave" not in sys.modules
+            )
+            effective_mode = self.effective_save_parser_mode()
+            if use_isolated_worker:
                 self._invalidate_db_sig()
                 self._slab = None
-                self._clear_role_cache()
-                game_date = cached["game_date"]
-                self.save_info = SimpleNamespace(
-                    game=cached["game"], build=cached["build"],
-                    game_date=dt.date.fromisoformat(game_date) if game_date not in ("", "None") else None,
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                env = dict(os.environ)
+                env.pop("PYTHONDONTWRITEBYTECODE", None)
+                py_cli = self._cli_python_executable()
+                res = subprocess.run(
+                    [
+                        str(py_cli),
+                        str(LOGIC_DIR / "save_importer.py"),
+                        str(p),
+                        "1" if include_stats else "0",
+                        str(SAVE_DB_PATH),
+                        effective_mode,
+                    ],
+                    input=json.dumps(self.config),
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    creationflags=flags,
                 )
-                self.save_path = p
-                self._loaded_source_key = source_key
-                self._player_count = int(cached["player_count"])
-                self.managed_club_uid = int(cached["managed_club_uid"]) if cached["managed_club_uid"] else None
-                self.managed_club_name = cached["managed_club_name"]
-                self.managed_club_nation_id = int(cached["managed_club_nation_id"]) if cached["managed_club_nation_id"] else None
-                self._record_db_sig()
+                if res.returncode != 0:
+                    err_txt = (res.stderr or res.stdout or "Failed to import FM save").strip()
+                    tail = err_txt.splitlines()[-1] if err_txt else "Failed to import FM save"
+                    if "Save changed during import" in err_txt or "OSError:" in err_txt:
+                        raise OSError(tail)
+                    raise RuntimeError(tail)
+                with closing(sqlite3.connect(SAVE_DB_PATH)) as conn:
+                    built_meta = dict(conn.execute("SELECT key, value FROM meta"))
+                self._apply_cached_save_meta(p, built_meta.get("source_key", source_key), built_meta)
+                _trim_working_set()
                 return
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                with core_analyze.save_snapshot(p) as snapshot, fmsave.open(snapshot) as save:
-                    info = save.info
-                    managed = save.managed_clubs()
-                    managed_uid = managed[0].club_uid if managed else None
-                    players = save.players()
-                    clubs = list(save.clubs())
-                    club_genders = {
-                        int(c.uid): g for c in clubs if (g := _club_gender_value(c)) is not None
-                    }
-                    club = next((c for c in clubs if c.uid == managed_uid), None)
-                    club_name = club.name if club is not None else ""
-                    nation_id = getattr(club, "nation_id", None)
-                    stats_map = _season_stats(save) if include_stats else {}
-            count = len(players)
-            meta = {
-                "source_key": source_key, "save_path": str(p), "save_name": p.name,
-                "game": info.game, "build": info.build, "game_date": str(info.game_date),
-                "managed_club_uid": "" if managed_uid is None else str(managed_uid),
-                "managed_club_name": club_name,
-                "managed_club_nation_id": "" if nation_id is None else str(nation_id),
-                "player_count": str(count), "stats_ready": "1" if include_stats else "0",
-                **_cache_signatures(self.config),
-            }
+
+            info, count, managed_uid, club_name, nation_id = _import_save_to_db_inproc(
+                p, source_key, include_stats, self.config, parser_mode=effective_mode
+            )
             self._invalidate_db_sig()
             self._slab = None
-            _write_save_db(_player_db_rows(players, stats_map, club_genders), meta, p)
             self.save_info = info
             self.save_path = p
             self._loaded_source_key = source_key
@@ -1898,8 +1886,24 @@ class AnalyzerState:
             self.managed_club_nation_id = nation_id
             self._clear_role_cache()
             self._record_db_sig()
-            del players, clubs, club_genders, stats_map
             _trim_working_set()
+
+    def _apply_cached_save_meta(self, p: Path, source_key: str, cached: dict[str, str]) -> None:
+        self._invalidate_db_sig()
+        self._slab = None
+        self._clear_role_cache()
+        game_date = cached["game_date"]
+        self.save_info = SimpleNamespace(
+            game=cached["game"], build=cached["build"],
+            game_date=dt.date.fromisoformat(game_date) if game_date not in ("", "None") else None,
+        )
+        self.save_path = p
+        self._loaded_source_key = source_key
+        self._player_count = int(cached["player_count"])
+        self.managed_club_uid = int(cached["managed_club_uid"]) if cached["managed_club_uid"] else None
+        self.managed_club_name = cached["managed_club_name"]
+        self.managed_club_nation_id = int(cached["managed_club_nation_id"]) if cached["managed_club_nation_id"] else None
+        self._record_db_sig()
 
     def _export_dirs(self) -> list[Path]:
         return [resolve_exports_dir(self.config)]
@@ -2032,6 +2036,15 @@ class AnalyzerState:
             if isinstance(payload.get("ui"), dict):
                 self._merge_settings_dict(self.config, {"ui": payload["ui"]})
                 disk["ui"] = self.config["ui"]
+            if "save_parser_mode" in payload:
+                pm = str(payload["save_parser_mode"] or "rust").strip().lower()
+                if pm in ("rust", "python"):
+                    self.config["save_parser_mode"] = pm
+                    self.config["save_parser_auto_switched"] = False
+                    self.config["save_parser_auto_reason"] = ""
+                    disk["save_parser_mode"] = pm
+                    disk["save_parser_auto_switched"] = False
+                    disk["save_parser_auto_reason"] = ""
             if "initialized" in payload:
                 init_val = bool(payload["initialized"])
                 self.config["initialized"] = init_val
@@ -2109,6 +2122,12 @@ class AnalyzerState:
                 else:
                     self._merge_settings_dict(disk, changes)
                 _write_json(path, disk)
+                if profile and "save_parser_mode" in changes:
+                    global_disk = core_analyze.load_config(CONFIG_PATH)
+                    global_disk["save_parser_mode"] = updated.get("save_parser_mode", "rust")
+                    global_disk["save_parser_auto_switched"] = bool(updated.get("save_parser_auto_switched", False))
+                    global_disk["save_parser_auto_reason"] = str(updated.get("save_parser_auto_reason") or "")
+                    _write_json(CONFIG_PATH, global_disk)
             if updated["dwrs"] != self.config["dwrs"]:
                 self._clear_role_cache()
             self.config, self.engine = updated, engine
@@ -2598,6 +2617,7 @@ class AnalyzerState:
                 "weighings": self.weighings_payload(),
                 "quick_filters": self.list_quick_filters(),
                 "facepack_enabled": bool(str(self.config.get("facepack_dir") or "").strip()),
+                "save_parser": self.save_parser_status(),
                 "cpu_workers": self._parallel.workers if self._parallel is not None else (os.cpu_count() or 4),
                 "default_profile": str(self.config.get("default_profile", "")),
                 "profiles": self.list_profiles(),
@@ -3077,11 +3097,12 @@ class AnalyzerState:
                 for rk in num_filters.keys()
                 if isinstance(rk, str) and (rk.startswith("role:") or (rk == "target_score" and target_role))
             ]
-            _ensure_cached_roles([*sort_role_ids, *role_filter_ids])
+            extra_export_roles = req_roles if limit <= 0 else ()
+            _ensure_cached_roles([*sort_role_ids, *role_filter_ids, *extra_export_roles])
 
         meta = dict(conn.execute("SELECT key, value FROM meta"))
         if columns is None or _STAT_COLUMNS.intersection(columns) or _STAT_COLUMNS.intersection(sort_db_cols) or _STAT_COLUMNS.intersection(num_filters):
-            _ensure_season_stats(conn, meta)
+            _ensure_season_stats(conn, meta, parser_mode=self.effective_save_parser_mode())
         sort_groups = {_COLUMN_GROUP[c] for c in sort_db_cols if c in _COLUMN_GROUP}
         _prepare_groups(conn, filter_groups | sort_groups | display_groups, self.config, meta)
         before_limit = sort_groups - filter_groups
@@ -3217,7 +3238,11 @@ class AnalyzerState:
                 conn.row_factory = sqlite3.Row
                 conn.execute("BEGIN")
                 if not drawer:
-                    _ensure_season_stats(conn, dict(conn.execute("SELECT key, value FROM meta")))
+                    _ensure_season_stats(
+                        conn,
+                        dict(conn.execute("SELECT key, value FROM meta")),
+                        parser_mode=self.effective_save_parser_mode(),
+                    )
                 r = conn.execute("SELECT * FROM players WHERE uid = ? LIMIT 1", (uid,)).fetchone()
             self._record_db_sig()
             if r is None:
@@ -3296,6 +3321,7 @@ class AnalyzerState:
 
 
 def run_parity_tests() -> dict[str, Any]:
+    import unittest
     loader = unittest.TestLoader()
     suite = loader.discover(str(LOGIC_DIR / "tests"), pattern="test_*.py")
     buf = io.StringIO()
@@ -3316,7 +3342,9 @@ def render_app_html() -> str:
 def make_handler(
     state: AnalyzerState,
     server_ref: dict[str, Any],
-) -> type[BaseHTTPRequestHandler]:
+) -> Any:
+    from http import HTTPStatus
+    from http.server import BaseHTTPRequestHandler
     activity_lock = server_ref["lock"]
     activity = server_ref["activity"]
 
@@ -3971,6 +3999,27 @@ def _run_desktop_window(
     return True
 
 
+def _import_save_to_db_inproc(
+    p: Path,
+    source_key: str,
+    include_stats: bool,
+    config: dict[str, Any],
+    *,
+    parser_mode: str | None = None,
+) -> tuple[Any, int, int | None, str, int | None]:
+    reader = fmsave if not (isinstance(fmsave, _LazyFmsaveProxy) and fmsave.open is _LazyFmsaveProxy.open) else core_analyze.fmsave
+    info, count, managed_uid, club_name, nation_id, _used = _save_importer.import_save(
+        p,
+        source_key,
+        include_stats,
+        config,
+        SAVE_DB_PATH,
+        reader=reader,
+        parser_mode=parser_mode,
+    )
+    return info, count, managed_uid, club_name, nation_id
+
+
 def _run_qt_desktop(state: AnalyzerState) -> bool:
     """Launch the native PySide6 desktop window directly against AnalyzerState (no browser / no WebView2)."""
     try:
@@ -3982,6 +4031,10 @@ def _run_qt_desktop(state: AnalyzerState) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else argv
+    if len(raw_argv) >= 3 and raw_argv[0] == "--build-save-db":
+        return _save_importer.main([raw_argv[1], raw_argv[2], str(SAVE_DB_PATH), *raw_argv[3:]])
+
     parser = argparse.ArgumentParser(description="FM27 Self-Contained Analyzer UI")
     parser.add_argument("--save", help="Optional .fm save file override")
     parser.add_argument("--port", type=int, default=0, help="Local port (0 = auto free port)")

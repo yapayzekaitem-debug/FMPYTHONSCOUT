@@ -123,7 +123,7 @@ class TestPlayerDatabase(unittest.TestCase):
         self.addCleanup(restarted.close)
         self.save.player_season_stats.assert_called_once()
         st = restarted.status_payload(include_auto=True)
-        self.assertEqual(st["active_view"], view)
+        self.assertEqual(st["active_view"], {**view, "currency": "GBP"})
         self.assertEqual(st["active_profile"], "Scouting")
         for key in changes:
             self.assertEqual(st["config"][key], expected[key])

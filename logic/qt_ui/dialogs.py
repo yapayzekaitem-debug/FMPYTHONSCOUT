@@ -2571,6 +2571,19 @@ class UpdatesDialog(QDialog):
         ll.addLayout(lib_btns)
         lay.addWidget(lib_card, 1)
 
+        # ── Save Parser Compatibility ──
+        parser_card = QFrame(self)
+        parser_card.setObjectName("Card")
+        pl = QHBoxLayout(parser_card)
+        pl.setContentsMargins(10, 7, 10, 7)
+        self.lbl_parser_compat = QLabel("Save Parser: Checking compatibility…", parser_card)
+        self.lbl_parser_compat.setWordWrap(True)
+        self.lbl_parser_pill = QLabel("", parser_card)
+        self.lbl_parser_pill.setObjectName("Pill")
+        pl.addWidget(self.lbl_parser_compat, 1)
+        pl.addWidget(self.lbl_parser_pill)
+        lay.addWidget(parser_card)
+
         # ── Status + Footer ──
         self.lbl_status = QLabel("", self)
         self.lbl_status.setObjectName("MutedLabel")
@@ -2753,6 +2766,54 @@ class UpdatesDialog(QDialog):
             self.btn_upg.setProperty("variant", "")
         self.btn_upg.style().unpolish(self.btn_upg)
         self.btn_upg.style().polish(self.btn_upg)
+
+        sp = st.get("save_parser") if isinstance(st.get("save_parser"), dict) else {}
+        if sp:
+            eff = str(sp.get("effective_mode") or "rust").lower()
+            req = str(sp.get("configured_mode") or eff).lower()
+            compat_ok = bool(sp.get("compatible", False))
+            auto_sw = bool(sp.get("auto_switched", False))
+            reason = str(sp.get("reason") or "").strip()
+            fm_ver = str(sp.get("fmsave_version") or "")
+            core_ver = sp.get("rust_core_version")
+            ver_txt = f" (core v{core_ver}" + (f", fmsave {fm_ver})" if fm_ver else ")") if core_ver else ""
+            if eff == "rust" and compat_ok:
+                self.lbl_parser_pill.setText("Rust Multi-Core")
+                self.lbl_parser_pill.setStyleSheet(
+                    "color: #4ade80; border: 1px solid #22c55e; background-color: rgba(34, 197, 94, 0.12); "
+                    "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+                )
+                self.lbl_parser_compat.setText(f"<b>Save Parser:</b> Rust Multi-Core Native active{ver_txt}.")
+            elif auto_sw:
+                self.lbl_parser_pill.setText("Auto-Fallback: Python")
+                self.lbl_parser_pill.setStyleSheet(
+                    "color: #fbbf24; border: 1px solid #f59e0b; background-color: rgba(245, 158, 11, 0.14); "
+                    "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+                )
+                msg = f" — {reason}" if reason else ""
+                self.lbl_parser_compat.setText(
+                    f"<b>Save Parser:</b> Auto-switched to Python fmsave compatibility mode{ver_txt}{msg}."
+                )
+            elif req == "python":
+                self.lbl_parser_pill.setText("Python (Manual)")
+                self.lbl_parser_pill.setStyleSheet(
+                    "color: #93c5fd; border: 1px solid #3b82f6; background-color: rgba(59, 130, 246, 0.12); "
+                    "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+                )
+                hint = (
+                    " Rust native core is compatible and available in Settings."
+                    if compat_ok
+                    else (f" ({reason})" if reason else "")
+                )
+                self.lbl_parser_compat.setText(f"<b>Save Parser:</b> Python fmsave mode selected manually.{hint}")
+            else:
+                self.lbl_parser_pill.setText("Python Fallback")
+                self.lbl_parser_pill.setStyleSheet(
+                    "color: #fbbf24; border: 1px solid #f59e0b; background-color: rgba(245, 158, 11, 0.14); "
+                    "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+                )
+                msg = f" — {reason}" if reason else ""
+                self.lbl_parser_compat.setText(f"<b>Save Parser:</b> Using Python fmsave{msg}.")
 
     def _open_release(self) -> None:
         if self._release_url:

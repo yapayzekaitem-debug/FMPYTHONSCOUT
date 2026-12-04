@@ -17,12 +17,45 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-import fmsave
-
 from dev import DevProjection, compute_development
 from dwrs import ATTR_NAMES, DwrsEngine
 from exporter_io import ExportedFilter, find_latest_export, load_export, player_export_id
 from setup_helper import resolve_exports_dir, resolve_games_dir
+
+
+class _LazyFmsaveModule:
+    """Lazy proxy deferring heavy fmsave import (+20.4 MB) until a raw .fm save is actually opened."""
+
+    def __init__(self) -> None:
+        self._ver: str | None = None
+
+    @property
+    def __version__(self) -> str:
+        if self._ver is None:
+            mod = sys.modules.get("fmsave")
+            if mod is not None:
+                self._ver = str(getattr(mod, "__version__", ""))
+            else:
+                try:
+                    import importlib.metadata as _im
+                    self._ver = _im.version("fmsave")
+                except Exception:
+                    self._ver = ""
+        return self._ver
+
+    @staticmethod
+    def open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        import fmsave as _real_fmsave
+        patch_fmsave_closing_header()
+        return _real_fmsave.open(path, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        import fmsave as _real_fmsave
+        patch_fmsave_closing_header()
+        return getattr(_real_fmsave, name)
+
+
+fmsave: Any = _LazyFmsaveModule()
 
 
 def patch_fmsave_closing_header() -> None:
@@ -72,8 +105,6 @@ def patch_fmsave_closing_header() -> None:
         staff.closing_person_header = _closing_person_header_with_fallback
 
 
-patch_fmsave_closing_header()
-
 ROOT = Path(__file__).resolve().parent
 
 
@@ -87,6 +118,9 @@ def default_universal_config() -> dict[str, Any]:
         "fm_game_dir": "",
         "facepack_dir": "",
         "bepinex_hotkey": "F8",
+        "save_parser_mode": "rust",
+        "save_parser_auto_switched": False,
+        "save_parser_auto_reason": "",
         "ui": {
             "theme": "oled",
             "accent": "#58a6ff",
@@ -149,10 +183,21 @@ def default_universal_config() -> dict[str, Any]:
 
 
 def load_config(path: Path) -> dict[str, Any]:
+    base = default_universal_config()
     if not path.is_file():
-        return default_universal_config()
+        return base
     with open(path, encoding="utf-8") as f:
-        return json.load(f)
+        loaded = json.load(f)
+    if not isinstance(loaded, dict):
+        return base
+    for k, v in loaded.items():
+        if k in ("ui", "dwrs", "development", "privacy") and isinstance(v, dict) and isinstance(base.get(k), dict):
+            merged_sub = dict(base[k])
+            merged_sub.update(v)
+            base[k] = merged_sub
+        else:
+            base[k] = v
+    return base
 
 
 def _open_shared_read(path: str, flags: int) -> int:
@@ -183,6 +228,154 @@ def save_snapshot(path: Path) -> Iterator[Path]:
                 or before.st_mtime_ns != after.st_mtime_ns):
             raise OSError(f"Save changed while copying: {path}. Reload it after FM finishes saving.")
         yield snapshot
+
+
+_MEM_SAVE_BUFFERS: dict[int, bytes] = {}
+_MEM_PATCH_INSTALLED = False
+
+
+def _install_mem_open_verified() -> bool:
+    global _MEM_PATCH_INSTALLED
+    if _MEM_PATCH_INSTALLED:
+        return True
+    try:
+        import io
+        import fmsave._container as _fc
+        import fmsave._save as _fs
+    except Exception:
+        return False
+    orig = getattr(_fc, "open_verified", None)
+    if orig is None:
+        return False
+
+    @contextmanager
+    def _patched_open_verified(container_index: Any) -> Iterator[Any]:
+        buf = _MEM_SAVE_BUFFERS.get(id(container_index))
+        if buf is not None:
+            bio = io.BytesIO(buf)
+            try:
+                yield bio
+            finally:
+                bio.close()
+            return
+        with orig(container_index) as f:
+            yield f
+
+    _fc.open_verified = _patched_open_verified
+    if hasattr(_fs, "open_verified"):
+        _fs.open_verified = _patched_open_verified
+    _MEM_PATCH_INSTALLED = True
+    return True
+
+
+def _build_mem_save(path: Path) -> tuple[Any, Any]:
+    """Read .fm bytes straight into RAM (0 temp disk writes) and return (Save, ContainerIndex)."""
+    from types import MappingProxyType
+    import fmsave._container as _fc
+    import fmsave._save as _fs
+    from fmsave._errors import CorruptSaveError, NotAFmSaveError
+
+    patch_fmsave_closing_header()
+    if not _install_mem_open_verified():
+        raise RuntimeError("fmsave in-memory container hook unavailable")
+
+    opener = _open_shared_read if os.name == "nt" else None
+    with open(path, "rb", opener=opener) as source:
+        before = os.fstat(source.fileno())
+        raw = source.read()
+    after = path.stat()
+    if (
+        not os.path.samestat(before, after)
+        or before.st_size != after.st_size
+        or before.st_mtime_ns != after.st_mtime_ns
+    ):
+        raise OSError(f"Save changed while reading: {path}. Reload it after FM finishes saving.")
+
+    save_path = path.absolute()
+    file_name = save_path.name
+    file_size = len(raw)
+    effective_limits = _fc.ContainerLimits()
+    header = raw[: _fc.HEADER_SIZE]
+    if len(header) < len(_fc.FILE_MAGIC) or header[: len(_fc.FILE_MAGIC)] != _fc.FILE_MAGIC:
+        raise NotAFmSaveError(f"{file_name} is not a Football Manager save")
+    if len(header) < _fc.HEADER_SIZE:
+        raise CorruptSaveError(f"{file_name} is too short to be a save. {_fc.RETRY_HINT}")
+    trailer_offset = _fc.TRAILER_POINTER_AT + _fc.read_u64(header, _fc.TRAILER_POINTER_AT)
+    if not _fc.HEADER_SIZE <= trailer_offset < file_size - _fc.TRAILER_HEADER_SIZE:
+        raise CorruptSaveError(f"{file_name}: the save directory is missing. {_fc.RETRY_HINT}")
+    if file_size - trailer_offset - _fc.TRAILER_HEADER_SIZE > _fc.MAX_TRAILER_COMPRESSED_BYTES:
+        raise CorruptSaveError(
+            f"{file_name}: the save directory is implausibly large. {_fc.RETRY_HINT}"
+        )
+    trailer_bytes = raw[trailer_offset:file_size]
+    if trailer_bytes[: len(_fc.FILE_MAGIC)] != _fc.FILE_MAGIC:
+        raise CorruptSaveError(f"{file_name}: the save directory is damaged. {_fc.RETRY_HINT}")
+    trailer_payload = _fc.decompress_frame(
+        trailer_bytes[_fc.TRAILER_HEADER_SIZE :],
+        expected_size=None,
+        cap=_fc.MAX_TRAILER_DECOMPRESSED_BYTES,
+        what="the save directory",
+        file_name=file_name,
+    )
+    save_name, entries = _fc.parse_directory(trailer_payload, file_name)
+    _fc.validate_entries(entries, trailer_offset, effective_limits, file_name, file_size)
+    sections = {entry.name: entry for entry in entries if entry.is_section}
+    if len(sections) != sum(entry.is_section for entry in entries):
+        raise CorruptSaveError(f"{file_name}: the save directory lists a section twice")
+    idx = _fc.ContainerIndex(
+        path=save_path,
+        fingerprint=_fc.Fingerprint(
+            file_size=file_size,
+            mtime_ns=before.st_mtime_ns,
+            header_digest=_fc.trailer_digest(header, trailer_bytes),
+        ),
+        save_name=save_name,
+        trailer_offset=trailer_offset,
+        entries=entries,
+        sections=MappingProxyType(sections),
+        regions=MappingProxyType(_fc.build_regions(entries, trailer_offset, file_name)),
+        limits=effective_limits,
+    )
+    _MEM_SAVE_BUFFERS[id(idx)] = raw
+    try:
+        info = _fs.read_save_info(idx)
+        save = _fs.Save(idx, info, strict=False, competition_names=None)
+    except Exception:
+        _MEM_SAVE_BUFFERS.pop(id(idx), None)
+        raise
+    return save, idx
+
+
+@contextmanager
+def open_save_in_memory(path: Path, reader: Any = fmsave) -> Iterator[Any]:
+    """Open a .fm save from RAM with 0 temp disk writes, falling back to save_snapshot on mocks or API shifts."""
+    is_real_fmsave = (
+        reader is fmsave
+        or getattr(reader, "__name__", "") == "fmsave"
+    )
+    if is_real_fmsave:
+        idx = None
+        try:
+            save, idx = _build_mem_save(path)
+        except (OSError,):
+            raise
+        except Exception as exc:
+            # Propagate real fmsave format errors; fall back to disk snapshot only if fmsave internals shifted.
+            if type(exc).__module__.startswith("fmsave"):
+                raise
+            with save_snapshot(path) as snapshot, reader.open(snapshot) as save_fb:
+                yield save_fb
+            return
+        try:
+            with save:
+                yield save
+        finally:
+            if idx is not None:
+                _MEM_SAVE_BUFFERS.pop(id(idx), None)
+        return
+
+    with save_snapshot(path) as snapshot, reader.open(snapshot) as save_fb:
+        yield save_fb
 
 
 def resolve_save_path(cli_save: str | None, cfg: dict[str, Any]) -> Path:

@@ -6,11 +6,12 @@ import os
 import sys
 import threading
 from array import array
-from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass
-from multiprocessing import get_context
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from concurrent.futures import Future
 
 sys.dont_write_bytecode = True
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
@@ -29,24 +30,32 @@ except ImportError:
 from dev import compile_dev_kernel  # noqa: E402
 from dwrs import ATTR_VEC_LEN, DwrsEngine, decode_pos_mask  # noqa: E402
 import fast_kernels as fk  # noqa: E402
+from rust_bridge import (  # noqa: E402
+    HAS_RUST_CORE,
+    eval_groups_rust,
+    eval_role_plans_rust,
+    release_rust_workers,
+)
 
 _ROLE_NONE = 65535
 
 
 class CancelToken:
-    """Owner-bound cooperative cancellation token."""
+    """Owner-bound cooperative cancellation token with zero-copy native AtomicU8 flag."""
 
-    __slots__ = ("_evt",)
+    __slots__ = ("_evt", "_flag")
 
     def __init__(self) -> None:
         self._evt = threading.Event()
+        self._flag = bytearray(1)
 
     def cancel(self) -> None:
+        self._flag[0] = 1
         self._evt.set()
 
     @property
     def cancelled(self) -> bool:
-        return self._evt.is_set()
+        return self._flag[0] != 0 or self._evt.is_set()
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,38 +75,59 @@ class PlayerSlab:
     dense_attr: bytes       # count * 1 (1 if all 54 attr bytes are non-zero)
 
     @classmethod
-    def from_sql_rows(
+    def from_cursor(
         cls,
         source_key: str,
-        rows: list[tuple[int, int | None, bytes, bytes, bytes]],
+        count: int,
+        rows_iter: Any,
     ) -> PlayerSlab:
-        n = len(rows)
-        row_ids = array("I", [0]) * n
-        attr_ba = bytearray(n * 54)
-        pos_ba = bytearray(n * 14)
-        dev_ba = bytearray(n * 28)
-        age_ba = bytearray(n)
-        dense_ba = bytearray(n)
+        """Stream SQLite rows directly into pre-allocated SoA buffers with zero intermediate list copy."""
+        cap = max(0, int(count))
+        row_ids = array("I", [0]) * cap
+        attr_ba = bytearray(cap * 54)
+        pos_ba = bytearray(cap * 14)
+        dev_ba = bytearray(cap * 28)
+        age_ba = bytearray(cap)
+        dense_ba = bytearray(cap)
         contiguous = True
         max_rid = 0
+        n = 0
 
-        for i, (rid, age, avec, pvec, dblob) in enumerate(rows):
+        for rid, age, avec, pvec, dblob in rows_iter:
+            if n >= cap:
+                # Rare dynamic growth if row count grew concurrently
+                row_ids.append(0)
+                attr_ba.extend(b"\x00" * 54)
+                pos_ba.extend(b"\x00" * 14)
+                dev_ba.extend(b"\x00" * 28)
+                age_ba.append(0)
+                dense_ba.append(0)
+                cap += 1
             rid_i = int(rid)
-            row_ids[i] = rid_i
+            row_ids[n] = rid_i
             if rid_i > max_rid:
                 max_rid = rid_i
-            if rid_i != i + 1:
+            if rid_i != n + 1:
                 contiguous = False
-            ao = i * 54
+            ao = n * 54
             attr_ba[ao : ao + 54] = avec
-            po = i * 14
+            po = n * 14
             pos_ba[po : po + 14] = pvec
-            do = i * 28
+            do = n * 28
             dev_ba[do : do + 28] = dblob
             if age is not None:
-                age_ba[i] = 1
+                age_ba[n] = 1
             if 0 not in avec:
-                dense_ba[i] = 1
+                dense_ba[n] = 1
+            n += 1
+
+        if n < cap:
+            del row_ids[n:]
+            del attr_ba[n * 54 :]
+            del pos_ba[n * 14 :]
+            del dev_ba[n * 28 :]
+            del age_ba[n:]
+            del dense_ba[n:]
 
         rid_map = None if contiguous else {int(row_ids[i]): i for i in range(n)}
         return cls(
@@ -113,6 +143,14 @@ class PlayerSlab:
             age_known=bytes(age_ba),
             dense_attr=bytes(dense_ba),
         )
+
+    @classmethod
+    def from_sql_rows(
+        cls,
+        source_key: str,
+        rows: list[tuple[int, int | None, bytes, bytes, bytes]],
+    ) -> PlayerSlab:
+        return cls.from_cursor(source_key, len(rows), rows)
 
     def row_id_to_index(self, row_id: int) -> int:
         if self.row_id_contiguous:
@@ -153,15 +191,17 @@ class ParallelEvaluator:
         *,
         idle_release_seconds: float = 10.0,
         on_idle_release: Any = None,
+        prefer_rust: bool = True,
     ) -> None:
         cpu = os.cpu_count() or 4
-        # Cap at 4 sub-interpreters by default: saturates memory bandwidth on 50k+ slabs
-        # while keeping peak RAM under half of an 8-interpreter pool.
+        # Cap fallback Python sub-interpreters at 4; native Rust Rayon uses all hardware cores with 256KB stacks.
         default_workers = min(4, max(2, cpu // 2)) if cpu >= 4 else max(2, cpu)
         self.workers = max_workers if max_workers is not None else default_workers
+        self._use_rust = bool(prefer_rust and HAS_RUST_CORE)
         self._use_interpreters = HAS_INTERPRETER_POOL
         self._state_lock = threading.Lock()
         self._pool: Any = None
+        self._rust_warm: bool = False
         self._closed: bool = False
         self._warm_thread: threading.Thread | None = None
         self._warm_cancel = threading.Event()
@@ -173,14 +213,20 @@ class ParallelEvaluator:
 
     @property
     def backend_name(self) -> str:
+        if self._use_rust:
+            return "rust"
         return "subinterpreters" if self._use_interpreters else "processes"
 
     @staticmethod
-    def spawn_supported() -> bool:
-        if HAS_INTERPRETER_POOL:
-            return True
+    def _file_backed_main() -> bool:
         main_file = getattr(sys.modules.get("__main__"), "__file__", "") or ""
         return bool(main_file and main_file not in ("<stdin>", "<string>"))
+
+    @staticmethod
+    def spawn_supported() -> bool:
+        if HAS_RUST_CORE or HAS_INTERPRETER_POOL:
+            return True
+        return ParallelEvaluator._file_backed_main()
 
     def _ensure_pool(self) -> Any:
         with self._state_lock:
@@ -205,8 +251,10 @@ class ParallelEvaluator:
                         initargs=(init_code,),
                     )
                 else:
-                    if not self.spawn_supported():
+                    if not self._file_backed_main():
                         raise RuntimeError("Multiprocessing spawn requires a file-backed __main__ module")
+                    from concurrent.futures import ProcessPoolExecutor
+                    from multiprocessing import get_context
                     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
                     self._pool = ProcessPoolExecutor(
                         max_workers=self.workers,
@@ -218,7 +266,7 @@ class ParallelEvaluator:
         if self._idle_seconds <= 0.0:
             return
         with self._state_lock:
-            if self._closed or self._pool is None or self._active_calls > 0:
+            if self._closed or (self._pool is None and not self._rust_warm) or self._active_calls > 0:
                 return
             if self._idle_timer is not None:
                 self._idle_timer.cancel()
@@ -243,7 +291,9 @@ class ParallelEvaluator:
             timer.start()
 
     def prewarm_async(self) -> None:
-        """Warm all parallel sub-interpreters with owner-bound cancellation (never races shutdown)."""
+        """Warm fallback sub-interpreters with owner-bound cancellation; native Rust needs zero prewarm."""
+        if self._use_rust:
+            return
         with self._state_lock:
             if self._closed or self._pool is not None or self._warm_thread is not None or not self.spawn_supported():
                 return
@@ -284,7 +334,7 @@ class ParallelEvaluator:
         with self._state_lock:
             if self._active_calls > 0:
                 return False
-            if self._pool is None and self._warm_thread is None:
+            if self._pool is None and self._warm_thread is None and not self._rust_warm:
                 if self._idle_timer is not None:
                     self._idle_timer.cancel()
                     self._idle_timer = None
@@ -297,10 +347,14 @@ class ParallelEvaluator:
             self._warm_thread = None
             pool = self._pool
             self._pool = None
+            had_rust = self._rust_warm
+            self._rust_warm = False
         if wt is not None and wt is not threading.current_thread():
             wt.join(timeout=2.0)
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
+        if had_rust:
+            release_rust_workers()
         return True
 
     def release_idle_workers(self) -> None:
@@ -314,10 +368,14 @@ class ParallelEvaluator:
             self._warm_thread = None
             pool = self._pool
             self._pool = None
+            had_rust = self._rust_warm
+            self._rust_warm = False
         if wt is not None and wt is not threading.current_thread():
             wt.join(timeout=5.0)
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
+        if had_rust:
+            release_rust_workers()
 
     def close(self) -> None:
         with self._state_lock:
@@ -330,10 +388,14 @@ class ParallelEvaluator:
             self._warm_thread = None
             pool = self._pool
             self._pool = None
+            had_rust = self._rust_warm
+            self._rust_warm = False
         if wt is not None and wt is not threading.current_thread():
             wt.join(timeout=5.0)
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
+        if had_rust:
+            release_rust_workers()
 
     def _run_futures(self, pool: Any, fn: Any, tasks: list[Any], cancel: CancelToken | None) -> list[Any]:
         with self._state_lock:
@@ -356,6 +418,22 @@ class ParallelEvaluator:
                 self._active_calls = max(0, self._active_calls - 1)
             self._schedule_idle_release()
 
+    def _enter_rust_call(self, will_spawn: bool) -> None:
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("ParallelEvaluator is closed")
+            self._active_calls += 1
+            if will_spawn:
+                self._rust_warm = True
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+
+    def _exit_rust_call(self) -> None:
+        with self._state_lock:
+            self._active_calls = max(0, self._active_calls - 1)
+        self._schedule_idle_release()
+
     def compute_slab_plan_scores(
         self,
         slab: PlayerSlab,
@@ -364,12 +442,37 @@ class ParallelEvaluator:
     ) -> dict[int, array]:
         """
         Evaluate one or more unique compiled RolePlans across all N players in the SoA slab
-        using zero-copy memoryview R/W across all hardware cores.
+        using zero-copy native Rust SIMD+Rayon (with sub-interpreter/process fallback).
         Returns {plan_idx: array('d')} indexed by row_id (1..max_row_id, -1.0 for None).
         """
         n = slab.count
         if n == 0 or not plan_specs:
             return {}
+        if self._use_rust:
+            self._enter_rust_call(will_spawn=(n * len(plan_specs) >= 96))
+            try:
+                return eval_role_plans_rust(slab, plan_specs, cancel=cancel)
+            finally:
+                self._exit_rust_call()
+        if not self._use_interpreters and not self._file_backed_main():
+            out_inline: dict[int, array] = {}
+            for pidx, spec in plan_specs.items():
+                if cancel is not None and cancel.cancelled:
+                    raise InterruptedError("Query cancelled")
+                _, raw_b = fk.run_role_slice_bytes((slab.attr_buf, slab.dense_attr, 0, n, spec))
+                vals = array("d")
+                vals.frombytes(raw_b)
+                if slab.row_id_contiguous:
+                    arr = array("d", [-1.0])
+                    arr.extend(vals)
+                    out_inline[pidx] = arr
+                else:
+                    arr = array("d", [-1.0]) * (slab.max_row_id + 1)
+                    rids = slab.row_ids
+                    for i in range(n):
+                        arr[rids[i]] = vals[i]
+                    out_inline[pidx] = arr
+            return out_inline
         pool = self._ensure_pool()
         w = min(self.workers, n)
         chunk = (n + w - 1) // w
@@ -450,6 +553,21 @@ class ParallelEvaluator:
         total = len(target_indices) if target_indices is not None else slab.count
         if total == 0 or not groups:
             return None, None, None
+
+        if self._use_rust:
+            self._enter_rust_call(will_spawn=(total >= 96))
+            try:
+                return eval_groups_rust(
+                    slab,
+                    target_indices,
+                    engine,
+                    dev_cfg,
+                    groups,
+                    min_pos_rating,
+                    cancel=cancel,
+                )
+            finally:
+                self._exit_rust_call()
 
         need_dev = "development" in groups
         need_pos = "position" in groups

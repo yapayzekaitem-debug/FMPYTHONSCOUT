@@ -642,6 +642,10 @@ class SettingsDialog(QDialog):
         self.priv_cfg = copy.deepcopy(cfg.get("privacy", {}))
         self.ui_cfg = copy.deepcopy(cfg.get("ui", {}))
         self.facepack_dir = str(cfg.get("facepack_dir") or "")
+        self.save_parser_mode = str(cfg.get("save_parser_mode") or "rust").strip().lower()
+        if self.save_parser_mode not in ("rust", "python"):
+            self.save_parser_mode = "rust"
+        self.save_parser_info = copy.deepcopy(self.status.get("save_parser") or {})
 
         self.pos_meta = self.status.get("position_weights", {})
         self.curve_meta = self.status.get("attribute_curves", {})
@@ -2271,6 +2275,35 @@ class SettingsDialog(QDialog):
         frow.addWidget(btn_fc)
         l2.addLayout(frow)
         lay.addWidget(c2)
+
+        c3 = QFrame(w)
+        c3.setObjectName("Card")
+        l3 = QVBoxLayout(c3)
+        t3 = QLabel("Save File Parser Engine", c3)
+        t3.setObjectName("CardTitle")
+        l3.addWidget(t3)
+        pdesc = QLabel(
+            "Rust Multi-Core Native decodes .fm saves across all CPU cores (default). "
+            "If an fmsave update changes game layouts before our native binary updates, FMPYTHONSCOUT automatically "
+            "switches to Python fmsave compatibility mode at startup — and restores Rust once compatible again.",
+            c3,
+        )
+        pdesc.setObjectName("MutedLabel")
+        pdesc.setWordWrap(True)
+        l3.addWidget(pdesc)
+        prow = QHBoxLayout()
+        prow.addWidget(QLabel("Parser Engine:", c3))
+        self.cb_parser_mode = QComboBox(c3)
+        self.cb_parser_mode.addItem("Rust Multi-Core Native (Default — Auto-Fallback)", "rust")
+        self.cb_parser_mode.addItem("Python fmsave (Compatibility Mode)", "python")
+        prow.addWidget(self.cb_parser_mode, 1)
+        l3.addLayout(prow)
+        self.lbl_parser_status = QLabel("", c3)
+        self.lbl_parser_status.setObjectName("MutedLabel")
+        self.lbl_parser_status.setWordWrap(True)
+        l3.addWidget(self.lbl_parser_status)
+        lay.addWidget(c3)
+
         lay.addStretch(1)
         return w
 
@@ -2364,6 +2397,24 @@ class SettingsDialog(QDialog):
         self.le_accent.setText(str(self.ui_cfg.get("accent") or ""))
         self.chk_high_contrast.setChecked(bool(self.ui_cfg.get("high_contrast", False)))
         self.le_facepack.setText(self.facepack_dir)
+        self._set_combo_data(self.cb_parser_mode, self.save_parser_mode)
+        sp = self.save_parser_info
+        if sp:
+            compat_ok = bool(sp.get("compatible", False))
+            auto_sw = bool(sp.get("auto_switched", False))
+            eff = str(sp.get("effective_mode") or self.save_parser_mode)
+            reason = str(sp.get("reason") or sp.get("detail") or "").strip()
+            if auto_sw:
+                self.lbl_parser_status.setText(f"Status: Auto-switched to Python compatibility mode ({reason}).")
+            elif eff == "rust" and compat_ok:
+                self.lbl_parser_status.setText(f"Status: Rust Multi-Core compatible and active ({reason or 'OK'}).")
+            elif self.save_parser_mode == "python":
+                extra = " (Rust core is compatible if you switch back.)" if compat_ok else (f" ({reason})" if reason else "")
+                self.lbl_parser_status.setText(f"Status: Manual Python fmsave compatibility mode active.{extra}")
+            else:
+                self.lbl_parser_status.setText(f"Status: Using Python fallback ({reason or 'Rust unavailable'}).")
+        else:
+            self.lbl_parser_status.setText("Status: Rust Multi-Core Native (checked automatically on startup).")
 
         # Weights, curves, weighings dropdown
         cur_rmode = self._cur_rating_mode()
@@ -2611,6 +2662,7 @@ class SettingsDialog(QDialog):
             "privacy": priv_out,
             "ui": ui_out,
             "facepack_dir": self.le_facepack.text().strip(),
+            "save_parser_mode": str(self.cb_parser_mode.currentData() or "rust"),
         }
 
     def _update_status_pill(self) -> None:
@@ -2770,13 +2822,19 @@ class SettingsDialog(QDialog):
     def _save_and_apply(self) -> None:
         payload = self._collect_payload()
         facepack_dir = payload.pop("facepack_dir", "")
+        save_parser_mode = str(payload.pop("save_parser_mode", "rust") or "rust")
         try:
-            self.state.save_setup_config({"facepack_dir": facepack_dir, "ui": payload["ui"]})
+            self.state.save_setup_config({
+                "facepack_dir": facepack_dir,
+                "ui": payload["ui"],
+                "save_parser_mode": save_parser_mode,
+            })
             new_status = self.state.update_config({
                 "dwrs": payload["dwrs"],
                 "development": payload["development"],
                 "privacy": payload["privacy"],
                 "ui": payload["ui"],
+                "save_parser_mode": save_parser_mode,
                 "persist": True,
                 "profile": self.state.active_profile or None,
             })

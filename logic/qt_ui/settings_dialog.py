@@ -51,6 +51,7 @@ from dwrs import (
     CUSTOMIZABLE_GK_ATTRS,
     CUSTOMIZABLE_OUTFIELD_ATTRS,
     POS_FAMILIARITY_ATTR,
+    POS_FAMILIARITY_MAX,
     familiarity_degree_info,
     normalize_custom_curves,
     normalize_custom_role_familiarity,
@@ -314,6 +315,7 @@ class BipolarWeightRow(QFrame):
         max_val: float,
         palette: dict[str, Any],
         spin_limit: float | None = None,
+        slider_cap: float | None = None,
         decimals: int | None = None,
         step: float | None = None,
         default_label: str = "",
@@ -330,6 +332,7 @@ class BipolarWeightRow(QFrame):
         self._decimals = (2 if bipolar else 1) if decimals is None else int(decimals)
         self._step = (0.05 if bipolar else 1.0) if step is None else float(step)
         self._spin_limit = (2.0 if bipolar else 500.0) if spin_limit is None else float(spin_limit)
+        self._slider_cap = self._spin_limit if slider_cap is None else float(slider_cap)
         self._palette = palette
         self._force_modified = force_modified
         self._blocking = False
@@ -365,7 +368,7 @@ class BipolarWeightRow(QFrame):
         self.spin.setRange(-self._spin_limit, self._spin_limit) if bipolar else self.spin.setRange(0.0, self._spin_limit)
         self.spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
         self.spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.spin.setFixedWidth(86)
+        self.spin.setFixedWidth(94)
         lay.addWidget(self.spin)
 
         self._no_wheel = _NoWheelFilter(self)
@@ -418,7 +421,7 @@ class BipolarWeightRow(QFrame):
         )
 
     def _sync_slider_bounds(self, iv: int) -> None:
-        max_cap = int(round(self._spin_limit * self._scale))
+        max_cap = int(round(self._slider_cap * self._scale))
         if self.bipolar:
             need = min(max_cap, abs(iv))
             if need > self.slider.maximum() or -need < self.slider.minimum():
@@ -1187,7 +1190,8 @@ class SettingsDialog(QDialog):
             "Individual Override Rule:\n"
             "If you also set a different 'Position Familiarity' weight for a specific Position Group or Role in Weights & Roles, "
             "that individual setting overrides this global value for that position or role (setting an individual position/role to 0 overrides a non-zero global boost).\n\n"
-            "Tip: Shape how 1–20 familiarity scores in Curves (1–20) → Position Familiarity.",
+            "Tip: Drag the slider for quick -100 to +100 adjustments, or type any value into the input box (up to ±1,000,000). "
+            "Shape how 1–20 familiarity scores in Curves (1–20) → Position Familiarity.",
             title_color=_tip_col,
         )
         self.lbl_pos_fam = QLabel("Global Position Familiarity Boost:", self.pos_fam_box)
@@ -1197,10 +1201,10 @@ class SettingsDialog(QDialog):
         self.sl_pos_fam.setMinimumWidth(130)
         self.sl_pos_fam.setToolTip(fam_boost_tip)
         self.sp_pos_fam = QDoubleSpinBox(self.pos_fam_box)
-        self.sp_pos_fam.setRange(-500.0, 500.0)
+        self.sp_pos_fam.setRange(-POS_FAMILIARITY_MAX, POS_FAMILIARITY_MAX)
         self.sp_pos_fam.setDecimals(1)
         self.sp_pos_fam.setSingleStep(5.0)
-        self.sp_pos_fam.setFixedWidth(74)
+        self.sp_pos_fam.setFixedWidth(94)
         self.sp_pos_fam.setLocale(QLocale.c())
         self.sp_pos_fam.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
         self.sp_pos_fam.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1830,9 +1834,9 @@ class SettingsDialog(QDialog):
             g_pf_val, g_pf_lbl = self._inherited_pos_fam_for_group()
             syn_formulas = self.pos_meta.get("synergy_formulas") or {}
             max_w = max(
-                [abs(float(v)) for v in defaults.values()]
-                + [abs(float(v)) for v in overrides.values()]
-                + [abs(g_pf_val), 30.0]
+                [abs(float(v)) for k, v in defaults.items() if k != POS_FAMILIARITY_ATTR]
+                + [abs(float(v)) for k, v in overrides.items() if k != POS_FAMILIARITY_ATTR]
+                + [30.0]
             )
             slider_max = min(500.0, max(40.0, round(max_w * 1.5, 0)))
 
@@ -1865,8 +1869,9 @@ class SettingsDialog(QDialog):
                     cur,
                     dval,
                     bipolar=True,
-                    max_val=slider_max,
-                    spin_limit=500.0,
+                    max_val=(100.0 if is_pf else slider_max),
+                    spin_limit=(POS_FAMILIARITY_MAX if is_pf else 500.0),
+                    slider_cap=(100.0 if is_pf else None),
                     decimals=1,
                     step=1.0,
                     default_label=(g_pf_lbl if is_pf else ""),
@@ -1913,8 +1918,8 @@ class SettingsDialog(QDialog):
                     "Set every attribute weight for ONLY this role to 0.0 so you can build it from scratch (all other roles stay untouched)."
                 )
                 max_w = max(
-                    [abs(float(v)) for v in sw.values()]
-                    + [abs(inh_pf_val), abs(float(self.custom_role_familiarity.get(target, 0.0))), 30.0]
+                    [abs(float(v)) for k, v in sw.items() if k != POS_FAMILIARITY_ATTR]
+                    + [30.0]
                 )
                 slider_max = min(500.0, max(40.0, round(max_w * 1.5, 0)))
 
@@ -1946,8 +1951,9 @@ class SettingsDialog(QDialog):
                         cur,
                         dval,
                         bipolar=True,
-                        max_val=slider_max,
-                        spin_limit=500.0,
+                        max_val=(100.0 if is_pf else slider_max),
+                        spin_limit=(POS_FAMILIARITY_MAX if is_pf else 500.0),
+                        slider_cap=(100.0 if is_pf else None),
                         decimals=1,
                         step=1.0,
                         default_label=(inh_pf_lbl if is_pf else ""),
@@ -1978,7 +1984,6 @@ class SettingsDialog(QDialog):
                 defaults = rspec.get("defaults", {})
                 overrides = self.custom_role_mods.get(target, {})
                 pf_cur = float(self.custom_role_familiarity[target]) if target in self.custom_role_familiarity else inh_pf_val
-                pf_max = min(500.0, max(40.0, round(max(abs(pf_cur), abs(inh_pf_val), 30.0) * 1.5, 0)))
 
                 def _sort_tilt_key(a: str) -> tuple[int, float, str]:
                     if a == POS_FAMILIARITY_ATTR:
@@ -2000,8 +2005,9 @@ class SettingsDialog(QDialog):
                             pf_cur,
                             inh_pf_val,
                             bipolar=True,
-                            max_val=pf_max,
-                            spin_limit=500.0,
+                            max_val=100.0,
+                            spin_limit=POS_FAMILIARITY_MAX,
+                            slider_cap=100.0,
                             decimals=1,
                             step=1.0,
                             default_label=inh_pf_lbl,
@@ -2060,7 +2066,7 @@ class SettingsDialog(QDialog):
             scope_txt = "this individual role" if is_role else "this position group"
             return format_tooltip_html(
                 "Position Familiarity Boost",
-                f"Direct familiarity weight (-500 to +500) for {scope_txt}, scored from the player's 1–20 FM familiarity in the position.\n\n"
+                f"Direct familiarity weight for {scope_txt}, scored from the player's 1–20 FM familiarity in the position. Drag the slider (-100 to +100) or type any value into the input box (up to ±1,000,000).\n\n"
                 "Setting a value here overrides the Global Position Familiarity Boost (even setting 0.0 disables a non-zero global boost for just this target).\n"
                 "Customize its 1–20 response curve in Curves (1–20) → Position Familiarity.",
             )

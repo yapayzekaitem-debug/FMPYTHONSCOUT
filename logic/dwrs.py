@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from functools import cached_property
 from operator import attrgetter
@@ -197,6 +198,7 @@ POSITION_TO_FMSAVE: tuple[tuple[str, str], ...] = (
 )
 POS_INDEX: dict[str, int] = {label: i for i, (label, _) in enumerate(POSITION_TO_FMSAVE)}
 POS_FAMILIARITY_ATTR = "Position Familiarity"
+POS_FAMILIARITY_MAX = 1_000_000.0
 VALID_FAMILIARITY_SCOPES: tuple[str, ...] = ("both", "positions", "roles")
 
 # FM27 official 1..20 position familiarity bands: (min_rating, max_rating, label, hex_color).
@@ -332,9 +334,9 @@ def normalize_pos_familiarity_boost(raw: Any) -> float:
         num = float(raw)
     except (TypeError, ValueError):
         return 0.0
-    if num != num:
+    if not math.isfinite(num):
         return 0.0
-    return round(max(-500.0, min(500.0, num)), 4)
+    return round(max(-POS_FAMILIARITY_MAX, min(POS_FAMILIARITY_MAX, num)), 4)
 
 
 def normalize_pos_familiarity_scope(raw: Any) -> str:
@@ -343,7 +345,7 @@ def normalize_pos_familiarity_scope(raw: Any) -> str:
 
 
 def normalize_custom_role_familiarity(raw: Any) -> dict[str, float]:
-    """Sanitize optional direct per-role Position Familiarity weight overrides (-500..+500, explicit 0.0 preserved)."""
+    """Sanitize optional direct per-role Position Familiarity weight overrides (explicit 0.0 preserved)."""
     if not isinstance(raw, dict):
         return {}
     out: dict[str, float] = {}
@@ -355,7 +357,7 @@ def normalize_custom_role_familiarity(raw: Any) -> dict[str, float]:
             num = float(val)
         except (TypeError, ValueError):
             continue
-        if num == num and -500.0 <= num <= 500.0:
+        if math.isfinite(num) and -POS_FAMILIARITY_MAX <= num <= POS_FAMILIARITY_MAX:
             out[rid] = round(num, 4)
     return out
 
@@ -459,7 +461,8 @@ def normalize_custom_weights(raw: Any) -> dict[str, dict[str, float]]:
                 num = float(val)
             except (TypeError, ValueError):
                 continue
-            if num == num and -500.0 <= num <= 500.0:  # finite and bounded (negative = penalize high attribute)
+            lim = POS_FAMILIARITY_MAX if attr == POS_FAMILIARITY_ATTR else 500.0
+            if math.isfinite(num) and -lim <= num <= lim:  # finite and bounded (negative = penalize high attribute)
                 cleaned[attr] = round(num, 4)
         if cleaned:
             out[gk] = cleaned
@@ -541,7 +544,8 @@ def normalize_custom_role_weights(raw: Any) -> dict[str, dict[str, float]]:
                 num = float(val)
             except (TypeError, ValueError):
                 continue
-            if num == num and -500.0 <= num <= 500.0 and abs(num) >= 1e-6:
+            lim = POS_FAMILIARITY_MAX if attr == POS_FAMILIARITY_ATTR else 500.0
+            if math.isfinite(num) and -lim <= num <= lim and abs(num) >= 1e-6:
                 cleaned[attr] = round(num, 4)
         # Preserve empty dict {} when a role is explicitly enabled in standalone mode (e.g. after Set All to 0)
         out[rid] = cleaned

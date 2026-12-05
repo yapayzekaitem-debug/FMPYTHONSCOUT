@@ -113,6 +113,61 @@ class QtUiParityTests(unittest.TestCase):
                 self.assertFalse(fake_venv.exists())
                 m_create.assert_called_once()
 
+        # Windows direct venv launch bypasses venvwlauncher.exe stub universally & falls back cleanly.
+        if os.name == "nt":
+            import updater as upd_mod
+            with tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                base_ft = t / "py314t"
+                base_ft.mkdir()
+                (base_ft / "python3.14t.exe").write_bytes(b"mz")
+                (base_ft / "pythonw3.14t.exe").write_bytes(b"mz")
+                (base_ft / "pythonw.exe").write_bytes(b"mz")
+                v_ft = t / "v_ft"
+                (v_ft / "Scripts").mkdir(parents=True)
+                v_pyw = v_ft / "Scripts" / "pythonw.exe"
+                v_pyw.write_bytes(b"stub")
+                (v_ft / "pyvenv.cfg").write_text(
+                    f"home = {base_ft}\nexecutable = {base_ft / 'python3.14t.exe'}\n",
+                    encoding="utf-8",
+                )
+                for fn in (mod._resolve_direct_venv_launch, upd_mod._resolve_direct_venv_launch):
+                    exe, extra = fn(v_pyw, v_ft)
+                    self.assertEqual(exe, base_ft / "pythonw3.14t.exe")
+                    self.assertEqual(extra, {"__PYVENV_LAUNCHER__": str(v_pyw.absolute())})
+
+                # Nested venv target must be skipped (never redirect into another stub)
+                outer_v = t / "outer_v"
+                (outer_v / "Scripts").mkdir(parents=True)
+                (outer_v / "Scripts" / "pythonw.exe").write_bytes(b"stub")
+                (outer_v / "pyvenv.cfg").write_text("home = C:\\NonExistent\n", encoding="utf-8")
+                inner_v = t / "inner_v"
+                (inner_v / "Scripts").mkdir(parents=True)
+                inner_pyw = inner_v / "Scripts" / "pythonw.exe"
+                inner_pyw.write_bytes(b"stub")
+                (inner_v / "pyvenv.cfg").write_text(f"home = {outer_v / 'Scripts'}\n", encoding="utf-8")
+                for fn in (mod._resolve_direct_venv_launch, upd_mod._resolve_direct_venv_launch):
+                    exe, extra = fn(inner_pyw, inner_v)
+                    self.assertEqual(exe, inner_pyw)
+                    self.assertEqual(extra, {})
+
+                # Missing pythonw.exe in base must fall back to venv pythonw.exe (never open console python.exe)
+                base_now = t / "py_now"
+                base_now.mkdir()
+                (base_now / "python.exe").write_bytes(b"mz")
+                v_now = t / "v_now"
+                (v_now / "Scripts").mkdir(parents=True)
+                v_now_pyw = v_now / "Scripts" / "pythonw.exe"
+                v_now_pyw.write_bytes(b"stub")
+                (v_now / "pyvenv.cfg").write_text(
+                    f"home = {base_now}\nexecutable = {base_now / 'python.exe'}\n",
+                    encoding="utf-8",
+                )
+                for fn in (mod._resolve_direct_venv_launch, upd_mod._resolve_direct_venv_launch):
+                    exe, extra = fn(v_now_pyw, v_now)
+                    self.assertEqual(exe, v_now_pyw)
+                    self.assertEqual(extra, {})
+
     def test_table_model_formatting_and_oled_theme(self) -> None:
         pal = resolve_palette({"theme": "oled"})
         self.assertEqual(pal["key"], "oled")

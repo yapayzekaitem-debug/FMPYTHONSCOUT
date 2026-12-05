@@ -638,6 +638,116 @@ def _ensure_environment() -> tuple[Path, Path] | None:
     return venv_py, venv_pyw
 
 
+def _map_base_python_candidates(exe_path: Path, want_gui: bool) -> list[Path]:
+    """Map a base Python executable path to matching pythonw/python candidate names (incl. 3.xx / 3.xxt)."""
+    name = exe_path.name
+    low = name.lower()
+    raw: list[Path]
+    if want_gui:
+        if low.startswith("pythonw"):
+            raw = [exe_path]
+        elif low.startswith("python"):
+            raw = [exe_path.with_name("pythonw" + name[6:]), exe_path.with_name("pythonw.exe")]
+        else:
+            raw = [exe_path.with_name("pythonw.exe")]
+    else:
+        if low.startswith("pythonw"):
+            raw = [exe_path.with_name("python" + name[7:]), exe_path.with_name("python.exe")]
+        elif low.startswith("python"):
+            raw = [exe_path, exe_path.with_name("python.exe")]
+        else:
+            raw = [exe_path.with_name("python.exe")]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in raw:
+        key = os.path.normcase(str(p))
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _resolve_direct_venv_launch(venv_exe: Path, venv_dir: Path) -> tuple[Path, dict[str, str]]:
+    """On Windows, launch the base Python binary directly with __PYVENV_LAUNCHER__ to bypass
+    CPython's ~0.8 MB venvlauncher/venvwlauncher redirector stub process.
+
+    Works universally across python.org, Microsoft Store, uv, pyenv-win, conda, virtualenv,
+    and free-threaded builds, and falls back safely to venv_exe on POSIX or any unusual layout.
+    """
+    if os.name != "nt":
+        return venv_exe, {}
+    try:
+        if not venv_exe.is_file():
+            return venv_exe, {}
+        venv_root = venv_dir.resolve()
+        venv_exe_res = venv_exe.resolve()
+        if not venv_exe_res.is_relative_to(venv_root):
+            return venv_exe, {}
+    except OSError:
+        return venv_exe, {}
+
+    cfg_path = venv_dir / "pyvenv.cfg"
+    if not cfg_path.is_file():
+        return venv_exe, {}
+
+    want_gui = venv_exe.name.lower().startswith("pythonw")
+    candidates: list[Path] = []
+
+    # Priority 0: if currently running inside this exact venv, trust CPython's resolved sys._base_executable
+    try:
+        base_exec = getattr(sys, "_base_executable", "")
+        if base_exec and os.path.normcase(str(Path(sys.prefix).resolve())) == os.path.normcase(str(venv_root)):
+            candidates.extend(_map_base_python_candidates(Path(base_exec), want_gui))
+    except OSError:
+        pass
+
+    # Priority 1 & 2: parse pyvenv.cfg (supports standard venv, uv, virtualenv, conda, pyenv-win, free-threaded)
+    cfg: dict[str, str] = {}
+    try:
+        for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" not in raw_line:
+                continue
+            k, v = raw_line.split("=", 1)
+            k = k.strip().lower()
+            v = v.strip().strip('"').strip("'")
+            if k and v:
+                cfg[k] = v
+    except OSError:
+        return venv_exe, {}
+
+    for key in ("executable", "base-executable"):
+        if key in cfg:
+            candidates.extend(_map_base_python_candidates(Path(cfg[key]), want_gui))
+    target_name = "pythonw.exe" if want_gui else "python.exe"
+    for key in ("home", "base-prefix", "base-exec-prefix"):
+        if key in cfg:
+            candidates.append(Path(cfg[key]) / target_name)
+
+    venv_exe_norm = os.path.normcase(str(venv_exe_res))
+    seen: set[str] = set()
+    for cand in candidates:
+        ck = os.path.normcase(str(cand))
+        if ck in seen:
+            continue
+        seen.add(ck)
+        try:
+            if not cand.is_file():
+                continue
+            cand_res = cand.resolve()
+            if os.path.normcase(str(cand_res)) == venv_exe_norm:
+                continue
+            if cand_res.is_relative_to(venv_root):
+                continue
+            # Never redirect into another virtualenv's launcher stub
+            if (cand_res.parent / "pyvenv.cfg").is_file() or (cand_res.parent.parent / "pyvenv.cfg").is_file():
+                continue
+            return cand, {"__PYVENV_LAUNCHER__": str(venv_exe.absolute())}
+        except OSError:
+            continue
+
+    return venv_exe, {}
+
+
 def main() -> int:
     args = sys.argv[1:]
     env_pair = _ensure_environment()
@@ -648,8 +758,11 @@ def main() -> int:
     foreground = any(flag in args for flag in ("--no-browser", "--foreground", "-h", "--help"))
     if not foreground:
         runner = venv_pyw if (os.name == "nt" and venv_pyw.is_file()) else venv_py
+        launch_exe, extra_env = _resolve_direct_venv_launch(runner, VENV_DIR)
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env.pop("__PYVENV_LAUNCHER__", None)
+        env.update(extra_env)
         popen_kwargs: dict[str, object] = {
             "env": env,
             "stdin": subprocess.DEVNULL,
@@ -665,13 +778,28 @@ def main() -> int:
             )
         else:
             popen_kwargs["start_new_session"] = True
-        subprocess.Popen([str(runner), "-B", str(UI_SCRIPT), "--auto-exit", *args], **popen_kwargs)
+        try:
+            subprocess.Popen([str(launch_exe), "-B", str(UI_SCRIPT), "--auto-exit", *args], **popen_kwargs)
+        except OSError:
+            if launch_exe == runner:
+                raise
+            env.pop("__PYVENV_LAUNCHER__", None)
+            subprocess.Popen([str(runner), "-B", str(UI_SCRIPT), "--auto-exit", *args], **popen_kwargs)
         return 0
 
     if Path(sys.executable).resolve() != venv_py.resolve():
+        launch_exe, extra_env = _resolve_direct_venv_launch(venv_py, VENV_DIR)
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        return subprocess.call([str(venv_py), "-B", str(UI_SCRIPT), *args], env=env)
+        env.pop("__PYVENV_LAUNCHER__", None)
+        env.update(extra_env)
+        try:
+            return subprocess.call([str(launch_exe), "-B", str(UI_SCRIPT), *args], env=env)
+        except OSError:
+            if launch_exe == venv_py:
+                raise
+            env.pop("__PYVENV_LAUNCHER__", None)
+            return subprocess.call([str(venv_py), "-B", str(UI_SCRIPT), *args], env=env)
 
     sys.path.insert(0, str(LOGIC))
     import ui  # noqa: E402

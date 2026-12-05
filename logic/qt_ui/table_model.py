@@ -1443,6 +1443,7 @@ class _ScoutTableView(QTableView):
         self._scroll_speed_pct: int = 100
         self._wheel_rem_x: float = 0.0
         self._wheel_rem_y: float = 0.0
+        self._horiz_scroll_target: QTableView | None = None
 
     def set_scroll_speed(self, pct: int) -> None:
         self._scroll_speed_pct = max(25, min(400, int(pct)))
@@ -1480,7 +1481,8 @@ class _ScoutTableView(QTableView):
                     vsb.setValue(max(vsb.minimum(), min(vsb.maximum(), vsb.value() - step_y)))
                 moved = True
         if dx != 0.0:
-            hsb = self.horizontalScrollBar()
+            hsb_owner = self._horiz_scroll_target if self._horiz_scroll_target is not None else self
+            hsb = hsb_owner.horizontalScrollBar()
             if hsb is not None and hsb.maximum() > hsb.minimum():
                 total_x = self._wheel_rem_x + dx
                 step_x = int(total_x)
@@ -1647,6 +1649,7 @@ class PlayerTableWidget(QWidget):
         self.frozen.setAttribute(Qt.WidgetAttribute.WA_Hover, False)
         self.frozen.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.frozen.setStyleSheet("QTableView { border: none; border-right: 1px solid #263244; }")
+        self.frozen._horiz_scroll_target = self.table
         self.frozen.setSelectionModel(self.table.selectionModel())
         self.frozen_header = ScoutHeaderView(self.frozen)
         self.frozen_header.setSectionsMovable(False)
@@ -1676,6 +1679,7 @@ class PlayerTableWidget(QWidget):
         self.frozen_header.columnContextRequested.connect(self.columnContextRequested.emit)
 
         self.header.sectionResized.connect(self._on_section_resized)
+        self.frozen_header.sectionResized.connect(self._on_frozen_section_resized)
         self.header.sectionMoved.connect(self._on_section_moved)
         self.table.horizontalScrollBar().valueChanged.connect(self._sync_overlays)
         self.table.verticalScrollBar().valueChanged.connect(self.frozen.verticalScrollBar().setValue)
@@ -1768,7 +1772,12 @@ class PlayerTableWidget(QWidget):
 
     def _on_section_resized(self, logical: int, _old: int, new_size: int) -> None:
         if logical == 0:
-            self.frozen.setColumnWidth(0, new_size)
+            if self.frozen.columnWidth(0) != new_size:
+                self.frozen_header.blockSignals(True)
+                try:
+                    self.frozen.setColumnWidth(0, new_size)
+                finally:
+                    self.frozen_header.blockSignals(False)
             self._update_frozen_geometry()
         self.filter_strip.sync_geometry(self.header, self.freeze_first)
         if not self._suppress_section_signals:
@@ -1776,6 +1785,16 @@ class PlayerTableWidget(QWidget):
             if col:
                 self._col_widths[col.key] = new_size
                 self.columnResized.emit(col.key, new_size)
+
+    def _on_frozen_section_resized(self, logical: int, _old: int, new_size: int) -> None:
+        if logical != 0 or self._suppress_section_signals:
+            return
+        clamped = max(60, int(new_size))
+        if self.table.columnWidth(0) != clamped:
+            self.table.setColumnWidth(0, clamped)
+        else:
+            self._update_frozen_geometry()
+            self.filter_strip.sync_geometry(self.header, self.freeze_first)
 
     def _reset_header_order(self) -> None:
         """Reset QHeaderView visual-to-logical mapping to identity (vis == log) so model order and visual order never double-permute."""

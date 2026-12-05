@@ -772,8 +772,11 @@ class DwrsEngine:
         is_positional_eval: bool,
         standalone_weights: dict[str, float] | None,
     ) -> float:
-        # Pure positional evaluations ignore per-role familiarity overrides so role tweaks never leak into positional ratings.
+        # Pure positional evaluations ignore per-role familiarity overrides in positional_blank mode;
+        # in strict mode, explicit per-role familiarity overrides still apply to individual roles (while _strict_engine strips them for pure positional group scores).
         if is_positional_eval:
+            if self.rating_mode != "positional_blank" and role in self.custom_role_familiarity:
+                return float(self.custom_role_familiarity[role])
             pos_ov = self.custom_weights.get(group_key)
             if pos_ov is not None and POS_FAMILIARITY_ATTR in pos_ov:
                 return float(pos_ov[POS_FAMILIARITY_ATTR])
@@ -1115,13 +1118,14 @@ class DwrsEngine:
                 attr_map[attr] = (total, contribs)
                 denom += total
 
-            if not is_gk and self.role_share > 0.0 and denom > 0.0:
+            rs_eff = max(0.0, min(0.99, float(self.role_share)))
+            if not is_gk and rs_eff > 0.0 and denom > 0.0:
                 key_list = [a for a in rw.get("key", []) if a not in GK_ATTR_NAMES]
                 key_seen = set(key_list)
                 pref_list = [a for a in rw.get("preferable", []) if a not in GK_ATTR_NAMES and a not in key_seen]
                 units = ROLE_KEY_RATIO * len(key_list) + len(pref_list)
                 if units > 0.0:
-                    extra_total = (self.role_share / (1.0 - self.role_share)) * denom
+                    extra_total = (rs_eff / (1.0 - rs_eff)) * denom
                     unit = extra_total / units
                     for attr in key_list:
                         self._add_linear(attr_map, attr, ROLE_KEY_RATIO * unit)
@@ -1130,9 +1134,10 @@ class DwrsEngine:
                         self._add_linear(attr_map, attr, unit)
                         denom += unit
 
-            if is_gk and self.gk_role_share > 0.0 and gk_max_diff > 0.0 and denom > 0.0:
+            gk_rs_eff = max(0.0, min(0.99, float(self.gk_role_share)))
+            if is_gk and gk_rs_eff > 0.0 and gk_max_diff > 0.0 and denom > 0.0:
                 diffs = gk_diffs.get(role, {})
-                unit = (self.gk_role_share / (1.0 - self.gk_role_share)) * denom / gk_max_diff
+                unit = (gk_rs_eff / (1.0 - gk_rs_eff)) * denom / gk_max_diff
                 for attr, delta in diffs.items():
                     w = unit * delta
                     self._add_linear(attr_map, attr, w)

@@ -81,6 +81,8 @@ class DevProjection:
 
 def _age_factor(age: int, dev_cfg: dict[str, Any]) -> float:
     """Legacy age lookup (preserved 100% for legacy dev_mode)."""
+    if age > 64:
+        return float(dev_cfg.get("post_peak_age_factor", 0.01))
     table = dev_cfg.get("age_factors", {})
     key = str(age)
     if key in table:

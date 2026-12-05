@@ -1139,6 +1139,14 @@ def main() -> int:
         preferable_factor=float(dwrs_cfg.get("preferable_factor", 1.2)),
         cutoff_pp=float(dwrs_cfg.get("cutoff_pp", 4.0)),
         include_hidden_hg=(not args.no_hidden_hg) and bool(dwrs_cfg.get("include_hidden_hg", True)),
+        custom_weights=dwrs_cfg.get("custom_weights"),
+        custom_curves=dwrs_cfg.get("custom_curves"),
+        custom_role_mods=dwrs_cfg.get("custom_role_mods"),
+        custom_role_weights=dwrs_cfg.get("custom_role_weights"),
+        pos_familiarity_boost=float(dwrs_cfg.get("pos_familiarity_boost", 0.0)),
+        pos_familiarity_scope=str(dwrs_cfg.get("pos_familiarity_scope", "both")),
+        custom_role_familiarity=dwrs_cfg.get("custom_role_familiarity"),
+        custom_synergies=dwrs_cfg.get("custom_synergies"),
     )
 
     if args.role and args.role not in engine.plans:
@@ -1211,7 +1219,7 @@ def main() -> int:
             candidates = candidates[: args.limit]
     elif sort_mode == "role" and args.role and len(candidates) > 500:
         scored_fast = [
-            (engine.evaluate_dict(engine.player_attr_dict(p), args.role) or 0.0, p, dev)
+            (engine.evaluate_dict(engine.player_attr_dict(p), args.role, engine.player_pos_tuple(p)) or 0.0, p, dev)
             for p, dev in candidates
         ]
         scored_fast.sort(key=lambda x: x[0], reverse=True)

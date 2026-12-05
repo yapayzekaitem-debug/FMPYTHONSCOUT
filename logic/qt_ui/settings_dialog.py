@@ -445,6 +445,8 @@ class BipolarWeightRow(QFrame):
         if self._blocking:
             return
         val = round(iv / self._scale, self._decimals)
+        if self._force_modified is not None and abs(val - self.default_val) <= 1e-4:
+            self._force_modified = None
         self._blocking = True
         try:
             self.spin.setValue(val)
@@ -456,6 +458,8 @@ class BipolarWeightRow(QFrame):
     def _from_spin(self, val: float) -> None:
         if self._blocking:
             return
+        if self._force_modified is not None and abs(val - self.default_val) <= 1e-4:
+            self._force_modified = None
         self._blocking = True
         try:
             iv = int(round(val * self._scale))
@@ -940,9 +944,10 @@ class CustomSynergiesDialog(QDialog):
         return True
 
     def accept(self) -> None:
-        # If user checked 2+ attributes and clicked Done directly, auto-add that synergy instead of dropping it
+        # If user checked 2+ attributes and clicked Done directly, auto-add and validate instead of silently discarding
         if len(self._checked_attrs) >= 2:
-            self._add_synergy(silent=True)
+            if not self._add_synergy(silent=False):
+                return
         super().accept()
 
     def _rebuild_syn_list(self) -> None:
@@ -1029,6 +1034,7 @@ class SettingsDialog(QDialog):
         self._cur_curve_pool = "outfield"
         self._cur_curve_attr = ""
         self._committing_inputs = False
+        self._weights_rows_dirty = False
         self._prev_dev_mode: str = str(self.dev_cfg.get("dev_mode", "empirical"))
         self._curve_spins: list[QDoubleSpinBox] = []
         self._age_spins: dict[str, QDoubleSpinBox] = {}
@@ -1077,6 +1083,7 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(self._build_tab_privacy(), "Privacy")
         self.tabs.addTab(self._build_tab_theme(), "Display")
         self.tabs.addTab(self._build_tab_system(), "Files && Engine")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.tabs, 1)
 
         # Footer: exported_weighings bar + actions
@@ -1925,7 +1932,11 @@ class SettingsDialog(QDialog):
 
                 def _eff_sw(a: str) -> float:
                     if a == POS_FAMILIARITY_ATTR:
-                        return float(self.custom_role_familiarity[target]) if target in self.custom_role_familiarity else inh_pf_val
+                        if target in self.custom_role_familiarity:
+                            return float(self.custom_role_familiarity[target])
+                        if POS_FAMILIARITY_ATTR in sw:
+                            return float(sw[POS_FAMILIARITY_ATTR])
+                        return inh_pf_val
                     return float(sw.get(a, 0.0))
 
                 ordered = sorted(
@@ -1942,7 +1953,7 @@ class SettingsDialog(QDialog):
                     is_pf = attr == POS_FAMILIARITY_ATTR
                     dval = inh_pf_val if is_pf else 0.0
                     cur = _eff_sw(attr)
-                    has_ov = (target in self.custom_role_familiarity) if is_pf else (attr in sw)
+                    has_ov = ((target in self.custom_role_familiarity) or (POS_FAMILIARITY_ATTR in sw)) if is_pf else (attr in sw)
                     if not show_zero and abs(cur) < 1e-4 and abs(dval) < 1e-4 and not has_ov:
                         continue
                     row_tip = self._attr_row_tooltip(attr, syn_formulas, is_role=True)
@@ -1958,7 +1969,7 @@ class SettingsDialog(QDialog):
                         step=1.0,
                         default_label=(inh_pf_lbl if is_pf else ""),
                         tooltip=row_tip,
-                        force_modified=(True if (is_pf and target in self.custom_role_familiarity) else None),
+                        force_modified=(True if (is_pf and has_ov) else None),
                         palette=self.palette,
                         parent=self.weight_container,
                     )
@@ -2197,8 +2208,6 @@ class SettingsDialog(QDialog):
                 self.custom_weights.pop(gid, None)
         else:
             bucket[attr] = round(val, 4)
-        if attr == POS_FAMILIARITY_ATTR:
-            self._prune_redundant_pos_fam_overrides()
         self._refresh_weight_target_item(gid)
         self._update_status_pill()
 
@@ -3158,11 +3167,39 @@ class SettingsDialog(QDialog):
                 cb.setCurrentIndex(i)
                 return
 
+    def _rebuild_engine_metadata(self) -> None:
+        """Refresh pos_meta & role_meta defaults whenever rating_mode or hidden-attr inclusion changes."""
+        try:
+            mode = str(self.cb_rating_mode.currentData() or self.dwrs_cfg.get("rating_mode", "strict"))
+            inc_hg = bool(self.chk_hidden_hg.isChecked()) and not (
+                hasattr(self, "chk_excl_hidden") and bool(self.chk_excl_hidden.isChecked())
+            )
+            tmp_eng = self.state._build_engine({
+                "rating_mode": mode,
+                "include_hidden_hg": inc_hg,
+                "custom_synergies": self.custom_synergies,
+            })
+            self.pos_meta = copy.deepcopy(tmp_eng.position_weights_metadata())
+            self.role_meta = copy.deepcopy(tmp_eng.role_mods_metadata())
+            self._refresh_synergy_metadata()
+        except Exception:
+            pass
+
+    def _on_tab_changed(self, idx: int) -> None:
+        if idx == 1 and getattr(self, "_weights_rows_dirty", False):
+            self._weights_rows_dirty = False
+            self._refresh_all_weight_target_items()
+            if hasattr(self, "weight_rows_lay"):
+                self._render_weight_rows()
+
     def _on_hidden_hg_toggled(self, checked: bool) -> None:
         if checked and hasattr(self, "chk_excl_hidden") and self.chk_excl_hidden.isChecked():
             self.chk_excl_hidden.blockSignals(True)
             self.chk_excl_hidden.setChecked(False)
             self.chk_excl_hidden.blockSignals(False)
+        self._rebuild_engine_metadata()
+        if hasattr(self, "weight_rows_lay"):
+            self._render_weight_rows()
         self._update_status_pill()
 
     def _on_excl_hidden_toggled(self, checked: bool) -> None:
@@ -3170,6 +3207,9 @@ class SettingsDialog(QDialog):
             self.chk_hidden_hg.blockSignals(True)
             self.chk_hidden_hg.setChecked(False)
             self.chk_hidden_hg.blockSignals(False)
+        self._rebuild_engine_metadata()
+        if hasattr(self, "weight_rows_lay"):
+            self._render_weight_rows()
         self._update_status_pill()
 
     def _sync_mask_style_ui(self) -> None:
@@ -3243,10 +3283,14 @@ class SettingsDialog(QDialog):
         scope = str(self.cb_pos_fam_scope.currentData() or "both")
         self.btn_pos_fam_reset.setVisible(abs(val) > 1e-4 or scope != "both")
         if not getattr(self, "_committing_inputs", False):
-            self._prune_redundant_pos_fam_overrides()
-            self._refresh_all_weight_target_items()
-            if hasattr(self, "weight_rows_lay"):
-                self._render_weight_rows()
+            # Defer pruning until _collect_payload() so multi-digit typing / slider drags never delete existing overrides;
+            # defer row widget recreation until the Weights & Roles tab is actually viewed.
+            if hasattr(self, "tabs") and self.tabs.currentIndex() == 1:
+                self._refresh_all_weight_target_items()
+                if hasattr(self, "weight_rows_lay"):
+                    self._render_weight_rows()
+            else:
+                self._weights_rows_dirty = True
         self._update_status_pill()
 
     def _load_all_controls(self) -> None:
@@ -3546,6 +3590,7 @@ class SettingsDialog(QDialog):
             self.cb_rating_mode.setToolTip(t_html)
             self.lbl_rating_info.setToolTip(t_html)
         self._refresh_role_share_ui()
+        self._rebuild_engine_metadata()
         if hasattr(self, "cb_weight_target"):
             if mode == "positional_blank" and self._weight_mode != "pos":
                 self._switch_weight_mode("pos")
@@ -3632,6 +3677,7 @@ class SettingsDialog(QDialog):
 
     def _collect_payload(self) -> dict[str, Any]:
         self._commit_all_inputs()
+        self._prune_redundant_pos_fam_overrides()
         mode = str(self.cb_rating_mode.currentData() or "strict")
         dmode = str(self.cb_dev_mode.currentData() or "empirical")
         age_factors = {str(a): round(float(self._age_spins[str(a)].value()), 4) for a in range(15, 29)}
@@ -3936,9 +3982,12 @@ class SettingsDialog(QDialog):
             return
         if QMessageBox.question(self, "Delete Preset", f"Delete weighing preset '{name}'?") != QMessageBox.StandardButton.Yes:
             return
-        res = self.state.delete_weighing_preset(name)
-        self._weighing_presets = list(res.get("weighings", {}).get("presets", []))
-        self._refresh_weighing_combo()
+        try:
+            res = self.state.delete_weighing_preset(name)
+            self._weighing_presets = list(res.get("weighings", {}).get("presets", []))
+            self._refresh_weighing_combo()
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
 
     def _open_weighings_folder(self) -> None:
         from setup_helper import open_folder_in_os
@@ -3980,6 +4029,10 @@ class SettingsDialog(QDialog):
         self.custom_role_familiarity = {}
         self.custom_synergies = []
         self._load_all_controls()
+        self._rebuild_engine_metadata()
+        if hasattr(self, "cb_weight_target"):
+            self._populate_weight_targets()
+            self._render_weight_rows()
         self._update_status_pill()
 
     def _save_and_apply(self) -> None:

@@ -382,6 +382,10 @@ class ParallelEvaluator:
             release_rust_workers()
 
     def close(self) -> None:
+        try:
+            atexit.unregister(self.close)
+        except Exception:
+            pass
         with self._state_lock:
             self._closed = True
             if self._idle_timer is not None:

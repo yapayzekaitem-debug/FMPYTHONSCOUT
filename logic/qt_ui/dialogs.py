@@ -1375,6 +1375,16 @@ class PositionsPitchPopup(QDialog):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if not self.rect().contains(event.position().toPoint()):
+            gpos = event.globalPosition().toPoint()
+            for w in self._toggle_anchors:
+                try:
+                    if w is not None and w.isVisible():
+                        w_rect = QRect(w.mapToGlobal(QPoint(0, 0)), w.size())
+                        if w_rect.contains(gpos):
+                            self.dismissed_on_anchor = w
+                            break
+                except RuntimeError:
+                    pass
             event.accept()
             self.reject()
             return
@@ -2184,8 +2194,11 @@ class QuickFiltersDialog(QDialog):
             return
         if QMessageBox.question(self, "Delete Quick Filter", f"Delete saved quick filter '{name}'?") != QMessageBox.StandardButton.Yes:
             return
-        self.state.delete_quick_filter(name)
-        self._refresh_saved_list()
+        try:
+            self.state.delete_quick_filter(name)
+            self._refresh_saved_list()
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
 
     def _accept_filters(self) -> None:
         self._result_data = self._collect_current()
@@ -2213,8 +2226,15 @@ class ColumnsDialog(QDialog):
         self.resize(780, 580)
         self._all_cols = all_cols
         self._by_key = {c.key: c for c in all_cols}
-        self._visible = [k for k in visible_keys if k in self._by_key]
         self._privacy = dict(privacy or {})
+        self._hidden_preserved: list[tuple[int, str]] = [
+            (idx, k)
+            for idx, k in enumerate(visible_keys)
+            if k in self._by_key and is_col_hidden_by_privacy(k, self._privacy)
+        ]
+        self._visible = [k for k in visible_keys if k in self._by_key and not is_col_hidden_by_privacy(k, self._privacy)]
+        if not self._visible and "name" in self._by_key:
+            self._visible = ["name"]
         self._simplify = bool(simplify_roles)
 
         root = QVBoxLayout(self)
@@ -2289,7 +2309,11 @@ class ColumnsDialog(QDialog):
         self._rebuild_catalog()
 
     def _apply_preset(self, key: str) -> None:
-        self._visible = [k for k in COL_PRESETS.get(key, COL_PRESETS["default"]) if k in self._by_key and not is_col_hidden_by_privacy(k, self._privacy)]
+        preset_keys = [k for k in COL_PRESETS.get(key, COL_PRESETS["default"]) if k in self._by_key]
+        self._hidden_preserved = [
+            (idx, k) for idx, k in enumerate(preset_keys) if is_col_hidden_by_privacy(k, self._privacy)
+        ]
+        self._visible = [k for k in preset_keys if not is_col_hidden_by_privacy(k, self._privacy)]
         self._rebuild_active()
         self._rebuild_catalog()
 
@@ -2363,7 +2387,11 @@ class ColumnsDialog(QDialog):
         self._rebuild_catalog()
 
     def result_columns(self) -> tuple[list[str], bool]:
-        return list(self._visible), bool(self.chk_simp.isChecked())
+        merged = list(self._visible)
+        for idx, k in self._hidden_preserved:
+            if k not in merged:
+                merged.insert(min(idx, len(merged)), k)
+        return merged, bool(self.chk_simp.isChecked())
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -3510,6 +3538,30 @@ class UpdatesDialog(QDialog):
         self.btn_install_app.setEnabled(can_install)
         self.btn_restart.setVisible(bool(st.get("restart_recommended")))
 
+        is_light = self.palette().window().color().lightness() > 140
+        pill_ok_css = (
+            "color: #15803d; border: 1px solid #16a34a; background-color: rgba(22, 163, 74, 0.12); "
+            "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+            if is_light
+            else "color: #4ade80; border: 1px solid #22c55e; background-color: rgba(34, 197, 94, 0.12); "
+            "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+        )
+        pill_warn_css = (
+            "color: #b45309; border: 1px solid #d97706; background-color: rgba(217, 119, 6, 0.12); "
+            "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+            if is_light
+            else "color: #fbbf24; border: 1px solid #f59e0b; background-color: rgba(245, 158, 11, 0.14); "
+            "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+        )
+        pill_info_css = (
+            "color: #1d4ed8; border: 1px solid #2563eb; background-color: rgba(37, 99, 235, 0.10); "
+            "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+            if is_light
+            else "color: #93c5fd; border: 1px solid #3b82f6; background-color: rgba(59, 130, 246, 0.12); "
+            "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
+        )
+        muted_col = "#475569" if is_light else "#94a3b8"
+
         if st.get("checking"):
             self.lbl_app_pill.setText("Checking…")
             self.lbl_app_pill.setStyleSheet("")
@@ -3518,13 +3570,10 @@ class UpdatesDialog(QDialog):
         elif avail:
             rel_name = str(app.get("release_name") or f"v{lat_v}")
             self.lbl_app_pill.setText("Update Available")
-            self.lbl_app_pill.setStyleSheet(
-                "color: #fbbf24; border: 1px solid #f59e0b; background-color: rgba(245, 158, 11, 0.14); "
-                "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-            )
+            self.lbl_app_pill.setStyleSheet(pill_warn_css)
             self.lbl_app.setText(
                 f"<b>New FMPYTHONSCOUT update available:</b> {rel_name} (installed: v{cur_v})<br>"
-                f"<span style='color:#94a3b8;'>Updates app code cleanly from GitHub while keeping your config, profiles, saves, and exports intact.</span>"
+                f"<span style='color:{muted_col};'>Updates app code cleanly from GitHub while keeping your config, profiles, saves, and exports intact.</span>"
             )
             notes = str(app.get("release_notes") or "").strip()
             if notes:
@@ -3540,10 +3589,7 @@ class UpdatesDialog(QDialog):
             self.lbl_notes.hide()
         else:
             self.lbl_app_pill.setText("Up to date")
-            self.lbl_app_pill.setStyleSheet(
-                "color: #4ade80; border: 1px solid #22c55e; background-color: rgba(34, 197, 94, 0.12); "
-                "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-            )
+            self.lbl_app_pill.setStyleSheet(pill_ok_css)
             self.lbl_app.setText(f"<b>FMPYTHONSCOUT v{cur_v}</b> — Up to date.")
             self.lbl_notes.hide()
 
@@ -3570,19 +3616,11 @@ class UpdatesDialog(QDialog):
 
         if lib_updates:
             self.lbl_lib_pill.setText(f"{lib_updates} Update{'s' if lib_updates > 1 else ''}")
-            self.lbl_lib_pill.setStyleSheet(
-                "color: #fbbf24; border: 1px solid #f59e0b; background-color: rgba(245, 158, 11, 0.14); "
-                "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-            )
+            self.lbl_lib_pill.setStyleSheet(pill_warn_css)
             self.btn_upg.setProperty("variant", "primary")
         else:
             self.lbl_lib_pill.setText("Up to date" if st.get("checked") else "Checking…")
-            self.lbl_lib_pill.setStyleSheet(
-                "color: #4ade80; border: 1px solid #22c55e; background-color: rgba(34, 197, 94, 0.12); "
-                "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-                if st.get("checked")
-                else ""
-            )
+            self.lbl_lib_pill.setStyleSheet(pill_ok_css if st.get("checked") else "")
             self.btn_upg.setProperty("variant", "")
         self.btn_upg.style().unpolish(self.btn_upg)
         self.btn_upg.style().polish(self.btn_upg)
@@ -3599,27 +3637,18 @@ class UpdatesDialog(QDialog):
             ver_txt = f" (core v{core_ver}" + (f", fmsave {fm_ver})" if fm_ver else ")") if core_ver else ""
             if eff == "rust" and compat_ok:
                 self.lbl_parser_pill.setText("Rust Multi-Core")
-                self.lbl_parser_pill.setStyleSheet(
-                    "color: #4ade80; border: 1px solid #22c55e; background-color: rgba(34, 197, 94, 0.12); "
-                    "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-                )
+                self.lbl_parser_pill.setStyleSheet(pill_ok_css)
                 self.lbl_parser_compat.setText(f"<b>Save Parser:</b> Rust Multi-Core Native active{ver_txt}.")
             elif auto_sw:
                 self.lbl_parser_pill.setText("Auto-Fallback: Python")
-                self.lbl_parser_pill.setStyleSheet(
-                    "color: #fbbf24; border: 1px solid #f59e0b; background-color: rgba(245, 158, 11, 0.14); "
-                    "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-                )
+                self.lbl_parser_pill.setStyleSheet(pill_warn_css)
                 msg = f" — {reason}" if reason else ""
                 self.lbl_parser_compat.setText(
                     f"<b>Save Parser:</b> Auto-switched to Python fmsave compatibility mode{ver_txt}{msg}."
                 )
             elif req == "python":
                 self.lbl_parser_pill.setText("Python (Manual)")
-                self.lbl_parser_pill.setStyleSheet(
-                    "color: #93c5fd; border: 1px solid #3b82f6; background-color: rgba(59, 130, 246, 0.12); "
-                    "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-                )
+                self.lbl_parser_pill.setStyleSheet(pill_info_css)
                 hint = (
                     " Rust native core is compatible and available in Settings."
                     if compat_ok
@@ -3628,10 +3657,7 @@ class UpdatesDialog(QDialog):
                 self.lbl_parser_compat.setText(f"<b>Save Parser:</b> Python fmsave mode selected manually.{hint}")
             else:
                 self.lbl_parser_pill.setText("Python Fallback")
-                self.lbl_parser_pill.setStyleSheet(
-                    "color: #fbbf24; border: 1px solid #f59e0b; background-color: rgba(245, 158, 11, 0.14); "
-                    "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-                )
+                self.lbl_parser_pill.setStyleSheet(pill_warn_css)
                 msg = f" — {reason}" if reason else ""
                 self.lbl_parser_compat.setText(f"<b>Save Parser:</b> Using Python fmsave{msg}.")
 

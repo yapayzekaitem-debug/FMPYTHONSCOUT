@@ -265,6 +265,14 @@ def col_tooltip_parts(col: ColDef, simplify_roles: bool = False) -> tuple[str, s
     return title, body
 
 
+_TOOLTIP_LIGHT_MODE: bool = False
+
+
+def set_tooltip_theme(is_light: bool) -> None:
+    global _TOOLTIP_LIGHT_MODE
+    _TOOLTIP_LIGHT_MODE = bool(is_light)
+
+
 def format_tooltip_html(
     title: str,
     body: str,
@@ -275,6 +283,10 @@ def format_tooltip_html(
     """Format a compact, snug-fitting, high-contrast DPI-aware tooltip card (zero bloated empty padding)."""
     import html as _html
     import textwrap as _tw
+
+    is_light = _TOOLTIP_LIGHT_MODE
+    eff_title_color = "#1d64d8" if (is_light and title_color.lower() == "#60a5fa") else title_color
+    hint_color = "#475569" if is_light else "#94a3b8"
 
     t = _html.escape(str(title or ""))
     wrapped_lines: list[str] = []
@@ -291,17 +303,18 @@ def format_tooltip_html(
     parts = []
     if t:
         parts.append(
-            f"<span style='font-weight:700; font-size:11.5pt; color:{title_color};'>{t}</span>"
+            f"<span style='font-weight:700; font-size:11.5pt; color:{eff_title_color};'>{t}</span>"
         )
     if b:
+        # Omit hardcoded color on body so QToolTip's QSS text_strong color adapts automatically in both dark & light themes
         parts.append(
-            f"<span style='font-size:10.5pt; color:#f8fafc;'>{b}</span>"
+            f"<span style='font-size:10.5pt;'>{b}</span>"
         )
     if extra_hint:
         hint_lines = _tw.wrap(str(extra_hint), width=56, break_long_words=False, break_on_hyphens=False)
         h_html = "<br>".join(_html.escape(ln) for ln in hint_lines)
         parts.append(
-            f"<span style='font-size:9.5pt; color:#94a3b8;'>{h_html}</span>"
+            f"<span style='font-size:9.5pt; color:{hint_color};'>{h_html}</span>"
         )
     return "<qt style='white-space:nowrap;'>" + "<br>".join(parts) + "</qt>"
 

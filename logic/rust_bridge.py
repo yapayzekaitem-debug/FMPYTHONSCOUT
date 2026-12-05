@@ -50,15 +50,19 @@ def _native_lib_candidates() -> tuple[Path, ...]:
 
 
 def _cleanup_stale_old_dlls() -> None:
-    for ndir in NATIVE_DIRS:
+    scan_dirs = (*NATIVE_DIRS, LOGIC_DIR, LOGIC_DIR.parent)
+    for ndir in scan_dirs:
         if not ndir.is_dir():
             continue
-        for item in ndir.iterdir():
-            if item.name.endswith(".old_upd"):
-                try:
-                    item.unlink()
-                except OSError:
-                    pass
+        try:
+            for item in ndir.iterdir():
+                if item.is_file() and ".old_upd" in item.name:
+                    try:
+                        item.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
 
 def _load_native_core() -> Any | None:
@@ -438,10 +442,11 @@ def eval_role_plans_rust(
             scratch_arrays.append(tmp)
 
     c_ptr, c_anchor = _cancel_ptr_and_anchor(cancel)
+    pos_arg = slab.pos_buf if (slab.pos_buf and len(slab.pos_buf) >= n * 14) else None
     rc = int(
         _LIB.fm_eval_role_plans(
             slab.attr_buf,
-            slab.pos_buf,
+            pos_arg,
             slab.dense_attr,
             n,
             p_blob,

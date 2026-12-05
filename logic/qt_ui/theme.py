@@ -5,7 +5,7 @@ from functools import lru_cache
 from typing import Any
 
 from PySide6.QtCore import QByteArray, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
 THEMES: dict[str, dict[str, str]] = {
@@ -155,6 +155,35 @@ def resolve_palette(ui_cfg: dict[str, Any] | None) -> dict[str, Any]:
     pal["high_contrast"] = bool(cfg.get("high_contrast", False))
     pal.update(DENSITY_METRICS[dens])
     return pal
+
+
+def build_qpalette(pal: dict[str, Any]) -> QPalette:
+    """Build a QPalette synced with the active app theme so self.palette() never disagrees with QSS."""
+    qp = QPalette()
+    bg = QColor(pal["bg"])
+    panel = QColor(pal["panel"])
+    input_bg = QColor(pal["input_bg"])
+    row_alt = QColor(pal["row_alt"])
+    text = QColor(pal["text"])
+    text_strong = QColor(pal["text_strong"])
+    muted = QColor(pal["muted"])
+    accent = QColor(pal["accent"])
+    btn_bg = QColor(pal["btn_bg"])
+    qp.setColor(QPalette.ColorRole.Window, bg)
+    qp.setColor(QPalette.ColorRole.WindowText, text)
+    qp.setColor(QPalette.ColorRole.Base, input_bg)
+    qp.setColor(QPalette.ColorRole.AlternateBase, row_alt)
+    qp.setColor(QPalette.ColorRole.ToolTipBase, panel)
+    qp.setColor(QPalette.ColorRole.ToolTipText, text_strong)
+    qp.setColor(QPalette.ColorRole.Text, text)
+    qp.setColor(QPalette.ColorRole.Button, btn_bg)
+    qp.setColor(QPalette.ColorRole.ButtonText, text_strong)
+    qp.setColor(QPalette.ColorRole.BrightText, text_strong)
+    qp.setColor(QPalette.ColorRole.Highlight, accent)
+    qp.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+    qp.setColor(QPalette.ColorRole.Link, accent)
+    qp.setColor(QPalette.ColorRole.PlaceholderText, muted)
+    return qp
 
 
 def build_qss(pal: dict[str, Any], zoom_pct: int = 100) -> str:

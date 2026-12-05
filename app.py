@@ -329,10 +329,16 @@ def _remove_path_bytes(target: Path) -> int:
     return 0
 
 
-def _venv_site_packages(venv_dir: Path) -> Path:
+def _venv_site_packages(venv_dir: Path) -> Path | None:
     if os.name == "nt":
         return venv_dir / "Lib" / "site-packages"
-    return next((venv_dir / "lib").glob("python*/site-packages"), Path())
+    for lib_name in ("lib", "lib64"):
+        lib_dir = venv_dir / lib_name
+        if lib_dir.is_dir():
+            found = next(lib_dir.glob("python*/site-packages"), None)
+            if found is not None and found.is_dir():
+                return found
+    return None
 
 
 def venv_needs_slim(venv_dir: Path = VENV_DIR) -> bool:
@@ -340,7 +346,7 @@ def venv_needs_slim(venv_dir: Path = VENV_DIR) -> bool:
     if not venv_dir.is_dir():
         return False
     sp = _venv_site_packages(venv_dir)
-    if not sp.is_dir():
+    if sp is None or not sp.is_dir():
         return False
     ps6 = sp / "PySide6"
     if not ps6.is_dir():
@@ -362,7 +368,7 @@ def slim_venv_bloat(venv_dir: Path = VENV_DIR, *, drop_pip: bool = True) -> int:
     if not venv_dir.is_dir():
         return 0
     sp = _venv_site_packages(venv_dir)
-    if not sp.is_dir():
+    if sp is None or not sp.is_dir():
         return 0
 
     freed = 0

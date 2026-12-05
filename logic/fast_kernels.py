@@ -41,7 +41,7 @@ def _interp20(shape: tuple[float, ...], p: float) -> float:
 
 
 def _max_pos_at(pos_buf: Any, pos_off: int, pos_mask: int) -> int:
-    if pos_buf is None or not pos_mask:
+    if pos_buf is None or not pos_mask or len(pos_buf) < pos_off + 14:
         return 0
     best = 0
     m = pos_mask

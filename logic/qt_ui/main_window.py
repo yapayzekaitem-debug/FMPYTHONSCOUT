@@ -46,6 +46,7 @@ from qt_ui.columns import (
     nation_display_name,
     parse_height_bound,
     parse_money_bound,
+    set_tooltip_theme,
 )
 from qt_ui.dialogs import (
     ClickCheckListWidget,
@@ -64,7 +65,7 @@ from qt_ui.dialogs import (
 from qt_ui.drawer import PlayerDrawer
 from qt_ui.settings_dialog import SettingsDialog
 from qt_ui.table_model import PlayerTableWidget
-from qt_ui.theme import build_qss, flag_pixmap, resolve_palette
+from qt_ui.theme import build_qpalette, build_qss, flag_pixmap, resolve_palette
 from setup_helper import resolve_exports_dir, resolve_games_dir
 from updater import spawn_library_upgrade_and_restart, spawn_restarted_app
 
@@ -1052,9 +1053,11 @@ class ScoutMainWindow(QMainWindow):
     # ── Theme & Zoom ─────────────────────────────────────────────────
     def _apply_theme_and_zoom(self) -> None:
         self._palette = resolve_palette(self.status.get("config", {}).get("ui"))
+        is_light = self._palette.get("key") == "daylight"
+        set_tooltip_theme(is_light)
+        self.app.setPalette(build_qpalette(self._palette))
         self.app.setStyleSheet(build_qss(self._palette, self.zoom_pct))
         if hasattr(self, "modal_backdrop"):
-            is_light = self._palette.get("key") == "daylight"
             veil = "rgba(15, 23, 42, 84)" if is_light else "rgba(18, 22, 28, 138)"
             self.modal_backdrop.setStyleSheet(f"QWidget#ModalBackdrop {{ background-color: {veil}; }}")
         self.table_widget.apply_theme(
@@ -1082,6 +1085,8 @@ class ScoutMainWindow(QMainWindow):
         self.update_banner.apply_palette(self._palette)
         if getattr(self, "_last_update_snap", None):
             self._sync_update_indicator(self._last_update_snap)
+        if hasattr(self, "btn_positions"):
+            self._sync_filter_badges()
 
     def _set_zoom(self, pct: int) -> None:
         pct = max(50, min(200, int(pct)))
@@ -1879,10 +1884,14 @@ class ScoutMainWindow(QMainWindow):
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def _shift_col(self, col_key: str, delta: int) -> None:
-        if col_key not in self.visible_keys:
+        if col_key not in self.visible_keys or delta == 0:
             return
+        priv = self._privacy()
         i = self.visible_keys.index(col_key)
-        j = i + delta
+        step = 1 if delta > 0 else -1
+        j = i + step
+        while 0 <= j < len(self.visible_keys) and is_col_hidden_by_privacy(self.visible_keys[j], priv):
+            j += step
         if 0 <= j < len(self.visible_keys):
             self.visible_keys[i], self.visible_keys[j] = self.visible_keys[j], self.visible_keys[i]
             self._refresh_table_structure()
@@ -1909,7 +1918,17 @@ class ScoutMainWindow(QMainWindow):
             self._run_query(reset_page=False)
 
     def _on_columns_reordered(self, new_order: list[str]) -> None:
-        self.visible_keys = [k for k in new_order if k in self.col_by_key]
+        priv = self._privacy()
+        hidden_preserved = [
+            (idx, k)
+            for idx, k in enumerate(self.visible_keys)
+            if k in self.col_by_key and is_col_hidden_by_privacy(k, priv)
+        ]
+        reordered = [k for k in new_order if k in self.col_by_key]
+        for idx, k in hidden_preserved:
+            if k not in reordered:
+                reordered.insert(min(idx, len(reordered)), k)
+        self.visible_keys = reordered
         self._refresh_table_structure()
         self._schedule_view_save()
 
@@ -1941,7 +1960,11 @@ class ScoutMainWindow(QMainWindow):
         self._open_player_drawer(uid)
 
     def _open_player_drawer(self, uid: int) -> None:
-        detail = self.state.player_detail(uid, drawer="raw" if self.drawer_raw_mode else "drawer")
+        detail = self.state.player_detail(
+            uid,
+            drawer="raw" if self.drawer_raw_mode else "drawer",
+            use_export=(self.scope != "my_club"),
+        )
         if detail is None:
             return
         was_hidden = not self.drawer.isVisible()
@@ -2032,6 +2055,8 @@ class ScoutMainWindow(QMainWindow):
         self.scope = str(self.cb_scope.currentData() or "all")
         if str(self._privacy().get("attribute_masking_mode") or "off").strip().lower() != "off":
             self._refresh_table_structure()
+            if self._active_drawer_uid is not None and self.drawer.isVisible():
+                self._open_player_drawer(self._active_drawer_uid)
         self._schedule_view_save()
         self._run_query(reset_page=True)
 
@@ -2103,6 +2128,8 @@ class ScoutMainWindow(QMainWindow):
                 self._sync_filter_badges()
                 self._schedule_view_save()
                 self._run_query(reset_page=True)
+                if dlg.min_position_rating_changed() and self._active_drawer_uid is not None and self.drawer.isVisible():
+                    self._open_player_drawer(self._active_drawer_uid)
             elif dlg.dismissed_on_anchor is not None:
                 self._pos_popup_suppressed_anchor = dlg.dismissed_on_anchor
                 self._pos_popup_closed_at = time.monotonic()
@@ -2331,6 +2358,8 @@ class ScoutMainWindow(QMainWindow):
         self.update_banner.apply_palette(self._palette)
         if getattr(self, "_last_update_snap", None):
             self._sync_update_indicator(self._last_update_snap)
+        if hasattr(self, "btn_positions"):
+            self._sync_filter_badges()
         self._run_query(reset_page=False)
         self._show_toast("Settings & formulas applied")
 

@@ -469,8 +469,12 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
                 if old_bak.exists():
                     old_bak.unlink()
             except OSError:
-                pass
-            os.replace(dst, old_bak)
+                old_bak = dst.parent / f"{dst.name}.old_upd.{os.getpid()}.{time.time_ns()}"
+            try:
+                os.replace(dst, old_bak)
+            except PermissionError:
+                old_bak = dst.parent / f"{dst.name}.old_upd.{os.getpid()}.{time.time_ns()}"
+                os.replace(dst, old_bak)
             os.replace(tmp, dst)
     finally:
         if tmp.exists():
@@ -505,7 +509,7 @@ def _sync_managed_tree(src_dir: Path, dst_dir: Path) -> int:
             continue
         rel_root = rpath.relative_to(dst_dir)
         for fname in files:
-            if fname.endswith(".old_upd"):
+            if ".old_upd" in fname:
                 try:
                     (rpath / fname).unlink()
                 except OSError:
@@ -820,6 +824,31 @@ def spawn_restarted_app(app_root: Path = APP_ROOT, *, sync_requirements: bool = 
             | subprocess.CREATE_NEW_PROCESS_GROUP
             | subprocess.CREATE_NO_WINDOW
         )
+        # Wait briefly for current process exit on Windows so old DLL locks / save.db flush cleanly before relaunch
+        parent_pid = os.getpid()
+        wait_helper = (
+            "import ctypes, os, subprocess, time\n"
+            f"pid = {parent_pid!r}\n"
+            "k32 = ctypes.windll.kernel32\n"
+            "k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]\n"
+            "k32.OpenProcess.restype = ctypes.c_void_p\n"
+            "k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]\n"
+            "k32.WaitForSingleObject.restype = ctypes.c_uint32\n"
+            "k32.CloseHandle.argtypes = [ctypes.c_void_p]\n"
+            "k32.CloseHandle.restype = ctypes.c_int\n"
+            "h = k32.OpenProcess(0x00100000, False, pid)\n"
+            "if h:\n"
+            "    k32.WaitForSingleObject(h, 8000)\n"
+            "    k32.CloseHandle(h)\n"
+            "time.sleep(0.2)\n"
+            "env = dict(os.environ)\n"
+            "env['PYTHONDONTWRITEBYTECODE'] = '1'\n"
+            f"subprocess.Popen([{str(runner)!r}, '-B', {str(ui_script)!r}, '--auto-exit'], cwd={str(app_root)!r}, env=env, "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, "
+            "creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)\n"
+        )
+        subprocess.Popen([str(runner), "-B", "-c", wait_helper], **popen_kwargs)
+        return
     else:
         popen_kwargs["start_new_session"] = True
 
@@ -859,10 +888,17 @@ def _spawn_post_exit_pip_and_relaunch(
         "    except Exception: pass\n"
         "print('[FMPYTHONSCOUT] Waiting for app window to close...', flush=True)\n"
         "if os.name == 'nt':\n"
-        "    h = ctypes.windll.kernel32.OpenProcess(0x00100000, False, pid)\n"
+        "    k32 = ctypes.windll.kernel32\n"
+        "    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]\n"
+        "    k32.OpenProcess.restype = ctypes.c_void_p\n"
+        "    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]\n"
+        "    k32.WaitForSingleObject.restype = ctypes.c_uint32\n"
+        "    k32.CloseHandle.argtypes = [ctypes.c_void_p]\n"
+        "    k32.CloseHandle.restype = ctypes.c_int\n"
+        "    h = k32.OpenProcess(0x00100000, False, pid)\n"
         "    if h:\n"
-        "        ctypes.windll.kernel32.WaitForSingleObject(h, 15000)\n"
-        "        ctypes.windll.kernel32.CloseHandle(h)\n"
+        "        k32.WaitForSingleObject(h, 15000)\n"
+        "        k32.CloseHandle(h)\n"
         "    time.sleep(0.4)\n"
         "else:\n"
         "    for _ in range(60):\n"

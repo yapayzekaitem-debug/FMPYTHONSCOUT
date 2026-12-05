@@ -171,7 +171,13 @@ def _post_json(path: str, payload: dict[str, Any], *, timeout: float, version: s
             parsed = json.loads(raw) if raw.strip() else {}
             return int(resp.status), parsed if isinstance(parsed, dict) else {}
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         try:
             parsed = json.loads(raw) if raw.strip() else {}
         except Exception:

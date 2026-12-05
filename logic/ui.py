@@ -893,7 +893,10 @@ class _ExportDirWatcher:
                             break
                         if 1 <= res < len(handles):
                             k32.FindNextChangeNotification(handles[res])
-                            self._on_change()
+                            try:
+                                self._on_change()
+                            except Exception:
+                                pass
                 finally:
                     for wh in watch_handles:
                         try:
@@ -1428,10 +1431,6 @@ class AnalyzerState:
             install_id=str(self.config.get("stats_client_id") or "").strip(),
         )
         self._session_stats_started = False
-        self._session_stats = SessionStatsTracker(
-            install_id=str(self.config.get("stats_client_id") or "").strip(),
-        )
-        self._session_stats_started = False
         self._parser_compat: dict[str, Any] = {}
         self._run_startup_parser_compat_check(persist=True, allow_subproc=False, check_layouts=False)
         if save_override:
@@ -1512,47 +1511,10 @@ class AnalyzerState:
     def start_session_stats(self) -> None:
         """Install lightweight in-memory error capture and log the one-time app-open count."""
         _install_error_hooks()
-        if self._session_stats_started:
-            return
-        self._session_stats_started = True
         with self._lock:
-            inst_id = str(self.config.get("stats_client_id") or "").strip()
-            if not inst_id:
-                inst_id = uuid.uuid4().hex
-                self.config["stats_client_id"] = inst_id
-                try:
-                    disk = core_analyze.load_config(CONFIG_PATH)
-                    if not disk.get("stats_client_id"):
-                        disk["stats_client_id"] = inst_id
-                        _write_json(CONFIG_PATH, disk)
-                except Exception:
-                    pass
-            self._session_stats.install_id = inst_id
-        atexit.register(self.stop_session_stats)
-        self._session_stats.send_open_once()
-
-    def stop_session_stats(self) -> None:
-        """Log the one-time app-close session duration (idempotent, non-blocking fallback)."""
-        if self._session_stats_started:
-            self._session_stats.send_close_once()
-
-    def collect_bug_diagnostics(self, *, zoom_pct: int = 100, include_errors: bool = True) -> dict[str, Any]:
-        return _collect_bug_diagnostics(self, zoom_pct=zoom_pct, include_errors=include_errors)
-
-    def submit_bug_report(self, **kwargs: Any) -> dict[str, Any]:
-        return _submit_bug_report(**kwargs)
-
-    @staticmethod
-    def record_runtime_error(context: str, exc_or_text: Any) -> None:
-        _record_bug_error(context, exc_or_text)
-
-    def start_session_stats(self) -> None:
-        """Install lightweight in-memory error capture and log the one-time app-open count."""
-        _install_error_hooks()
-        if self._session_stats_started:
-            return
-        self._session_stats_started = True
-        with self._lock:
+            if self._session_stats_started:
+                return
+            self._session_stats_started = True
             inst_id = str(self.config.get("stats_client_id") or "").strip()
             if not inst_id:
                 inst_id = uuid.uuid4().hex
@@ -1693,7 +1655,7 @@ class AnalyzerState:
                 self.config["save_parser_auto_switched"] = True
                 self.config["save_parser_auto_reason"] = detail
                 changed = True
-            elif cur_mode == "python" and auto_sw and is_compat:
+            elif cur_mode == "python" and auto_sw and is_compat and check_layouts:
                 self.config["save_parser_mode"] = "rust"
                 self.config["save_parser_auto_switched"] = False
                 self.config["save_parser_auto_reason"] = ""
@@ -1748,11 +1710,19 @@ class AnalyzerState:
         venv_dir = LOGIC_DIR / ".venv"
         if not venv_dir.is_dir():
             return
-        sp = (
-            venv_dir / "Lib" / "site-packages"
-            if os.name == "nt"
-            else next((venv_dir / "lib").glob("python*/site-packages"), Path())
-        )
+        if os.name == "nt":
+            sp: Path | None = venv_dir / "Lib" / "site-packages"
+        else:
+            sp = None
+            for lib_name in ("lib", "lib64"):
+                lib_dir = venv_dir / lib_name
+                if lib_dir.is_dir():
+                    found = next(lib_dir.glob("python*/site-packages"), None)
+                    if found is not None and found.is_dir():
+                        sp = found
+                        break
+        if sp is None or not sp.is_dir():
+            return
         ps6 = sp / "PySide6"
         if not ps6.is_dir():
             return
@@ -1843,7 +1813,10 @@ class AnalyzerState:
 
     def close(self) -> None:
         self.stop_session_stats()
-        self.stop_session_stats()
+        try:
+            atexit.unregister(self.stop_session_stats)
+        except Exception:
+            pass
         self._cancel_inflight_query()
         self.stop_watches()
         self._invalidate_db_sig()
@@ -2067,7 +2040,11 @@ class AnalyzerState:
         all_files: list[Path] = []
         for edir in self._export_dirs():
             if edir.is_dir():
-                for f in edir.iterdir():
+                try:
+                    entries = list(edir.iterdir())
+                except OSError:
+                    continue
+                for f in entries:
                     if f.is_file() and f.suffix.lower() in (".csv", ".html", ".htm"):
                         key = str(f.resolve()).lower()
                         if key not in seen_paths:
@@ -2276,7 +2253,6 @@ class AnalyzerState:
                         "save_parser_auto_switched", "save_parser_auto_reason",
                         "default_profile", "drawer_wage_period",
                         "stats_client_id",
-                        "stats_client_id",
                     ):
                         disk.pop(gkey, None)
                     # Older profiles may omit formula sections. Save their effective values.
@@ -2287,6 +2263,10 @@ class AnalyzerState:
                         disk["ui"] = updated.get("ui", dict(UI_THEME_DEFAULTS))
                     if isinstance(changes.get("privacy"), dict):
                         disk["privacy"] = updated.get("privacy", copy.deepcopy(PRIVACY_DEFAULTS))
+                    if "currency" in changes and updated.get("currency"):
+                        disk["currency"] = updated["currency"]
+                    if "eur_per_gbp" in changes and updated.get("eur_per_gbp"):
+                        disk["eur_per_gbp"] = updated["eur_per_gbp"]
                 else:
                     disk = core_analyze.load_config(path)
                     self._merge_settings_dict(disk, changes)
@@ -2419,16 +2399,34 @@ class AnalyzerState:
                 raise FileNotFoundError(f"Profile '{old_safe}' not found")
             if old_safe == new_safe:
                 return {"ok": True, "name": new_safe, "profiles": self.list_profiles(), "default_profile": self.config.get("default_profile", "")}
-            if dst.exists() and not overwrite:
+            is_case_only = old_safe.lower() == new_safe.lower()
+            if dst.exists() and not is_case_only and not overwrite:
                 return {"ok": False, "exists": True, "name": new_safe, "error": f"Profile '{new_safe}' already exists."}
             data = json.loads(src.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                data["profile_name"] = new_safe
-                _write_json(dst, data)
+            if is_case_only:
+                tmp_path = src.parent / f".{old_safe}.{uuid.uuid4().hex[:8]}.rename_tmp"
+                src.replace(tmp_path)
+                dst_exact = PROFILES_DIR / f"{new_safe}.json"
+                if isinstance(data, dict):
+                    data["profile_name"] = new_safe
+                    _write_json(dst_exact, data)
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                else:
+                    tmp_path.replace(dst_exact)
             else:
-                src.replace(dst)
-            if dst.exists() and src.exists() and src != dst:
-                src.unlink()
+                if isinstance(data, dict):
+                    data["profile_name"] = new_safe
+                    _write_json(dst, data)
+                else:
+                    src.replace(dst)
+                try:
+                    if dst.exists() and src.exists() and not os.path.samefile(src, dst):
+                        src.unlink()
+                except OSError:
+                    pass
             if self.active_profile == old_safe:
                 self.active_profile = new_safe
             if str(self.config.get("default_profile", "")).strip() == old_safe:
@@ -2637,7 +2635,16 @@ class AnalyzerState:
                 data = raw_data
                 label = save_copy_as.strip() or str(raw_data.get("name") or raw_name or "Imported").strip()
                 if save_copy_as.strip():
-                    self.export_weighing_preset(save_copy_as.strip(), data, overwrite=True)
+                    clean_copy: dict[str, Any] = {}
+                    if isinstance(data.get("dwrs"), dict):
+                        clean_copy["dwrs"] = {**FORMULA_DEFAULTS["dwrs"], **data["dwrs"]}
+                    else:
+                        clean_copy["dwrs"] = copy.deepcopy(FORMULA_DEFAULTS["dwrs"])
+                    if isinstance(data.get("development"), dict):
+                        clean_copy["development"] = {**FORMULA_DEFAULTS["development"], **data["development"]}
+                    else:
+                        clean_copy["development"] = copy.deepcopy(FORMULA_DEFAULTS["development"])
+                    self.export_weighing_preset(save_copy_as.strip(), clean_copy, overwrite=True)
             else:
                 safe = _safe_profile_name(raw_name)
                 target = _weighing_preset_path(safe)
@@ -2745,16 +2752,34 @@ class AnalyzerState:
                 raise FileNotFoundError(f"Quick filter '{old_safe}' not found")
             if old_safe == new_safe:
                 return {"ok": True, "name": new_safe, "quick_filters": self.list_quick_filters()}
-            if dst.exists() and not overwrite:
+            is_case_only = old_safe.lower() == new_safe.lower()
+            if dst.exists() and not is_case_only and not overwrite:
                 return {"ok": False, "exists": True, "name": new_safe, "error": f"Quick filter '{new_safe}' already exists."}
             data = json.loads(src.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                data["name"] = new_safe
-                _write_json(dst, data)
+            if is_case_only:
+                tmp_path = src.parent / f".{old_safe}.{uuid.uuid4().hex[:8]}.rename_tmp"
+                src.replace(tmp_path)
+                dst_exact = QUICK_FILTERS_DIR / f"{new_safe}.json"
+                if isinstance(data, dict):
+                    data["name"] = new_safe
+                    _write_json(dst_exact, data)
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                else:
+                    tmp_path.replace(dst_exact)
             else:
-                src.replace(dst)
-            if dst.exists() and src.exists() and src != dst:
-                src.unlink()
+                if isinstance(data, dict):
+                    data["name"] = new_safe
+                    _write_json(dst, data)
+                else:
+                    src.replace(dst)
+                try:
+                    if dst.exists() and src.exists() and not os.path.samefile(src, dst):
+                        src.unlink()
+                except OSError:
+                    pass
             return {"ok": True, "name": new_safe, "quick_filters": self.list_quick_filters()}
 
     def delete_quick_filter(self, raw_name: str) -> dict[str, Any]:
@@ -3304,7 +3329,11 @@ class AnalyzerState:
             order = " + ".join(ranks)
             direction = "ASC"
         elif len(terms) > 1:
-            order = " + ".join(f"COALESCE({t[0]}, 0.0)" for t in terms.values())
+            sum_terms = []
+            for expr, _, db_col, _, _ in terms.values():
+                clean_expr = f"NULLIF({expr}, -1)" if db_col in ("value_num", "pa") else expr
+                sum_terms.append(f"COALESCE({clean_expr}, 0.0)")
+            order = " + ".join(sum_terms)
         else:
             expr, _, db_col, _, _ = next(iter(terms.values()))
             order = f"NULLIF({expr}, -1)" if db_col in ("value_num", "pa") else expr
@@ -3354,6 +3383,7 @@ class AnalyzerState:
         nulls_clause = " NULLS LAST" if order in (
             "length(skill_ids)", "rep_current", "rep_home", "rep_world", "rep_bucket", "club_reputation", "release_clause_num",
             "NULLIF(value_num, -1)", "NULLIF(pa, -1)",
+            "age", "dev_pct", "ga_dev_pct", "proj_ca", "avg_rating",
         ) else ""
         tie_break = ", row_id"
         if limit > 0:
@@ -3436,7 +3466,9 @@ class AnalyzerState:
         dwrs_cfg = self.config["dwrs"]
         inc_hg = bool(dwrs_cfg.get("include_hidden_hg", True))
         rmode = str(dwrs_cfg.get("rating_mode", "strict"))
-        if rmode in ("strict", "positional_blank"):
+        if rmode == "positional_blank":
+            return self.engine
+        if rmode == "strict" and not dwrs_cfg.get("custom_role_weights") and not dwrs_cfg.get("custom_role_familiarity"):
             return self.engine
         eng = self._strict_engines.get(inc_hg)
         if eng is None:
@@ -3471,7 +3503,7 @@ class AnalyzerState:
                 out[pos_label] = round(sc, 2)
         return out
 
-    def player_detail(self, uid: int, *, drawer: str = "") -> dict[str, Any] | None:
+    def player_detail(self, uid: int, *, drawer: str = "", use_export: bool = True) -> dict[str, Any] | None:
         with self._lock:
             if self.save_path is None:
                 return None
@@ -3498,7 +3530,7 @@ class AnalyzerState:
             strict_scores = self._strict_scores_for_vec(vec, pos_tup)
             min_pos_rating = int(self.config["dwrs"].get("min_position_rating", 15))
             privacy = _normalize_privacy_config(self.config.get("privacy"))
-            extra_map = self.active_export.rows_by_uid.get(uid, {}) if self.active_export else {}
+            extra_map = (self.active_export.rows_by_uid.get(uid, {}) if (use_export and self.active_export) else {})
             if drawer:
                 positions, gk, outfield = self.engine.position_info(pos_tup, min_pos_rating)
                 is_gk = gk and not outfield
@@ -3521,13 +3553,15 @@ class AnalyzerState:
                     "is_gk": is_gk, "positions": ", ".join(positions),
                     "extra": extra_map,
                 }
+                if isinstance(detail.get("pa"), (int, float)) and detail["pa"] < 0:
+                    detail["pa"] = None
                 return _apply_privacy_to_row(
                     detail,
                     club_uid=r["club_uid"],
                     loan_parent_uid=r["loan_parent_club_uid"],
                     managed_uid=self.managed_club_uid,
                     privacy=privacy,
-                    export_row=extra_map,
+                    export_row=(extra_map if use_export and extra_map else None),
                 )
             dev_inputs = struct.unpack("<14h", r["dev_inputs"])
             dev = compute_development_from_inputs(dev_inputs, self.config["development"], is_gk=is_gk_pos_tuple(pos_tup))
@@ -3540,7 +3574,7 @@ class AnalyzerState:
             )
             extra = (
                 self.active_export.rows_by_uid.get(r["uid"])
-                if self.active_export is not None
+                if (use_export and self.active_export is not None)
                 else None
             )
             values = dict(r)
@@ -4295,7 +4329,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.save and not args.auto_exit:
         print("Loading FM27 save into memory...")
     state = AnalyzerState(save_override=args.save)
-    state.start_session_stats()
     state.start_session_stats()
     state.start_export_watcher()
     state.start_startup_update_check()

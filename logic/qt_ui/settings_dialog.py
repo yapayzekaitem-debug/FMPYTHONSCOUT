@@ -3615,11 +3615,12 @@ class SettingsDialog(QDialog):
                     row.spin.interpretText()
                 except Exception:
                     pass
-            for sp in self.findChildren((QSpinBox, QDoubleSpinBox)):
-                try:
-                    sp.interpretText()
-                except Exception:
-                    pass
+            for cls in (QSpinBox, QDoubleSpinBox):
+                for sp in self.findChildren(cls):
+                    try:
+                        sp.interpretText()
+                    except Exception:
+                        pass
         finally:
             self._committing_inputs = False
 
@@ -3976,10 +3977,10 @@ class SettingsDialog(QDialog):
         self._update_status_pill()
 
     def _save_and_apply(self) -> None:
-        payload = self._collect_payload()
-        facepack_dir = payload.pop("facepack_dir", "")
-        save_parser_mode = str(payload.pop("save_parser_mode", "rust") or "rust")
         try:
+            payload = self._collect_payload()
+            facepack_dir = payload.pop("facepack_dir", "")
+            save_parser_mode = str(payload.pop("save_parser_mode", "rust") or "rust")
             self.state.save_setup_config({
                 "facepack_dir": facepack_dir,
                 "ui": payload["ui"],

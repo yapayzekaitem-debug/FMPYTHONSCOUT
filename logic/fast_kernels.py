@@ -28,6 +28,34 @@ def _cache_plan_fn(spec: tuple[Any, ...], fn: Any) -> Any:
     return fn
 
 
+def _interp20(shape: tuple[float, ...], p: float) -> float:
+    if p <= 0.0:
+        return shape[0]
+    if p >= 1.0:
+        return shape[19]
+    t = p * 19.0
+    lo = int(t)
+    if lo >= 19:
+        return shape[19]
+    return shape[lo] + (shape[lo + 1] - shape[lo]) * (t - lo)
+
+
+def _max_pos_at(pos_buf: Any, pos_off: int, pos_mask: int) -> int:
+    if pos_buf is None or not pos_mask:
+        return 0
+    best = 0
+    m = pos_mask
+    bit = 0
+    while m:
+        if m & 1:
+            v = pos_buf[pos_off + bit]
+            if v > best:
+                best = v
+        m >>= 1
+        bit += 1
+    return 20 if best > 20 else best
+
+
 def compile_plan_offset_eval(spec: tuple[Any, ...]) -> Any:
     """Compile a zero-branch unrolled LUT evaluator + exact sparse-zero fallback for one unique RolePlan."""
     cached = _PLAN_FN_CACHE.get(spec)
@@ -35,73 +63,116 @@ def compile_plan_offset_eval(spec: tuple[Any, ...]) -> Any:
         _PLAN_FN_CACHE.move_to_end(spec)
         return cached
 
-    vec_items, pac_acc, prof_item, sport_item, wf_item, denom, min_cov = spec
+    vec_items, synergies, prof_item, sport_item, wf_item, pos_fam_item, denom, min_cov = spec
     if denom <= 0.0:
-        def _zero_eval(_buf: Any, _off: int, _dense: int) -> float:
+        def _zero_eval(_buf: Any, _off: int, _dense: int, _pbuf: Any = None, _poff: int = 0) -> float:
             return -1.0
         return _cache_plan_fn(spec, _zero_eval)
 
+    needs_pos = pos_fam_item is not None or any(
+        t[0] == 2 for _w, _oc, terms in synergies for t in terms
+    )
     ns: dict[str, Any] = {
         "vec_items": vec_items,
-        "pac_acc": pac_acc,
+        "synergies": synergies,
         "prof_item": prof_item,
         "sport_item": sport_item,
         "wf_item": wf_item,
+        "pos_fam_item": pos_fam_item,
         "min_cov": min_cov,
         "scale": 100.0 / denom,
+        "_interp20": _interp20,
+        "_max_pos_at": _max_pos_at,
     }
     terms: list[str] = []
-    for k, (idx, _w, table) in enumerate(vec_items):
-        tname = f"t{k}"
-        ns[tname] = table
-        terms.append(f"{tname}[b[o+{idx}]]")
-    if pac_acc is not None:
-        w_syn, pac_idx, acc_idx, pac_s, acc_s = pac_acc
-        ns["psyn"] = pac_s
-        ns["asyn"] = acc_s
-        if w_syn >= 0.0:
-            ns["wsyn"] = w_syn
-            terms.append(f"wsyn*psyn[b[o+{pac_idx}]]*asyn[b[o+{acc_idx}]]")
-        else:
-            ns["wsyn"] = -w_syn
-            terms.append(f"wsyn*(1.0 - psyn[b[o+{pac_idx}]]*asyn[b[o+{acc_idx}]])")
-    if prof_item is not None:
-        p_idx, _wp, t_p = prof_item
-        ns["tp"] = t_p
-        terms.append(f"tp[b[o+{p_idx}]]")
-    if sport_item is not None:
-        s_idx, _ws, t_s = sport_item
-        ns["ts"] = t_s
-        terms.append(f"ts[b[o+{s_idx}]]")
-    if wf_item is not None:
-        lf_idx, rf_idx, _wwf, t_wf = wf_item
-        ns["twf"] = t_wf
-        terms.append(f"twf[b[o+{lf_idx}] if b[o+{lf_idx}]<b[o+{rf_idx}] else b[o+{rf_idx}]]")
+    if not needs_pos:
+        for k, (idx, _w, table) in enumerate(vec_items):
+            tname = f"t{k}"
+            ns[tname] = table
+            terms.append(f"{tname}[b[o+{idx}]]")
+        for si, (w_syn, out_curve, syn_terms) in enumerate(synergies):
+            prod_parts: list[str] = []
+            for ti, (kind, idx, _pm, s21) in enumerate(syn_terms):
+                sname = f"s{si}_{ti}"
+                ns[sname] = s21
+                if kind == 0:
+                    prod_parts.append(f"{sname}[b[o+{idx}]]")
+                else:
+                    prod_parts.append(f"{sname}[b[o+52] if b[o+52]<b[o+53] else b[o+53]]")
+            p_expr = "*".join(prod_parts) if prod_parts else "1.0"
+            if out_curve is not None:
+                oc_name = f"oc{si}"
+                ns[oc_name] = out_curve
+                p_expr = f"_interp20({oc_name}, {p_expr})"
+            wname = f"ws{si}"
+            if w_syn >= 0.0:
+                ns[wname] = w_syn
+                terms.append(f"{wname}*({p_expr})")
+            else:
+                ns[wname] = -w_syn
+                terms.append(f"{wname}*(1.0 - ({p_expr}))")
+        if prof_item is not None:
+            p_idx, _wp, t_p = prof_item
+            ns["tp"] = t_p
+            terms.append(f"tp[b[o+{p_idx}]]")
+        if sport_item is not None:
+            s_idx, _ws, t_s = sport_item
+            ns["ts"] = t_s
+            terms.append(f"ts[b[o+{s_idx}]]")
+        if wf_item is not None:
+            lf_idx, rf_idx, _wwf, t_wf = wf_item
+            ns["twf"] = t_wf
+            terms.append(f"twf[b[o+{lf_idx}] if b[o+{lf_idx}]<b[o+{rf_idx}] else b[o+{rf_idx}]]")
 
     fast_expr = " + ".join(terms) if terms else "0.0"
-    src = (
-        "def _eval(b, o, dense):\n"
+    fast_block = (
         "    if dense:\n"
         f"        val = ({fast_expr}) * scale\n"
         "        return 100.0 if val >= 100.0 else (0.0 if val <= 0.0 else val)\n"
-        "    absolute = 0.0\n"
+        if not needs_pos
+        else ""
+    )
+    src = (
+        "def _eval(b, o, dense, pbuf=None, poff=0):\n"
+        + fast_block
+        + "    absolute = 0.0\n"
         "    known = 0.0\n"
         "    for idx, weight, table in vec_items:\n"
         "        v = b[o + idx]\n"
         "        if v:\n"
         "            absolute += table[v]\n"
         "            known += weight\n"
-        "    if pac_acc is not None:\n"
-        "        w_syn, pac_idx, acc_idx, pac_s, acc_s = pac_acc\n"
-        "        vp = b[o + pac_idx]\n"
-        "        va = b[o + acc_idx]\n"
-        "        if vp and va:\n"
+        "    if pos_fam_item is not None and pbuf is not None:\n"
+        "        pmask, w_pf, t_pf = pos_fam_item\n"
+        "        fam = _max_pos_at(pbuf, poff, pmask)\n"
+        "        if fam:\n"
+        "            absolute += t_pf[fam]\n"
+        "            known += w_pf\n"
+        "    for w_syn, out_curve, syn_terms in synergies:\n"
+        "        prod = 1.0\n"
+        "        ok = True\n"
+        "        for kind, idx, pmask, s21 in syn_terms:\n"
+        "            if kind == 0:\n"
+        "                v = b[o + idx]\n"
+        "            elif kind == 1:\n"
+        "                lf = b[o + 52]\n"
+        "                rf = b[o + 53]\n"
+        "                v = (lf if lf < rf else rf) if (lf and rf) else 0\n"
+        "            else:\n"
+        "                v = _max_pos_at(pbuf, poff, pmask)\n"
+        "            if not v:\n"
+        "                ok = False\n"
+        "                break\n"
+        "            prod *= s21[v]\n"
+        "        if ok:\n"
+        "            if out_curve is not None:\n"
+        "                prod = _interp20(out_curve, prod)\n"
         "            if w_syn >= 0.0:\n"
-        "                absolute += w_syn * pac_s[vp] * acc_s[va]\n"
+        "                absolute += w_syn * prod\n"
         "                known += w_syn\n"
         "            else:\n"
         "                aw_syn = -w_syn\n"
-        "                absolute += aw_syn * (1.0 - pac_s[vp] * acc_s[va])\n"
+        "                absolute += aw_syn * (1.0 - prod)\n"
         "                known += aw_syn\n"
         "    if prof_item is not None:\n"
         "        p_idx, w_p, t_p = prof_item\n"
@@ -277,15 +348,17 @@ def run_noop(_: int) -> int:
 
 def run_role_slice(args: tuple[Any, ...]) -> int:
     """Evaluate one unique RolePlan across [start, end) directly into writable float64 output memoryview."""
-    attr_mv, dense_mv, out_mv, start, end, spec = args
+    attr_mv, pos_mv, dense_mv, out_mv, start, end, spec = args
     fn = compile_plan_offset_eval(spec)
     cnt = end - start
     local_out = array("d", [-1.0]) * cnt
     k = 0
     off = start * ATTR_STRIDE
+    poff = start * POS_STRIDE
     for i in range(start, end):
-        local_out[k] = fn(attr_mv, off, dense_mv[i])
+        local_out[k] = fn(attr_mv, off, dense_mv[i], pos_mv, poff)
         off += ATTR_STRIDE
+        poff += POS_STRIDE
         k += 1
     out_mv[start * 8 : end * 8] = local_out.tobytes()
     return cnt
@@ -293,15 +366,17 @@ def run_role_slice(args: tuple[Any, ...]) -> int:
 
 def run_role_slice_bytes(args: tuple[Any, ...]) -> tuple[int, bytes]:
     """ProcessPool fallback variant returning compact float64 bytes."""
-    attr_mv, dense_mv, start, end, spec = args
+    attr_mv, pos_mv, dense_mv, start, end, spec = args
     fn = compile_plan_offset_eval(spec)
     cnt = end - start
     local_out = array("d", [-1.0]) * cnt
     k = 0
     off = start * ATTR_STRIDE
+    poff = start * POS_STRIDE
     for i in range(start, end):
-        local_out[k] = fn(attr_mv, off, dense_mv[i])
+        local_out[k] = fn(attr_mv, off, dense_mv[i], pos_mv, poff)
         off += ATTR_STRIDE
+        poff += POS_STRIDE
         k += 1
     return start, local_out.tobytes()
 
@@ -408,7 +483,7 @@ def run_groups_slice(args: tuple[Any, ...]) -> int:
             def _score_plan(pidx: int) -> float:
                 v = pcache[pidx]
                 if v == -2.0:
-                    raw = plan_fns[pidx](attr_mv, ao, dflag)
+                    raw = plan_fns[pidx](attr_mv, ao, dflag, pos_mv, po)
                     v = round(raw, 2) if raw >= 0.0 else -1.0
                     pcache[pidx] = v
                 return v

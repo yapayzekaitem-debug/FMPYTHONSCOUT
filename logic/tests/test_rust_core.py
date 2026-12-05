@@ -250,6 +250,143 @@ class TestRustCoreIntegration(unittest.TestCase):
                 finally:
                     state.close()
 
+    def test_release_clause_extraction_extended_codes(self) -> None:
+        from types import SimpleNamespace
+        from save_importer import _extract_release_clause
+
+        def _mk(raw: int, val: int, lname: str = "UNKNOWN") -> SimpleNamespace:
+            return SimpleNamespace(
+                kind=SimpleNamespace(label=SimpleNamespace(name=lname), raw=raw),
+                value=val,
+            )
+
+        # Continental Competition Release (raw=31, Jakob Schöller case)
+        rc_num, rc_info = _extract_release_clause(SimpleNamespace(clauses=[_mk(31, 8_112_696)]))
+        self.assertEqual(rc_num, 8_112_696)
+        self.assertEqual(rc_info, "Continental Competition Release=8112696")
+
+        # Champions League Release (raw=27, Bassey / Colwill case)
+        rc_num, rc_info = _extract_release_clause(SimpleNamespace(clauses=[_mk(27, 54_501_496)]))
+        self.assertEqual(rc_num, 54_501_496)
+        self.assertEqual(rc_info, "Champions League Release=54501496")
+
+        # Active Relegation Release (raw=55) takes priority-0 minimum alongside raw=0 (Dolan / El Hilali case)
+        rc_num, rc_info = _extract_release_clause(
+            SimpleNamespace(clauses=[_mk(0, 111_078_192, "MINIMUM_FEE_RELEASE"), _mk(55, 27_866_306)])
+        )
+        self.assertEqual(rc_num, 27_866_306)
+        self.assertEqual(rc_info, "Active Relegation Release=27866306|Min Fee Release=111078192")
+
+        # Inactive Relegation Release (raw=1) stays tooltip-only (priority 2)
+        rc_num, rc_info = _extract_release_clause(
+            SimpleNamespace(clauses=[_mk(1, 1_288_547, "RELEGATION_RELEASE")])
+        )
+        self.assertIsNone(rc_num)
+        self.assertEqual(rc_info, "Relegation Release=1288547")
+
+    def test_familiarity_boost_and_custom_synergies_rust_parity(self) -> None:
+        import dwrs
+
+        self.assertTrue(rb.HAS_RUST_CORE)
+        defs = LOGIC_DIR / "data" / "definitions_fm27.json"
+        hg = LOGIC_DIR / "data" / "harvestgreen-comparison.json"
+        slab = PlayerSlab.from_sql_rows("fam_syn", _make_synthetic_rows(120, non_contiguous=False))
+        pe_rs = ParallelEvaluator(prefer_rust=True)
+        pe_py = ParallelEvaluator(prefer_rust=False)
+        self.assertEqual(pe_rs.backend_name, "rust")
+
+        steep = [round((k / 19.0) ** 2.1, 6) for k in range(20)]
+        flat_hi = [round((k / 19.0) ** 0.55, 6) for k in range(20)]
+        custom_syns = [
+            {"name": "Pressing Engine", "attrs": ["Pace", "Acceleration", "Stamina"], "pool": "outfield"},
+            {"name": "FamFootMix", "attrs": ["Position Familiarity", "Weak Foot", "Finishing"], "pool": "outfield"},
+            {"name": "FamAgility", "attrs": ["Position Familiarity", "Agility"], "pool": "both"},
+        ]
+
+        try:
+            for mode, scope in (
+                ("strict", "both"),
+                ("strict", "positions"),
+                ("strict", "roles"),
+                ("empirical", "both"),
+                ("empirical", "roles"),
+                ("empirical", "positions"),
+            ):
+                eng = dwrs.DwrsEngine(
+                    defs,
+                    hg,
+                    rating_mode=mode,
+                    pos_familiarity_boost=30.0,
+                    pos_familiarity_scope=scope,
+                    custom_weights={
+                        "ST": {"Position Familiarity": 0.0, "Pressing Engine": 45.0, "FamFootMix": 20.0},
+                        "CB": {"Position Familiarity": 55.0},
+                        "GK": {"FamAgility": 35.0},
+                    },
+                    custom_role_familiarity={"DLF": 75.0, "P": 0.0},
+                    custom_curves={
+                        "outfield": {
+                            "PacAccSynergy": steep,
+                            "Position Familiarity": flat_hi,
+                            "Pressing Engine": steep,
+                            "FamFootMix": flat_hi,
+                        },
+                        "gk": {"Position Familiarity": steep, "FamAgility": flat_hi},
+                    },
+                    custom_synergies=custom_syns,
+                )
+
+                # Verify custom synergies & extras appear in both weights and curves metadata
+                c_meta = eng.attribute_curves_metadata()
+                self.assertIn("PacAccSynergy", c_meta["outfield"]["attrs"])
+                self.assertIn("Position Familiarity", c_meta["outfield"]["attrs"])
+                self.assertIn("Pressing Engine", c_meta["outfield"]["attrs"])
+                self.assertIn("FamFootMix", c_meta["outfield"]["attrs"])
+                self.assertIn("FamAgility", c_meta["gk"]["attrs"])
+
+                # Verify scope & override precedence
+                if mode == "strict":
+                    # ST has explicit 0.0 override -> cancels global 30.0
+                    self.assertIsNone(eng.plans["P"].pos_fam_item)
+                    # DLF has explicit per-role override 75.0 -> wins over ST's 0.0
+                    self.assertIsNotNone(eng.plans["DLF"].pos_fam_item)
+                    self.assertAlmostEqual(eng.plans["DLF"].pos_fam_item[1], 75.0, places=6)
+
+                # Exact Rust <-> Python parity on role plans
+                pidx_map = {
+                    eng.role_to_plan_idx[r]: eng.plan_specs[eng.role_to_plan_idx[r]]
+                    for r in ("DLF", "P", "CD", "W", "GK")
+                    if r in eng.role_to_plan_idx
+                }
+                rs_roles = pe_rs.compute_slab_plan_scores(slab, pidx_map)
+                py_roles = pe_py.compute_slab_plan_scores(slab, pidx_map)
+                self.assertEqual(set(rs_roles), set(py_roles))
+                for pidx in pidx_map:
+                    for a, b in zip(rs_roles[pidx], py_roles[pidx]):
+                        self.assertAlmostEqual(a, b, places=12)
+
+                # Exact Rust <-> Python parity on groups
+                gset = {"position", "best_ip", "best_oop", "pure_ip", "pure_oop"}
+                rd, rp, rs = pe_rs.compute_slab_groups(slab, None, eng, {}, gset, 15)
+                pd, pp, ps = pe_py.compute_slab_groups(slab, None, eng, {}, gset, 15)
+                self.assertEqual(rd, pd)
+                self.assertEqual(rp, pp)
+                self.assertEqual(rs, ps)
+
+            # Verify PacAccSynergy custom curve actually changes evaluation score!
+            eng_lin = dwrs.DwrsEngine(defs, hg, rating_mode="strict")
+            eng_crv = dwrs.DwrsEngine(defs, hg, rating_mode="strict", custom_curves={"outfield": {"PacAccSynergy": steep}})
+            vec_mid = [12] * dwrs.ATTR_VEC_LEN
+            ptup = (1,) * 13 + (20,)
+            self.assertNotAlmostEqual(
+                eng_lin.evaluate_vec(vec_mid, "DLF", ptup),
+                eng_crv.evaluate_vec(vec_mid, "DLF", ptup),
+                places=3,
+            )
+        finally:
+            pe_rs.close()
+            pe_py.close()
+
 
 if __name__ == "__main__":
     unittest.main()

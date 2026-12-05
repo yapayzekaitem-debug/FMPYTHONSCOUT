@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import copy
 import datetime as dt
 import hashlib
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
@@ -31,24 +33,36 @@ sys.dont_write_bytecode = True
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 import analyze as core_analyze
-from dev import compute_development_from_inputs, is_gk_pos_tuple
+from dev import _EMPIRICAL_AGE_WEIGHTS, compute_development_from_inputs, is_gk_pos_tuple
 from dwrs import (
     ATTR_INDEX,
     ATTR_LIST,
     ATTR_VEC_LEN,
+    POS_INDEX,
     POSITION_TO_FMSAVE,
     DwrsEngine,
     decode_pos_mask,
     normalize_custom_curves,
+    normalize_custom_role_familiarity,
     normalize_custom_role_mods,
     normalize_custom_role_weights,
+    normalize_custom_synergies,
     normalize_custom_weights,
+    normalize_pos_familiarity_boost,
+    normalize_pos_familiarity_scope,
 )
 from exporter_io import ExportedFilter, load_export, merge_exports, parse_export_text, player_export_id
 from parallel_eval import CancelToken, ParallelEvaluator, PlayerSlab
 import rust_bridge
 from rust_bridge import HAS_RUST_CORE
 import save_importer as _save_importer
+from bug_stats import (
+    SessionStatsTracker,
+    collect_diagnostics as _collect_bug_diagnostics,
+    install_error_hooks as _install_error_hooks,
+    record_error as _record_bug_error,
+    submit_bug_report as _submit_bug_report,
+)
 from updater import UpdateManager
 
 
@@ -117,6 +131,10 @@ FORMULA_DEFAULTS = {
         "preferable_factor": 1.2,
         "include_hidden_hg": True,
         "min_position_rating": 15,
+        "pos_familiarity_boost": 0.0,
+        "pos_familiarity_scope": "both",
+        "custom_role_familiarity": {},
+        "custom_synergies": [],
         "custom_weights": {},
         "custom_curves": {},
         "custom_role_mods": {},
@@ -133,6 +151,8 @@ FORMULA_DEFAULTS = {
         "injury_proneness_penalty": 0.0,
         "gk_age_shift": 2.5,
         "annual_ca_scale": 15.0,
+        "age_factors": {str(a): float(w) for a, w in _EMPIRICAL_AGE_WEIGHTS if a <= 28},
+        "post_peak_age_factor": 0.01,
     },
 }
 UI_THEME_DEFAULTS = {
@@ -223,6 +243,7 @@ PRIVACY_DEFAULTS: dict[str, Any] = {
     "exclude_hidden_from_ratings": False,
     "attribute_masking_mode": "off",
     "mask_style": "range_tight",
+    "mask_band_span": 4,
     "mask_allow_own_club": True,
     "mask_hide_unscouted_ratings": False,
 }
@@ -242,7 +263,13 @@ def _normalize_privacy_config(raw: Any) -> dict[str, Any]:
     mode = str(raw.get("attribute_masking_mode") or "off").strip().lower()
     out["attribute_masking_mode"] = mode if mode in ("off", "export_only", "band_ranges") else "off"
     style = str(raw.get("mask_style") or "range_tight").strip().lower()
-    out["mask_style"] = style if style in ("range_tight", "range_wide", "hidden") else "range_tight"
+    valid_styles = ("range_tight", "range_4", "range_wide", "range_6", "range_custom", "hidden")
+    out["mask_style"] = style if style in valid_styles else "range_tight"
+    try:
+        span_raw = int(raw.get("mask_band_span", 4))
+    except (TypeError, ValueError):
+        span_raw = 4
+    out["mask_band_span"] = max(1, min(19, span_raw))
     raw_ha = raw.get("hide_hidden_attrs")
     if isinstance(raw_ha, (list, tuple, set)):
         valid = set(ALL_HIDDEN_ATTR_KEYS)
@@ -314,7 +341,21 @@ def _mask_attr_value(
         v = max(1, min(20, int(true_val)))
     except (TypeError, ValueError):
         return "—"
-    span = 5 if style == "range_wide" else 3
+    if style == "range_tight":
+        span = 3
+    elif style == "range_4":
+        span = 4
+    elif style == "range_wide":
+        span = 5
+    elif style == "range_6":
+        span = 6
+    elif style == "range_custom":
+        try:
+            span = max(1, min(19, int(privacy.get("mask_band_span", 4))))
+        except (TypeError, ValueError):
+            span = 4
+    else:
+        span = 3
     digest = hashlib.blake2b(f"{uid}:{attr_name}".encode("utf-8"), digest_size=2).digest()
     off = int.from_bytes(digest, "little") % (span + 1)
     lo = max(1, min(20 - span, v - off))
@@ -354,7 +395,18 @@ def _apply_privacy_to_row(
                 if aname in hidden_attr_names:
                     continue
                 attrs[aname] = _mask_attr_value(uid, aname, aval, privacy, export_row)
-        for short_k, full_n in (("pace", "Pace"), ("acc", "Acceleration"), ("sta", "Stamina"), ("jmp", "Jumping Reach"), ("det", "Determination"), ("work_rate", "Work Rate"), ("nat_fit", "Natural Fitness")):
+        for short_k, full_n in (
+            ("pace", "Pace"),
+            ("acc", "Acceleration"),
+            ("sta", "Stamina"),
+            ("jmp", "Jumping Reach"),
+            ("det", "Determination"),
+            ("work_rate", "Work Rate"),
+            ("nat_fit", "Natural Fitness"),
+            ("cons", "Consistency"),
+            ("imp_m", "Important Matches"),
+            ("pres", "Pressure"),
+        ):
             if short_k in row and row[short_k] is not None and short_k not in hidden_keys:
                 row[short_k] = _mask_attr_value(uid, full_n, row[short_k], privacy, export_row)
         if privacy.get("mask_hide_unscouted_ratings"):
@@ -382,8 +434,9 @@ _PARALLEL_GROUP_THRESHOLD = 128 if HAS_RUST_CORE else 2000
 _PARALLEL_ROLE_THRESHOLD = 256 if HAS_RUST_CORE else 2500
 VIEW_KEYS = (
     "visible", "widths", "col_widths", "fitMode", "width_mode", "freeze", "freeze_first",
-    "zoom", "currency", "sortKey", "sortKeys", "sort_bys", "sortDir", "sortDirs", "sort_dirs",
-    "col_filters", "adv_filters", "qf_fields", "query", "simplify_roles",
+    "zoom", "main_scroll_speed", "drawer_scroll_speed", "currency",
+    "sortKey", "sortKeys", "sort_bys", "sortDir", "sortDirs", "sort_dirs",
+    "col_filters", "adv_filters", "qf_fields", "query", "simplify_roles", "target_roles",
 )
 _SESSION_CHOICE_KEYS = frozenset({
     "save", "save_path", "save_name",
@@ -1204,11 +1257,11 @@ def _resolve_sort_term(
     if key.startswith("role:"):
         rid = key[5:]
         if rid in engine.role_weights:
-            return "COALESCE(role_score(row_id, attr_vec, ?), 0)", (rid,), None, rid, True
+            return "COALESCE(role_score(row_id, attr_vec, pos_tuple, ?), 0)", (rid,), None, rid, True
         return "(0 + 0)", (), None, None, False
     if key == "role":
         if target_role:
-            return "display_score(COALESCE(role_score(row_id, attr_vec, ?), 0))", (target_role,), None, target_role, True
+            return "display_score(COALESCE(role_score(row_id, attr_vec, pos_tuple, ?), 0))", (target_role,), None, target_role, True
         return "(0 + 0)", (), None, None, False
     if key.startswith("attr:"):
         idx = ATTR_INDEX.get(key[5:])
@@ -1371,6 +1424,14 @@ class AnalyzerState:
         self._meta_lock = threading.RLock()
         self._facepack = FacepackResolver()
         self._updater = UpdateManager()
+        self._session_stats = SessionStatsTracker(
+            install_id=str(self.config.get("stats_client_id") or "").strip(),
+        )
+        self._session_stats_started = False
+        self._session_stats = SessionStatsTracker(
+            install_id=str(self.config.get("stats_client_id") or "").strip(),
+        )
+        self._session_stats_started = False
         self._parser_compat: dict[str, Any] = {}
         self._run_startup_parser_compat_check(persist=True, allow_subproc=False, check_layouts=False)
         if save_override:
@@ -1447,6 +1508,80 @@ class AnalyzerState:
             daemon=True,
             name="fm27-parser-compat",
         ).start()
+
+    def start_session_stats(self) -> None:
+        """Install lightweight in-memory error capture and log the one-time app-open count."""
+        _install_error_hooks()
+        if self._session_stats_started:
+            return
+        self._session_stats_started = True
+        with self._lock:
+            inst_id = str(self.config.get("stats_client_id") or "").strip()
+            if not inst_id:
+                inst_id = uuid.uuid4().hex
+                self.config["stats_client_id"] = inst_id
+                try:
+                    disk = core_analyze.load_config(CONFIG_PATH)
+                    if not disk.get("stats_client_id"):
+                        disk["stats_client_id"] = inst_id
+                        _write_json(CONFIG_PATH, disk)
+                except Exception:
+                    pass
+            self._session_stats.install_id = inst_id
+        atexit.register(self.stop_session_stats)
+        self._session_stats.send_open_once()
+
+    def stop_session_stats(self) -> None:
+        """Log the one-time app-close session duration (idempotent, non-blocking fallback)."""
+        if self._session_stats_started:
+            self._session_stats.send_close_once()
+
+    def collect_bug_diagnostics(self, *, zoom_pct: int = 100, include_errors: bool = True) -> dict[str, Any]:
+        return _collect_bug_diagnostics(self, zoom_pct=zoom_pct, include_errors=include_errors)
+
+    def submit_bug_report(self, **kwargs: Any) -> dict[str, Any]:
+        return _submit_bug_report(**kwargs)
+
+    @staticmethod
+    def record_runtime_error(context: str, exc_or_text: Any) -> None:
+        _record_bug_error(context, exc_or_text)
+
+    def start_session_stats(self) -> None:
+        """Install lightweight in-memory error capture and log the one-time app-open count."""
+        _install_error_hooks()
+        if self._session_stats_started:
+            return
+        self._session_stats_started = True
+        with self._lock:
+            inst_id = str(self.config.get("stats_client_id") or "").strip()
+            if not inst_id:
+                inst_id = uuid.uuid4().hex
+                self.config["stats_client_id"] = inst_id
+                try:
+                    disk = core_analyze.load_config(CONFIG_PATH)
+                    if not disk.get("stats_client_id"):
+                        disk["stats_client_id"] = inst_id
+                        _write_json(CONFIG_PATH, disk)
+                except Exception:
+                    pass
+            self._session_stats.install_id = inst_id
+        atexit.register(self.stop_session_stats)
+        self._session_stats.send_open_once()
+
+    def stop_session_stats(self) -> None:
+        """Log the one-time app-close session duration (idempotent, non-blocking fallback)."""
+        if self._session_stats_started:
+            self._session_stats.send_close_once()
+
+    def collect_bug_diagnostics(self, *, zoom_pct: int = 100, include_errors: bool = True) -> dict[str, Any]:
+        return _collect_bug_diagnostics(self, zoom_pct=zoom_pct, include_errors=include_errors)
+
+    def submit_bug_report(self, **kwargs: Any) -> dict[str, Any]:
+        return _submit_bug_report(**kwargs)
+
+    @staticmethod
+    def record_runtime_error(context: str, exc_or_text: Any) -> None:
+        _record_bug_error(context, exc_or_text)
 
     def _run_startup_parser_compat_check_bg(self) -> None:
         try:
@@ -1707,6 +1842,8 @@ class AnalyzerState:
             self._exp_watcher = None
 
     def close(self) -> None:
+        self.stop_session_stats()
+        self.stop_session_stats()
         self._cancel_inflight_query()
         self.stop_watches()
         self._invalidate_db_sig()
@@ -1757,6 +1894,19 @@ class AnalyzerState:
                     config[section] = target
                 sec_src = dict(src[section])
                 if section == "dwrs":
+                    if "min_position_rating" in sec_src:
+                        try:
+                            sec_src["min_position_rating"] = max(1, min(20, int(sec_src["min_position_rating"])))
+                        except (TypeError, ValueError):
+                            sec_src["min_position_rating"] = 15
+                    if "pos_familiarity_boost" in sec_src:
+                        sec_src["pos_familiarity_boost"] = normalize_pos_familiarity_boost(sec_src["pos_familiarity_boost"])
+                    if "pos_familiarity_scope" in sec_src:
+                        sec_src["pos_familiarity_scope"] = normalize_pos_familiarity_scope(sec_src["pos_familiarity_scope"])
+                    if "custom_role_familiarity" in sec_src:
+                        sec_src["custom_role_familiarity"] = normalize_custom_role_familiarity(sec_src["custom_role_familiarity"])
+                    if "custom_synergies" in sec_src:
+                        sec_src["custom_synergies"] = normalize_custom_synergies(sec_src["custom_synergies"])
                     if "custom_weights" in sec_src:
                         sec_src["custom_weights"] = normalize_custom_weights(sec_src["custom_weights"])
                     if "custom_curves" in sec_src:
@@ -1810,6 +1960,10 @@ class AnalyzerState:
             custom_curves=dwrs_cfg.get("custom_curves"),
             custom_role_mods=dwrs_cfg.get("custom_role_mods"),
             custom_role_weights=dwrs_cfg.get("custom_role_weights"),
+            pos_familiarity_boost=float(dwrs_cfg.get("pos_familiarity_boost", 0.0)),
+            pos_familiarity_scope=str(dwrs_cfg.get("pos_familiarity_scope", "both")),
+            custom_role_familiarity=dwrs_cfg.get("custom_role_familiarity"),
+            custom_synergies=dwrs_cfg.get("custom_synergies"),
         )
 
     def load_save(self, path: Path, *, include_stats: bool = True, _cancel_inflight: bool = True) -> None:
@@ -2109,8 +2263,22 @@ class AnalyzerState:
                 if profile is not None and profile != self.active_profile:
                     raise ValueError("The active profile changed. Reload the analyzer page and try again.")
                 path = _profile_path(profile) if profile else CONFIG_PATH
-                disk = core_analyze.load_config(path)
                 if profile:
+                    try:
+                        raw_prof = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+                        disk = raw_prof if isinstance(raw_prof, dict) else {}
+                    except Exception:
+                        disk = {}
+                    # Keep profile JSON free of global-only machine/path keys so they never shadow config.json
+                    for gkey in (
+                        "initialized", "save_path", "exports_dir", "games_dir", "fm_game_dir",
+                        "facepack_dir", "bepinex_hotkey", "save_parser_mode",
+                        "save_parser_auto_switched", "save_parser_auto_reason",
+                        "default_profile", "drawer_wage_period",
+                        "stats_client_id",
+                        "stats_client_id",
+                    ):
+                        disk.pop(gkey, None)
                     # Older profiles may omit formula sections. Save their effective values.
                     for section in FORMULA_DEFAULTS:
                         if section in changes:
@@ -2120,6 +2288,7 @@ class AnalyzerState:
                     if isinstance(changes.get("privacy"), dict):
                         disk["privacy"] = updated.get("privacy", copy.deepcopy(PRIVACY_DEFAULTS))
                 else:
+                    disk = core_analyze.load_config(path)
                     self._merge_settings_dict(disk, changes)
                 _write_json(path, disk)
                 if profile and "save_parser_mode" in changes:
@@ -2205,6 +2374,9 @@ class AnalyzerState:
             for key in FORMULA_DEFAULTS:
                 clean[key] = {**self.config[key], **clean.get(key, {})}
             clean["privacy"] = _normalize_privacy_config(clean.get("privacy", self.config.get("privacy")))
+            clean["ui"] = copy.deepcopy(
+                clean.get("ui") if isinstance(clean.get("ui"), dict) else self.config.get("ui", UI_THEME_DEFAULTS)
+            )
             for key in ("currency", "eur_per_gbp"):
                 clean.setdefault(key, self.config[key])
             _write_json(target, clean)
@@ -2231,6 +2403,8 @@ class AnalyzerState:
         cleaned = _strip_session_choices(data)
         self._merge_settings_dict(updated, cleaned)
         engine = self.engine if self.config["dwrs"] == updated["dwrs"] else self._build_engine(updated["dwrs"])
+        if updated["dwrs"] != self.config["dwrs"]:
+            self._clear_role_cache()
         self.config, self.engine = updated, engine
         self.active_view = _view_fields(cleaned)
         self.active_profile = name
@@ -2423,6 +2597,10 @@ class AnalyzerState:
             dev_out = copy.deepcopy(self.config["development"])
             if isinstance(src.get("dwrs"), dict):
                 dwrs_out.update(src["dwrs"])
+                dwrs_out["pos_familiarity_boost"] = normalize_pos_familiarity_boost(dwrs_out.get("pos_familiarity_boost", 0.0))
+                dwrs_out["pos_familiarity_scope"] = normalize_pos_familiarity_scope(dwrs_out.get("pos_familiarity_scope", "both"))
+                dwrs_out["custom_role_familiarity"] = normalize_custom_role_familiarity(dwrs_out.get("custom_role_familiarity"))
+                dwrs_out["custom_synergies"] = normalize_custom_synergies(dwrs_out.get("custom_synergies"))
                 dwrs_out["custom_weights"] = normalize_custom_weights(dwrs_out.get("custom_weights"))
                 dwrs_out["custom_curves"] = normalize_custom_curves(dwrs_out.get("custom_curves"))
                 dwrs_out["custom_role_mods"] = normalize_custom_role_mods(dwrs_out.get("custom_role_mods"))
@@ -2475,6 +2653,10 @@ class AnalyzerState:
                 update_payload["profile"] = profile
             if isinstance(data.get("dwrs"), dict):
                 dwrs_clean = {**FORMULA_DEFAULTS["dwrs"], **data["dwrs"]}
+                dwrs_clean["pos_familiarity_boost"] = normalize_pos_familiarity_boost(dwrs_clean.get("pos_familiarity_boost", 0.0))
+                dwrs_clean["pos_familiarity_scope"] = normalize_pos_familiarity_scope(dwrs_clean.get("pos_familiarity_scope", "both"))
+                dwrs_clean["custom_role_familiarity"] = normalize_custom_role_familiarity(dwrs_clean.get("custom_role_familiarity"))
+                dwrs_clean["custom_synergies"] = normalize_custom_synergies(dwrs_clean.get("custom_synergies"))
                 dwrs_clean["custom_weights"] = normalize_custom_weights(dwrs_clean.get("custom_weights"))
                 dwrs_clean["custom_curves"] = normalize_custom_curves(dwrs_clean.get("custom_curves"))
                 dwrs_clean["custom_role_mods"] = normalize_custom_role_mods(dwrs_clean.get("custom_role_mods"))
@@ -2753,7 +2935,7 @@ class AnalyzerState:
         hidden_keys = _privacy_hidden_keys(privacy)
         masking_active = privacy["attribute_masking_mode"] != "off"
         mask_blocks_external = masking_active and (scope != "my_club" or not privacy.get("mask_allow_own_club", True))
-        _masked_attr_cols = {"pace", "acc", "sta", "jmp", "det", "work_rate", "nat_fit"}
+        _masked_attr_cols = {"pace", "acc", "sta", "jmp", "det", "work_rate", "nat_fit", "cons", "imp_m", "pres"}
         _masked_rating_cols = {"best_ip", "best_ip_score", "best_oop", "best_oop_score", "pure_ip", "pure_ip_score", "pure_oop", "pure_oop_score", "role", "target_score"}
 
         def _is_blocked_col(ck: str) -> bool:
@@ -2832,28 +3014,70 @@ class AnalyzerState:
                 where_parts.append(f"{_TEXT_DB_COL[tkey]} LIKE ?")
                 bind.append(f"%{needle}%")
             elif tkey == "on_loan":
-                if needle == "yes":
+                if "loan".startswith(needle) or needle in ("yes", "ye", "y", "1", "true", "on"):
                     where_parts.append("on_loan = 1")
-                elif needle == "no":
+                elif "no".startswith(needle) or needle in ("0", "false", "off", "none", "-", "—"):
                     where_parts.append("on_loan = 0")
+                else:
+                    where_parts.append("0")
             elif tkey == "positions":
                 filter_groups.add("position")
                 derived_parts.append("instr(lower(positions), ?) > 0")
                 derived_bind.append(needle)
 
-        position_filters = []
+        default_min_pos = max(1, min(20, int(self.config["dwrs"].get("min_position_rating", 15))))
+
+        def _parse_pos_specs(tokens: list[str]) -> list[tuple[int, int]]:
+            specs: list[tuple[int, int]] = []
+            seen_pos: dict[int, int] = {}
+            for raw_tok in tokens:
+                tok = str(raw_tok or "").strip()
+                if not tok:
+                    continue
+                min_v = default_min_pos
+                label_part = tok
+                if ":" in tok:
+                    left, right = tok.rsplit(":", 1)
+                    try:
+                        parsed_min = int(right.strip())
+                        if 1 <= parsed_min <= 20:
+                            label_part = left.strip()
+                            min_v = parsed_min
+                    except ValueError:
+                        pass
+                idx = POS_INDEX.get(label_part)
+                if idx is not None:
+                    seen_pos[idx] = min(seen_pos[idx], min_v) if idx in seen_pos else min_v
+                else:
+                    for lbl, _ in POSITION_TO_FMSAVE:
+                        if core_analyze.matches_pos_filter([lbl], label_part):
+                            lidx = POS_INDEX[lbl]
+                            seen_pos[lidx] = min(seen_pos[lidx], min_v) if lidx in seen_pos else min_v
+            for idx, mv in seen_pos.items():
+                specs.append((idx, mv))
+            return specs
+
+        conn.create_function(
+            "pos_at",
+            2,
+            lambda blob, idx: blob[idx] if blob is not None and idx < len(blob) else 0,
+            deterministic=True,
+        )
+
+        position_spec_groups: list[list[tuple[int, int]]] = []
         if pos_q:
-            position_filters.append([label for label, _ in POSITION_TO_FMSAVE
-                                     if core_analyze.matches_pos_filter([label], pos_q)])
+            position_spec_groups.append(_parse_pos_specs([t for t in pos_q.split(",") if t.strip()]))
         position_spec = raw_filters.get("positions")
         selected = position_spec.get("codes") if isinstance(position_spec, dict) else None
         if isinstance(selected, list) and selected:
-            position_filters.append([label for label, _ in POSITION_TO_FMSAVE if label in selected])
-        for labels in position_filters:
-            checks = ["instr(', ' || positions || ', ', ?) > 0"] * len(labels)
-            filter_groups.add("position")
-            derived_parts.append("(" + " OR ".join(checks) + ")" if checks else "0")
-            derived_bind.extend(f", {label}, " for label in labels)
+            position_spec_groups.append(_parse_pos_specs([str(x) for x in selected]))
+        for specs_grp in position_spec_groups:
+            if specs_grp:
+                checks = [f"pos_at(pos_tuple, {idx}) >= ?" for idx, _mv in specs_grp]
+                where_parts.append("(" + " OR ".join(checks) + ")")
+                bind.extend(mv for _idx, mv in specs_grp)
+            else:
+                where_parts.append("0")
 
         use_strict_role_cols = bool(params.get("role_col_strict", True))
         role_engine, role_cache_key = self._role_column_engine(use_strict_role_cols)
@@ -2886,8 +3110,9 @@ class AnalyzerState:
                     slab, missing_plans, cancel=cancel_token
                 )
             else:
-                from fast_kernels import compile_plan_offset_eval
+                from fast_kernels import POS_STRIDE, compile_plan_offset_eval
                 attr_b = slab.attr_buf
+                pos_b = slab.pos_buf
                 dense_b = slab.dense_attr
                 n = slab.count
                 for pidx, spec in missing_plans.items():
@@ -2895,9 +3120,11 @@ class AnalyzerState:
                     arr = array("d", [-1.0]) * (slab.max_row_id + 1)
                     rids_arr = slab.row_ids
                     off = 0
+                    poff = 0
                     for i in range(n):
-                        arr[rids_arr[i]] = fn(attr_b, off, dense_b[i])
+                        arr[rids_arr[i]] = fn(attr_b, off, dense_b[i], pos_b, poff)
                         off += ATTR_VEC_LEN
+                        poff += POS_STRIDE
                     computed_map[pidx] = arr
             for pidx, arr in computed_map.items():
                 ck = (role_cache_key, pidx)
@@ -2911,21 +3138,21 @@ class AnalyzerState:
                 if arr is not None:
                     active_role_cache[r] = arr
 
-        def score(row_id: int, vec: bytes, role: str) -> float | None:
+        def score(row_id: int, vec: bytes, pos_tup: bytes, role: str) -> float | None:
             arr = active_role_cache.get(role)
             if arr is not None and 0 <= row_id < len(arr):
                 v = arr[row_id]
                 return round(v, 2) if v >= 0.0 else None
-            value = role_engine.evaluate_vec(vec, role)
+            value = role_engine.evaluate_vec(vec, role, pos_tup)
             return round(value, 2) if value is not None else None
 
-        def filter_score(row_id: int, vec: bytes, role: str, is_gk: int, positions: str) -> float | None:
+        def filter_score(row_id: int, vec: bytes, pos_tup: bytes, role: str, is_gk: int, positions: str) -> float | None:
             arr = active_role_cache.get(role)
             if arr is not None and 0 <= row_id < len(arr):
                 v = arr[row_id]
                 value = v if v >= 0.0 else None
             else:
-                value = role_engine.evaluate_vec(vec, role)
+                value = role_engine.evaluate_vec(vec, role, pos_tup)
             if value is None:
                 return None
             # The full-role export rounds every role. Summary queries also allow raw
@@ -2933,8 +3160,8 @@ class AnalyzerState:
             in_pool = (is_gk or "GK" in positions) if role in role_engine.gk_roles else not is_gk
             return round(value, 2) if full_roles or in_pool else value
 
-        conn.create_function("role_score", 3, score, deterministic=True)
-        conn.create_function("filter_score", 5, filter_score, deterministic=True)
+        conn.create_function("role_score", 4, score, deterministic=True)
+        conn.create_function("filter_score", 6, filter_score, deterministic=True)
         conn.create_function("display_score", 1, lambda v: round(v or 0.0, 1), deterministic=True)
         conn.create_function("attribute", 2, lambda vec, idx: vec[idx], deterministic=True)
 
@@ -2943,13 +3170,15 @@ class AnalyzerState:
             col = _DB_NUM_COL.get(nkey)
             col_bind = ()
             group = _COLUMN_GROUP.get(col)
+            if col in ("value_num", "pa"):
+                col = f"NULLIF({col}, -1)"
             if nkey.startswith("attr:"):
                 idx = ATTR_INDEX.get(nkey[5:])
                 if idx is not None:
                     col = f"attribute(attr_vec, {idx})"
             elif nkey.startswith("role:") or (nkey == "target_score" and target_role):
                 group = "position"
-                col = "filter_score(row_id, attr_vec, ?, is_gk, positions)"
+                col = "filter_score(row_id, attr_vec, pos_tuple, ?, is_gk, positions)"
                 col_bind = (target_role if nkey == "target_score" else nkey[5:],)
             if col is None:
                 continue
@@ -3077,7 +3306,8 @@ class AnalyzerState:
         elif len(terms) > 1:
             order = " + ".join(f"COALESCE({t[0]}, 0.0)" for t in terms.values())
         else:
-            order = next(iter(terms.values()))[0]
+            expr, _, db_col, _, _ = next(iter(terms.values()))
+            order = f"NULLIF({expr}, -1)" if db_col in ("value_num", "pa") else expr
         order_bind = tuple(b for _, binds, *_ in terms.values() for b in binds)
         sort_db_cols = {col for _, _, col, _, _ in terms.values() if col}
         sort_role_ids = [rid for _, _, _, rid, _ in terms.values() if rid]
@@ -3122,7 +3352,8 @@ class AnalyzerState:
         where = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
         # Include row_id so equal sort keys stay partitioned consistently across pages.
         nulls_clause = " NULLS LAST" if order in (
-            "length(skill_ids)", "rep_current", "rep_home", "rep_world", "rep_bucket", "club_reputation", "release_clause_num"
+            "length(skill_ids)", "rep_current", "rep_home", "rep_world", "rep_bucket", "club_reputation", "release_clause_num",
+            "NULLIF(value_num, -1)", "NULLIF(pa, -1)",
         ) else ""
         tie_break = ", row_id"
         if limit > 0:
@@ -3147,11 +3378,19 @@ class AnalyzerState:
                     r = dict(r)
                     r.update(values)
             if evaluated is not None:
-                scores = evaluated["all_scores"]
+                if role_engine is engine:
+                    scores = evaluated["all_scores"]
+                else:
+                    scores = role_engine.evaluate_player_vec(
+                        r["attr_vec"],
+                        r["pos_tuple"],
+                        int(self.config["dwrs"].get("min_position_rating", 15)),
+                        include_all_roles=True,
+                    )["all_scores"]
             else:
                 scores = {}
                 for role in req_roles:
-                    value = score(r["row_id"], r["attr_vec"], role)
+                    value = score(r["row_id"], r["attr_vec"], r["pos_tuple"], role)
                     if value is not None:
                         scores[role] = value
             extra = export_rows.get(r["uid"]) if export_rows is not None else None
@@ -3194,11 +3433,9 @@ class AnalyzerState:
         }
 
     def _strict_engine(self) -> DwrsEngine:
-        inc_hg = bool(self.config["dwrs"].get("include_hidden_hg", True))
-        custom = self.config["dwrs"].get("custom_weights") or {}
-        curves = self.config["dwrs"].get("custom_curves") or {}
-        rmods = self.config["dwrs"].get("custom_role_mods") or {}
-        rmode = str(self.config["dwrs"].get("rating_mode", "strict"))
+        dwrs_cfg = self.config["dwrs"]
+        inc_hg = bool(dwrs_cfg.get("include_hidden_hg", True))
+        rmode = str(dwrs_cfg.get("rating_mode", "strict"))
         if rmode in ("strict", "positional_blank"):
             return self.engine
         eng = self._strict_engines.get(inc_hg)
@@ -3208,20 +3445,28 @@ class AnalyzerState:
                 LOGIC_DIR / "data" / "harvestgreen-comparison.json",
                 rating_mode="strict",
                 include_hidden_hg=inc_hg,
-                custom_weights=custom,
-                custom_curves=curves,
-                custom_role_mods=rmods,
+                custom_weights=dwrs_cfg.get("custom_weights") or {},
+                custom_curves=dwrs_cfg.get("custom_curves") or {},
+                custom_role_mods={},
+                pos_familiarity_boost=float(dwrs_cfg.get("pos_familiarity_boost", 0.0)),
+                pos_familiarity_scope=str(dwrs_cfg.get("pos_familiarity_scope", "both")),
+                custom_role_familiarity={},
+                custom_synergies=dwrs_cfg.get("custom_synergies") or [],
             )
             self._strict_engines[inc_hg] = eng
         return eng
 
-    def _strict_scores_for_vec(self, vec: tuple[int, ...]) -> dict[str, float]:
+    def _strict_scores_for_vec(
+        self,
+        vec: tuple[int, ...],
+        pos_tup: tuple[int, ...] | bytes | None = None,
+    ) -> dict[str, float]:
         if str(self.config["dwrs"].get("rating_mode", "strict")) == "role_blank":
             return {}
         eng = self._strict_engine()
         out: dict[str, float] = {}
         for role_id, pos_label in _STRICT_CANONICAL_ROLES:
-            sc = eng.evaluate_vec(vec, role_id)
+            sc = eng.evaluate_vec(vec, role_id, pos_tup)
             if sc is not None:
                 out[pos_label] = round(sc, 2)
         return out
@@ -3249,17 +3494,19 @@ class AnalyzerState:
                 return None
             vec = tuple(r["attr_vec"])
             pos_tup = tuple(r["pos_tuple"])
-            strict_scores = self._strict_scores_for_vec(vec)
+            pos_ratings = {lbl: int(pos_tup[i]) for i, (lbl, _) in enumerate(POSITION_TO_FMSAVE) if i < len(pos_tup)}
+            strict_scores = self._strict_scores_for_vec(vec, pos_tup)
             min_pos_rating = int(self.config["dwrs"].get("min_position_rating", 15))
             privacy = _normalize_privacy_config(self.config.get("privacy"))
             extra_map = self.active_export.rows_by_uid.get(uid, {}) if self.active_export else {}
             if drawer:
                 positions, gk, outfield = self.engine.position_info(pos_tup, min_pos_rating)
                 is_gk = gk and not outfield
-                roles = self.engine.valid_roles if drawer == "raw" else (self.engine.gk_roles if is_gk else self.engine.outfield_roles)
+                role_eng, _ = self._role_column_engine(use_strict_roles=False)
+                roles = role_eng.valid_roles if drawer == "raw" else (role_eng.gk_roles if is_gk else role_eng.outfield_roles)
                 scores = {}
                 for role in roles:
-                    score = self.engine.evaluate_vec(vec, role)
+                    score = role_eng.evaluate_vec(vec, role, pos_tup)
                     if score is not None:
                         scores[role] = round(score, 2)
                 detail = {
@@ -3270,6 +3517,7 @@ class AnalyzerState:
                     "nation_keys": [k for k in (r["nation_keys"] or "").split(",") if k],
                     "attrs": dict(zip(ATTR_NAMES_ORDERED, vec)), "all_scores": scores,
                     "strict_scores": strict_scores,
+                    "pos_ratings": pos_ratings,
                     "is_gk": is_gk, "positions": ", ".join(positions),
                     "extra": extra_map,
                 }
@@ -3301,6 +3549,7 @@ class AnalyzerState:
             result = _result_row(values, eval_res["all_scores"], (), None, extra, True)
             del result["role_scores"]
             result["strict_scores"] = strict_scores
+            result["pos_ratings"] = pos_ratings
             if not privacy.get("hide_dev_pct"):
                 result["dev_detail"] = {
                     "attitude_score": dev.attitude_score,
@@ -4046,6 +4295,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.save and not args.auto_exit:
         print("Loading FM27 save into memory...")
     state = AnalyzerState(save_override=args.save)
+    state.start_session_stats()
+    state.start_session_stats()
     state.start_export_watcher()
     state.start_startup_update_check()
 

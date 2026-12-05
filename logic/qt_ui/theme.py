@@ -146,7 +146,7 @@ def resolve_palette(ui_cfg: dict[str, Any] | None) -> dict[str, Any]:
     pal = dict(THEMES[tkey])
     pal["key"] = tkey
     accent = str(cfg.get("accent") or "").strip()
-    if len(accent) == 7 and accent.startswith("#"):
+    if len(accent) == 7 and accent.startswith("#") and all(ch in "0123456789abcdefABCDEF" for ch in accent[1:]):
         pal["accent"] = accent
     dens = str(cfg.get("density") or "comfortable").strip().lower()
     if dens not in DENSITY_METRICS:
@@ -167,6 +167,12 @@ def build_qss(pal: dict[str, Any], zoom_pct: int = 100) -> str:
     btn_primary_hover = pal["accent"] if is_light else "#275ea6"
     danger_border = "#dc2626" if is_light else "#5b2323"
     danger_fg = "#b91c1c" if is_light else "#ff938e"
+    list_hover_bg = "#e2e8f0" if is_light else "#1b2330"
+    list_sel_hover_bg = "#bfdbfe" if is_light else "#1c3454"
+    input_hover_bg = "#f1f5f9" if is_light else "#121923"
+    input_hover_border = "#94a3b8" if is_light else "#475569"
+    row_hover_bg = "rgba(15, 23, 42, 0.06)" if is_light else "rgba(148, 163, 184, 0.12)"
+    row_hover_border = "rgba(15, 23, 42, 0.16)" if is_light else "rgba(148, 163, 184, 0.26)"
 
     return f"""
 QWidget {{
@@ -307,8 +313,68 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
     min-height: {ctrl_h - 6}px;
     selection-background-color: {pal['accent']};
 }}
+QLineEdit:hover:!disabled, QComboBox:hover:!disabled, QSpinBox:hover:!disabled, QDoubleSpinBox:hover:!disabled {{
+    background-color: {input_hover_bg};
+    border-color: {input_hover_border};
+}}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
     border-color: {pal['accent']};
+}}
+QListWidget {{
+    background-color: {pal['panel']};
+    color: {pal['text']};
+    border: 1px solid {pal['line']};
+    border-radius: 6px;
+    padding: 2px;
+    outline: 0;
+}}
+QListWidget::item {{
+    padding: 4px 8px;
+    border-radius: 4px;
+}}
+QListWidget::item:hover {{
+    background-color: {list_hover_bg};
+    color: {pal['text_strong']};
+}}
+QListWidget::item:selected {{
+    background-color: {pal['active_row']};
+    color: {pal['text_strong']};
+}}
+QListWidget::item:selected:hover {{
+    background-color: {list_sel_hover_bg};
+    color: {pal['text_strong']};
+}}
+QListWidget::indicator {{
+    width: 15px;
+    height: 15px;
+    border-radius: 3px;
+    border: 1px solid {pal['line']};
+    background-color: {pal['input_bg']};
+}}
+QListWidget::indicator:checked {{
+    background-color: {pal['accent']};
+    border-color: {pal['accent']};
+}}
+QFrame#SettingRow {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+}}
+QFrame#SettingRow:hover {{
+    background-color: {row_hover_bg};
+    border-color: {row_hover_border};
+}}
+QFrame#CurveCell {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+}}
+QFrame#CurveCell:hover {{
+    background-color: {row_hover_bg};
+    border-color: {row_hover_border};
+}}
+QFrame#CurveCell QDoubleSpinBox {{
+    padding: 4px 2px;
 }}
 QComboBox {{
     combobox-popup: 0;
@@ -449,6 +515,10 @@ QSlider::handle:horizontal {{
     background: {pal['text_strong']};
     border: 2px solid {pal['accent']};
 }}
+QSlider::handle:horizontal:hover {{
+    background: {pal['accent']};
+    border: 2px solid {pal['text_strong']};
+}}
 QMenu {{
     background-color: {pal['panel']};
     color: {pal['text']};
@@ -495,6 +565,41 @@ def stat_color(val: Any, pal: dict[str, Any], invert: bool = False) -> QColor:
     if v >= 6:
         return QColor("#1f2937" if is_light else "#e2e8f0")
     return QColor("#64748b" if is_light else "#7f8896")
+
+
+def parse_masked_stat_range(val: Any) -> tuple[int, int] | None:
+    """Parse a masked or exported 1-20 attribute string like '12-15', '15–19', or '16' into (lo, hi)."""
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s or s in ("—", "-", "--", "–", "N/A"):
+        return None
+    norm = s.replace("–", "-").replace("—", "-")
+    if "-" in norm:
+        parts = [p.strip() for p in norm.split("-", 1)]
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            lo, hi = int(parts[0]), int(parts[1])
+            if 1 <= lo <= 20 and 1 <= hi <= 20:
+                return (min(lo, hi), max(lo, hi))
+        return None
+    if norm.isdigit():
+        v = int(norm)
+        if 1 <= v <= 20:
+            return (v, v)
+    return None
+
+
+def masked_stat_color(val: Any, pal: dict[str, Any], invert: bool = False) -> tuple[QColor, bool, bool]:
+    """Return (QColor, is_stat20, has_numeric_band) for a masked attribute string using FM-style band coloring."""
+    parsed = parse_masked_stat_range(val)
+    if parsed is None:
+        return QColor(pal.get("muted", "#96a4b8")), False, False
+    lo, hi = parsed
+    if lo == hi and lo == 20 and not invert:
+        is_light = pal.get("key") == "daylight"
+        return QColor("#15803d" if is_light else "#2ed44d"), True, True
+    mid = (lo + hi) / 2.0
+    return stat_color(mid, pal, invert=invert), False, True
 
 
 def ability_color(val: Any, pal: dict[str, Any]) -> QColor:

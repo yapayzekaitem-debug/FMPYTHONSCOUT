@@ -99,7 +99,7 @@ pub(crate) fn with_worker_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 #[no_mangle]
 pub extern "C" fn fm_core_version() -> u32 {
-    103
+    104
 }
 
 #[no_mangle]
@@ -176,13 +176,44 @@ struct AttrLut {
     lut: [f64; 32],
 }
 
-#[derive(Clone)]
-struct PacAccSyn {
-    w_syn: f64,
-    pac_idx: u8,
-    acc_idx: u8,
-    pac_lut: [f64; 32],
-    acc_lut: [f64; 32],
+#[inline(always)]
+fn eval_curve_interp20(shape: &[f64; 20], p: f64) -> f64 {
+    if p <= 0.0 {
+        return shape[0];
+    }
+    if p >= 1.0 {
+        return shape[19];
+    }
+    let t = p * 19.0;
+    let lo = t as usize;
+    if lo >= 19 {
+        return shape[19];
+    }
+    let frac = t - (lo as f64);
+    shape[lo] + (shape[lo + 1] - shape[lo]) * frac
+}
+
+#[inline(always)]
+fn max_pos_for_mask(pos_row: Option<&[u8]>, pos_mask: u16) -> u8 {
+    let Some(pr) = pos_row else {
+        return 0;
+    };
+    if pos_mask == 0 || pr.len() < POS_STRIDE {
+        return 0;
+    }
+    let mut best: u8 = 0;
+    let mut m = pos_mask;
+    while m != 0 {
+        let bit = m.trailing_zeros() as usize;
+        if bit < POS_STRIDE {
+            let v = pr[bit];
+            if v > best {
+                best = v;
+            }
+        }
+        m &= m - 1;
+    }
+    best.min(20)
 }
 
 #[derive(Clone)]
@@ -201,15 +232,39 @@ struct WeakFootLut {
 }
 
 #[derive(Clone)]
+struct PosFamLut {
+    pos_mask: u16,
+    weight: f64,
+    lut: [f64; 32],
+}
+
+#[derive(Clone)]
+struct SynergyTerm {
+    kind: u8, // 0 = attr_vec[idx], 1 = Weak Foot (min(52,53)), 2 = Pos Familiarity (pos_mask)
+    idx: u8,
+    pos_mask: u16,
+    shape: [f64; 32],
+}
+
+#[derive(Clone)]
+struct SynergyItem {
+    w_syn: f64,
+    out_curve: Option<[f64; 20]>,
+    terms: Vec<SynergyTerm>,
+}
+
+#[derive(Clone)]
 struct CompiledPlan {
     denom: f64,
     scale: f64,
     min_cov: f64,
+    needs_pos: bool,
     items: Vec<AttrLut>,
-    pac_acc: Option<PacAccSyn>,
     prof: Option<SingleOptLut>,
     sport: Option<SingleOptLut>,
     wf: Option<WeakFootLut>,
+    pos_fam: Option<PosFamLut>,
+    synergies: Vec<SynergyItem>,
 }
 
 impl CompiledPlan {
@@ -231,26 +286,6 @@ impl CompiledPlan {
                 lut,
             });
         }
-        let has_pa = cur.read_u8()? != 0;
-        let pac_acc = if has_pa {
-            let w_syn = cur.read_f64()?;
-            let pac_idx = cur.read_u8()?;
-            let acc_idx = cur.read_u8()?;
-            if pac_idx as usize >= ATTR_STRIDE || acc_idx as usize >= ATTR_STRIDE {
-                return None;
-            }
-            let pac_lut = cur.read_lut32()?;
-            let acc_lut = cur.read_lut32()?;
-            Some(PacAccSyn {
-                w_syn,
-                pac_idx,
-                acc_idx,
-                pac_lut,
-                acc_lut,
-            })
-        } else {
-            None
-        };
         let has_prof = cur.read_u8()? != 0;
         let prof = if has_prof {
             let idx = cur.read_u8()?;
@@ -295,16 +330,72 @@ impl CompiledPlan {
         } else {
             None
         };
+        let has_pf = cur.read_u8()? != 0;
+        let pos_fam = if has_pf {
+            let pos_mask = cur.read_u16()?;
+            let weight = cur.read_f64()?;
+            let lut = cur.read_lut32()?;
+            Some(PosFamLut {
+                pos_mask,
+                weight,
+                lut,
+            })
+        } else {
+            None
+        };
+        let n_syns = cur.read_u16()? as usize;
+        let mut synergies = Vec::with_capacity(n_syns);
+        let mut needs_pos = pos_fam.is_some();
+        for _ in 0..n_syns {
+            let w_syn = cur.read_f64()?;
+            let has_oc = cur.read_u8()? != 0;
+            let n_terms = cur.read_u8()? as usize;
+            let out_curve = if has_oc {
+                let mut arr = [0.0f64; 20];
+                for slot in arr.iter_mut() {
+                    *slot = cur.read_f64()?;
+                }
+                Some(arr)
+            } else {
+                None
+            };
+            let mut terms = Vec::with_capacity(n_terms);
+            for _ in 0..n_terms {
+                let kind = cur.read_u8()?;
+                let idx = cur.read_u8()?;
+                let pos_mask = cur.read_u16()?;
+                if kind == 0 && (idx as usize >= ATTR_STRIDE) {
+                    return None;
+                }
+                if kind == 2 {
+                    needs_pos = true;
+                }
+                let shape = cur.read_lut32()?;
+                terms.push(SynergyTerm {
+                    kind,
+                    idx,
+                    pos_mask,
+                    shape,
+                });
+            }
+            synergies.push(SynergyItem {
+                w_syn,
+                out_curve,
+                terms,
+            });
+        }
         let scale = if denom > 0.0 { 100.0 / denom } else { 0.0 };
         Some(Self {
             denom,
             scale,
             min_cov,
+            needs_pos,
             items,
-            pac_acc,
             prof,
             sport,
             wf,
+            pos_fam,
+            synergies,
         })
     }
 
@@ -323,21 +414,27 @@ impl CompiledPlan {
                 sums[lane] += lut[v];
             }
         }
-        if let Some(pa) = &self.pac_acc {
-            let p_off = (pa.pac_idx as usize).min(ATTR_STRIDE - 1);
-            let a_off = (pa.acc_idx as usize).min(ATTR_STRIDE - 1);
-            if pa.w_syn >= 0.0 {
-                for lane in 0..8 {
-                    let vp = (a8[lane * ATTR_STRIDE + p_off] & 31) as usize;
-                    let va = (a8[lane * ATTR_STRIDE + a_off] & 31) as usize;
-                    sums[lane] += (pa.w_syn * pa.pac_lut[vp]) * pa.acc_lut[va];
+        for syn in &self.synergies {
+            for lane in 0..8 {
+                let base = lane * ATTR_STRIDE;
+                let mut prod = 1.0f64;
+                for t in &syn.terms {
+                    let v = if t.kind == 0 {
+                        (a8[base + (t.idx as usize).min(ATTR_STRIDE - 1)] & 31) as usize
+                    } else {
+                        let lf = a8[base + 52];
+                        let rf = a8[base + 53];
+                        (lf.min(rf) & 31) as usize
+                    };
+                    prod *= t.shape[v];
                 }
-            } else {
-                let aw = -pa.w_syn;
-                for lane in 0..8 {
-                    let vp = (a8[lane * ATTR_STRIDE + p_off] & 31) as usize;
-                    let va = (a8[lane * ATTR_STRIDE + a_off] & 31) as usize;
-                    sums[lane] += aw * (1.0 - pa.pac_lut[vp] * pa.acc_lut[va]);
+                if let Some(oc) = &syn.out_curve {
+                    prod = eval_curve_interp20(oc, prod);
+                }
+                if syn.w_syn >= 0.0 {
+                    sums[lane] += syn.w_syn * prod;
+                } else {
+                    sums[lane] += (-syn.w_syn) * (1.0 - prod);
                 }
             }
         }
@@ -372,23 +469,35 @@ impl CompiledPlan {
     }
 
     #[inline(always)]
-    fn eval_row64(&self, r64: &[u8; 64], dense: bool) -> f64 {
+    fn eval_row64(&self, r64: &[u8; 64], pos_row: Option<&[u8]>, dense: bool) -> f64 {
         if self.denom <= 0.0 {
             return -1.0;
         }
-        if dense {
+        if dense && !self.needs_pos {
             let mut sum = 0.0f64;
             for item in &self.items {
                 let v = (r64[(item.idx & 63) as usize] & 31) as usize;
                 sum += item.lut[v];
             }
-            if let Some(pa) = &self.pac_acc {
-                let vp = (r64[(pa.pac_idx & 63) as usize] & 31) as usize;
-                let va = (r64[(pa.acc_idx & 63) as usize] & 31) as usize;
-                if pa.w_syn >= 0.0 {
-                    sum += (pa.w_syn * pa.pac_lut[vp]) * pa.acc_lut[va];
+            for syn in &self.synergies {
+                let mut prod = 1.0f64;
+                for t in &syn.terms {
+                    let v = if t.kind == 0 {
+                        (r64[(t.idx & 63) as usize] & 31) as usize
+                    } else {
+                        let lf = r64[52];
+                        let rf = r64[53];
+                        (lf.min(rf) & 31) as usize
+                    };
+                    prod *= t.shape[v];
+                }
+                if let Some(oc) = &syn.out_curve {
+                    prod = eval_curve_interp20(oc, prod);
+                }
+                if syn.w_syn >= 0.0 {
+                    sum += syn.w_syn * prod;
                 } else {
-                    sum += (-pa.w_syn) * (1.0 - pa.pac_lut[vp] * pa.acc_lut[va]);
+                    sum += (-syn.w_syn) * (1.0 - prod);
                 }
             }
             if let Some(p) = &self.prof {
@@ -418,16 +527,41 @@ impl CompiledPlan {
                 known += item.weight;
             }
         }
-        if let Some(pa) = &self.pac_acc {
-            let vp = r64[(pa.pac_idx & 63) as usize];
-            let va = r64[(pa.acc_idx & 63) as usize];
-            if vp != 0 && va != 0 {
-                if pa.w_syn >= 0.0 {
-                    absolute += (pa.w_syn * pa.pac_lut[(vp & 31) as usize]) * pa.acc_lut[(va & 31) as usize];
-                    known += pa.w_syn;
+        if let Some(pf) = &self.pos_fam {
+            let fam = max_pos_for_mask(pos_row, pf.pos_mask);
+            if fam != 0 {
+                absolute += pf.lut[(fam & 31) as usize];
+                known += pf.weight;
+            }
+        }
+        for syn in &self.synergies {
+            let mut prod = 1.0f64;
+            let mut ok = true;
+            for t in &syn.terms {
+                let raw = if t.kind == 0 {
+                    r64[(t.idx & 63) as usize]
+                } else if t.kind == 1 {
+                    let lf = r64[52];
+                    let rf = r64[53];
+                    if lf != 0 && rf != 0 { lf.min(rf) } else { 0 }
                 } else {
-                    let aw = -pa.w_syn;
-                    let prod = pa.pac_lut[(vp & 31) as usize] * pa.acc_lut[(va & 31) as usize];
+                    max_pos_for_mask(pos_row, t.pos_mask)
+                };
+                if raw == 0 {
+                    ok = false;
+                    break;
+                }
+                prod *= t.shape[(raw & 31) as usize];
+            }
+            if ok {
+                if let Some(oc) = &syn.out_curve {
+                    prod = eval_curve_interp20(oc, prod);
+                }
+                if syn.w_syn >= 0.0 {
+                    absolute += syn.w_syn * prod;
+                    known += syn.w_syn;
+                } else {
+                    let aw = -syn.w_syn;
                     absolute += aw * (1.0 - prod);
                     known += aw;
                 }
@@ -754,37 +888,52 @@ impl SummaryDispatch {
 fn eval_plan_slice_scalar_or_auto(
     plan: &CompiledPlan,
     a_slice: &[u8],
+    p_slice: Option<&[u8]>,
     d_slice: &[u8],
     out_chunk: &mut [f64],
 ) {
     let mut r64 = [0u8; 64];
-    let n8 = out_chunk.len() / 8;
-    let rem_start = n8 * 8;
+    if !plan.needs_pos {
+        let n8 = out_chunk.len() / 8;
+        let rem_start = n8 * 8;
 
-    let a_blocks = a_slice[..rem_start * ATTR_STRIDE].chunks_exact(8 * ATTR_STRIDE);
-    let d_blocks = d_slice[..rem_start].chunks_exact(8);
-    let o_blocks = out_chunk[..rem_start].chunks_exact_mut(8);
+        let a_blocks = a_slice[..rem_start * ATTR_STRIDE].chunks_exact(8 * ATTR_STRIDE);
+        let d_blocks = d_slice[..rem_start].chunks_exact(8);
+        let o_blocks = out_chunk[..rem_start].chunks_exact_mut(8);
 
-    for ((ab, db), ob) in a_blocks.zip(d_blocks).zip(o_blocks) {
-        if db.iter().all(|&f| f != 0) {
-            if let (Ok(a8), Ok(o8)) = (ab.try_into(), ob.try_into()) {
-                plan.eval_dense_8(a8, o8);
-                continue;
+        for ((ab, db), ob) in a_blocks.zip(d_blocks).zip(o_blocks) {
+            if db.iter().all(|&f| f != 0) {
+                if let (Ok(a8), Ok(o8)) = (ab.try_into(), ob.try_into()) {
+                    plan.eval_dense_8(a8, o8);
+                    continue;
+                }
+            }
+            for ((attr_row, &dflag), dst) in ab.chunks_exact(ATTR_STRIDE).zip(db.iter()).zip(ob.iter_mut()) {
+                r64[..ATTR_STRIDE].copy_from_slice(attr_row);
+                *dst = plan.eval_row64(&r64, None, dflag != 0);
             }
         }
-        for ((attr_row, &dflag), dst) in ab.chunks_exact(ATTR_STRIDE).zip(db.iter()).zip(ob.iter_mut()) {
+
+        for ((attr_row, &dflag), dst) in a_slice[rem_start * ATTR_STRIDE..]
+            .chunks_exact(ATTR_STRIDE)
+            .zip(d_slice[rem_start..].iter())
+            .zip(out_chunk[rem_start..].iter_mut())
+        {
             r64[..ATTR_STRIDE].copy_from_slice(attr_row);
-            *dst = plan.eval_row64(&r64, dflag != 0);
+            *dst = plan.eval_row64(&r64, None, dflag != 0);
         }
+        return;
     }
 
-    for ((attr_row, &dflag), dst) in a_slice[rem_start * ATTR_STRIDE..]
+    for (i, ((attr_row, &dflag), dst)) in a_slice
         .chunks_exact(ATTR_STRIDE)
-        .zip(d_slice[rem_start..].iter())
-        .zip(out_chunk[rem_start..].iter_mut())
+        .zip(d_slice.iter())
+        .zip(out_chunk.iter_mut())
+        .enumerate()
     {
         r64[..ATTR_STRIDE].copy_from_slice(attr_row);
-        *dst = plan.eval_row64(&r64, dflag != 0);
+        let prow = p_slice.map(|ps| &ps[i * POS_STRIDE..(i + 1) * POS_STRIDE]);
+        *dst = plan.eval_row64(&r64, prow, dflag != 0);
     }
 }
 
@@ -793,10 +942,11 @@ fn eval_plan_slice_scalar_or_auto(
 unsafe fn eval_plan_slice_avx2(
     plan: &CompiledPlan,
     a_slice: &[u8],
+    p_slice: Option<&[u8]>,
     d_slice: &[u8],
     out_chunk: &mut [f64],
 ) {
-    eval_plan_slice_scalar_or_auto(plan, a_slice, d_slice, out_chunk);
+    eval_plan_slice_scalar_or_auto(plan, a_slice, p_slice, d_slice, out_chunk);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -806,28 +956,35 @@ fn has_x86_avx2_fma() -> bool {
 }
 
 #[inline(always)]
-fn eval_plan_slice(plan: &CompiledPlan, a_slice: &[u8], d_slice: &[u8], out_chunk: &mut [f64]) {
+fn eval_plan_slice(
+    plan: &CompiledPlan,
+    a_slice: &[u8],
+    p_slice: Option<&[u8]>,
+    d_slice: &[u8],
+    out_chunk: &mut [f64],
+) {
     #[cfg(target_arch = "x86_64")]
     {
         if has_x86_avx2_fma() {
             // SAFETY: Guarded by runtime CPUID check for both AVX2 and FMA support.
-            unsafe { eval_plan_slice_avx2(plan, a_slice, d_slice, out_chunk) };
+            unsafe { eval_plan_slice_avx2(plan, a_slice, p_slice, d_slice, out_chunk) };
             return;
         }
     }
-    eval_plan_slice_scalar_or_auto(plan, a_slice, d_slice, out_chunk);
+    eval_plan_slice_scalar_or_auto(plan, a_slice, p_slice, d_slice, out_chunk);
 }
 
 fn eval_one_plan(
     plan: &CompiledPlan,
     attr_buf: &[u8],
+    pos_buf: Option<&[u8]>,
     dense_buf: &[u8],
     out_scores: &mut [f64],
     cancel: Option<&AtomicU8>,
 ) -> bool {
     let n = out_scores.len();
     if n < INLINE_THRESHOLD {
-        eval_plan_slice(plan, attr_buf, dense_buf, out_scores);
+        eval_plan_slice(plan, attr_buf, pos_buf, dense_buf, out_scores);
         return true;
     }
 
@@ -845,8 +1002,9 @@ fn eval_one_plan(
             let start = chunk_idx * CHUNK_PLAYERS;
             let len = out_chunk.len();
             let a_slice = &attr_buf[start * ATTR_STRIDE..(start + len) * ATTR_STRIDE];
+            let p_slice = pos_buf.map(|pb| &pb[start * POS_STRIDE..(start + len) * POS_STRIDE]);
             let d_slice = &dense_buf[start..start + len];
-            eval_plan_slice(plan, a_slice, d_slice, out_chunk);
+            eval_plan_slice(plan, a_slice, p_slice, d_slice, out_chunk);
         });
 
     cancelled.load(Ordering::Relaxed) == 0
@@ -855,6 +1013,7 @@ fn eval_one_plan(
 #[no_mangle]
 pub extern "C" fn fm_eval_role_plans(
     attr_ptr: *const u8,
+    pos_ptr: *const u8,
     dense_ptr: *const u8,
     n_players: usize,
     plans_blob_ptr: *const u8,
@@ -875,13 +1034,18 @@ pub extern "C" fn fm_eval_role_plans(
     }
 
     // SAFETY: Validated non-null pointers and caller-guaranteed contiguous SoA lengths at FFI boundary.
-    let (attr_buf, dense_buf, plans_blob, ptr_slice, cancel_ref) = unsafe {
+    let (attr_buf, pos_buf, dense_buf, plans_blob, ptr_slice, cancel_ref) = unsafe {
         let ab = std::slice::from_raw_parts(attr_ptr, n_players * ATTR_STRIDE);
+        let posb = if pos_ptr.is_null() {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(pos_ptr, n_players * POS_STRIDE))
+        };
         let db = std::slice::from_raw_parts(dense_ptr, n_players);
         let pb = std::slice::from_raw_parts(plans_blob_ptr, plans_blob_len);
         let ps = std::slice::from_raw_parts(out_ptrs, n_plans);
         let cr = cancel_ptr.as_ref();
-        (ab, db, pb, ps, cr)
+        (ab, posb, db, pb, ps, cr)
     };
 
     let plans = match parse_plans_blob(plans_blob) {
@@ -900,7 +1064,7 @@ pub extern "C" fn fm_eval_role_plans(
 
     if n_players * n_plans < INLINE_THRESHOLD {
         for (plan, out_slice) in plans.iter().zip(outputs.iter_mut()) {
-            if !eval_one_plan(plan, attr_buf, dense_buf, out_slice, cancel_ref) {
+            if !eval_one_plan(plan, attr_buf, pos_buf, dense_buf, out_slice, cancel_ref) {
                 return 1;
             }
         }
@@ -916,7 +1080,7 @@ pub extern "C" fn fm_eval_role_plans(
                 if aborted.load(Ordering::Relaxed) != 0 {
                     return;
                 }
-                if !eval_one_plan(plan, attr_buf, dense_buf, out_slice, cancel_ref) {
+                if !eval_one_plan(plan, attr_buf, pos_buf, dense_buf, out_slice, cancel_ref) {
                     aborted.store(1, Ordering::Relaxed);
                 }
             });
@@ -1037,7 +1201,7 @@ fn eval_group_chunk_impl(
                 if cur_v != -2.0 {
                     return cur_v;
                 }
-                let raw = sum_spec.plans[pidx].eval_row64(&r64, dense);
+                let raw = sum_spec.plans[pidx].eval_row64(&r64, Some(pos_row), dense);
                 let v = if raw >= 0.0 { py_round_2(raw) } else { -1.0 };
                 pcache[pidx] = v;
                 v

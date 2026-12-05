@@ -100,7 +100,7 @@ _GROUP_COLUMNS = {
 _COLUMN_GROUP = {col: group for group, cols in _GROUP_COLUMNS.items() for col in cols}
 
 # Bump when imported schema or rating formulas change.
-_SAVE_DB_VERSION = "14"
+_SAVE_DB_VERSION = "15"
 _RATING_DATA_HASH = hashlib.sha256(
     (LOGIC_DIR / "data" / "definitions_fm27.json").read_bytes()
     + (LOGIC_DIR / "data" / "harvestgreen-comparison.json").read_bytes()
@@ -164,6 +164,10 @@ def build_engine(dwrs_cfg: dict[str, Any]) -> DwrsEngine:
         custom_curves=dwrs_cfg.get("custom_curves"),
         custom_role_mods=dwrs_cfg.get("custom_role_mods"),
         custom_role_weights=dwrs_cfg.get("custom_role_weights"),
+        pos_familiarity_boost=float(dwrs_cfg.get("pos_familiarity_boost", 0.0)),
+        pos_familiarity_scope=str(dwrs_cfg.get("pos_familiarity_scope", "both")),
+        custom_role_familiarity=dwrs_cfg.get("custom_role_familiarity"),
+        custom_synergies=dwrs_cfg.get("custom_synergies"),
     )
 
 
@@ -292,9 +296,12 @@ def _player_gender_code_fields(
 
 _RELEASE_CLAUSE_LABELS: dict[int, tuple[str, int]] = {
     0: ("Min Fee Release", 0),
+    55: ("Active Relegation Release", 0),
     16: ("Foreign Clubs Release", 1),
     17: ("Higher Division Release", 1),
     18: ("Domestic Clubs Release", 1),
+    27: ("Champions League Release", 1),
+    31: ("Continental Competition Release", 1),
     1: ("Relegation Release", 2),
     2: ("Non-Promotion Release", 2),
 }
@@ -305,6 +312,9 @@ _RELEASE_CLAUSE_NAME_TO_RAW: dict[str, int] = {
     "MINIMUM_FEE_RELEASE_FOREIGN": 16,
     "MINIMUM_FEE_RELEASE_DOMESTIC_HIGHER_DIVISION": 17,
     "MINIMUM_FEE_RELEASE_DOMESTIC": 18,
+    "MINIMUM_FEE_RELEASE_CHAMPIONS_LEAGUE": 27,
+    "MINIMUM_FEE_RELEASE_CONTINENTAL": 31,
+    "ACTIVE_RELEGATION_RELEASE": 55,
 }
 
 

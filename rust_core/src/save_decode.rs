@@ -2095,9 +2095,12 @@ fn decode_contract_info(
         }
         let (disp, prio): (&'static str, u8) = match kraw {
             0 => ("Min Fee Release", 0),
+            55 => ("Active Relegation Release", 0),
             16 => ("Foreign Clubs Release", 1),
             17 => ("Higher Division Release", 1),
             18 => ("Domestic Clubs Release", 1),
+            27 => ("Champions League Release", 1),
+            31 => ("Continental Competition Release", 1),
             1 => ("Relegation Release", 2),
             2 => ("Non-Promotion Release", 2),
             _ => continue,

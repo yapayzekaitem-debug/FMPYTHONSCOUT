@@ -12,13 +12,16 @@ from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, Q
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QCursor,
     QDesktopServices,
     QFont,
+    QFontMetrics,
     QGuiApplication,
     QIcon,
     QKeyEvent,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
@@ -43,11 +46,16 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
+    QSpinBox,
     QTabWidget,
     QToolTip,
     QVBoxLayout,
     QWidget,
 )
+
+from dwrs import FM_FAMILIARITY_DEGREES, POS_INDEX, familiarity_degree_info
+import bug_stats as _bug_stats
 
 from qt_ui.columns import (
     ALL_ATTR_NAMES,
@@ -60,6 +68,7 @@ from qt_ui.columns import (
     col_tooltip_parts,
     format_tooltip_html,
     is_col_hidden_by_privacy,
+    is_col_masked_by_privacy,
 )
 from setup_helper import SLIDES_DIR, VIEWS_DIR, install_uid_view, open_folder_in_os
 
@@ -380,20 +389,27 @@ class _NoWheelFilter(QObject):
 
 
 class InstantTipListWidget(QListWidget):
-    """QListWidget that displays item ToolTipRole instantly (0 ms delay) as the cursor hovers rows."""
+    """QListWidget that displays item ToolTipRole instantly (0 ms delay) with smooth row hover highlighting."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.viewport().setMouseTracking(True)
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self._hover_row: int = -1
+
+    def _on_hover_row_changed(self, _old_row: int, _new_row: int) -> None:
+        pass
 
     def _show_instant_tip(self, pos: QPoint, global_pos: QPoint) -> None:
         item = self.itemAt(pos)
         row = self.row(item) if item is not None else -1
         if row == self._hover_row:
             return
+        old_row = self._hover_row
         self._hover_row = row
+        self._on_hover_row_changed(old_row, row)
         if item is not None:
             tip = item.toolTip()
             if tip:
@@ -406,7 +422,10 @@ class InstantTipListWidget(QListWidget):
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
+        old_row = self._hover_row
         self._hover_row = -1
+        if old_row != -1:
+            self._on_hover_row_changed(old_row, -1)
         QToolTip.hideText()
         super().leaveEvent(event)
 
@@ -428,20 +447,45 @@ class ClickCheckListWidget(InstantTipListWidget):
         if isinstance(item, QListWidgetItem):
             self._style_item(item)
 
-    @staticmethod
-    def _style_item(item: QListWidgetItem) -> None:
+    def _on_hover_row_changed(self, old_row: int, new_row: int) -> None:
+        for r in (old_row, new_row):
+            if 0 <= r < self.count():
+                it = self.item(r)
+                if it is not None:
+                    self._style_item(it, hovered=(r == new_row))
+
+    def _style_item(self, item: QListWidgetItem, *, hovered: bool | None = None) -> None:
         if not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
             return
+        if hovered is None:
+            hovered = self.row(item) == self._hover_row and self._hover_row >= 0
         checked = item.checkState() == Qt.CheckState.Checked
+        is_light = self.palette().window().color().lightness() > 140
         f = item.font()
         f.setBold(checked)
-        item.setFont(f)
-        if checked:
-            item.setBackground(QBrush(QColor("#163458")))
-            item.setForeground(QBrush(QColor("#93c5fd")))
-        else:
-            item.setBackground(QBrush())
-            item.setForeground(QBrush())
+        was_blocked = self.signalsBlocked()
+        self.blockSignals(True)
+        try:
+            item.setFont(f)
+            if checked:
+                if hovered:
+                    bg = "#bfdbfe" if is_light else "#214672"
+                    fg = "#1e3a8a" if is_light else "#ffffff"
+                else:
+                    bg = "#dbeafe" if is_light else "#163458"
+                    fg = "#1d4ed8" if is_light else "#93c5fd"
+                item.setBackground(QBrush(QColor(bg)))
+                item.setForeground(QBrush(QColor(fg)))
+            elif hovered:
+                bg = "#e2e8f0" if is_light else "#1b2330"
+                fg = "#0b1220" if is_light else "#ffffff"
+                item.setBackground(QBrush(QColor(bg)))
+                item.setForeground(QBrush(QColor(fg)))
+            else:
+                item.setBackground(QBrush())
+                item.setForeground(QBrush())
+        finally:
+            self.blockSignals(was_blocked)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -730,6 +774,728 @@ class MultiSelectDialog(QDialog):
 
 
 # ─────────────────────────────────────────────────────────────────────
+# 1b. Mini-Pitch Positions Dropdown with FM Familiarity Degrees
+# ─────────────────────────────────────────────────────────────────────
+# Tactical pitch layout: (canonical FM label, compact jersey tag, norm_x, norm_y)
+PITCH_POSITIONS: tuple[tuple[str, str, float, float], ...] = (
+    ("ST (C)", "ST",  0.50, 0.095),
+    ("AM (L)", "AML", 0.20, 0.255),
+    ("AM (C)", "AMC", 0.50, 0.255),
+    ("AM (R)", "AMR", 0.80, 0.255),
+    ("M (L)",  "ML",  0.20, 0.425),
+    ("M (C)",  "MC",  0.50, 0.425),
+    ("M (R)",  "MR",  0.80, 0.425),
+    ("WB (L)", "WBL", 0.18, 0.595),
+    ("DM",     "DM",  0.50, 0.595),
+    ("WB (R)", "WBR", 0.82, 0.595),
+    ("D (L)",  "DL",  0.20, 0.760),
+    ("D (C)",  "DC",  0.50, 0.760),
+    ("D (R)",  "DR",  0.80, 0.760),
+    ("GK",     "GK",  0.50, 0.905),
+)
+_PITCH_SHORT_TAG: dict[str, str] = {lbl: tag for lbl, tag, _, _ in PITCH_POSITIONS}
+_FAMILIARITY_CYCLE: tuple[int, ...] = (18, 15, 12, 9, 5, 2)
+
+
+def _familiarity_color_for_theme(rating: int, is_light: bool) -> tuple[str, str]:
+    """Return (fill_hex, text_hex) for an FM 1..20 familiarity rating respecting dark/light theme."""
+    val = max(1, min(20, int(rating)))
+    if is_light:
+        if val >= 18:
+            return "#16a34a", "#ffffff"
+        if val >= 15:
+            return "#65a30d", "#ffffff"
+        if val >= 12:
+            return "#ca8a04", "#ffffff"
+        if val >= 9:
+            return "#ea580c", "#ffffff"
+        if val >= 5:
+            return "#dc2626", "#ffffff"
+        if val >= 2:
+            return "#991b1b", "#ffffff"
+        return "#475569", "#ffffff"
+    if val >= 18:
+        return "#22c55e", "#04160a"
+    if val >= 15:
+        return "#84cc16", "#0b1604"
+    if val >= 12:
+        return "#eab308", "#1a1102"
+    if val >= 9:
+        return "#f97316", "#1a0902"
+    if val >= 5:
+        return "#ef4444", "#ffffff"
+    if val >= 2:
+        return "#b91c1c", "#ffffff"
+    return "#64748b", "#ffffff"
+
+
+def _next_familiarity_cycle(current: int | None) -> int | None:
+    """Advance one click through FM familiarity degrees: Off -> 18 -> 15 -> 12 -> 9 -> 5 -> 2 -> Off."""
+    if current is None:
+        return 18
+    for threshold in _FAMILIARITY_CYCLE:
+        if current >= threshold:
+            idx = _FAMILIARITY_CYCLE.index(threshold)
+            return _FAMILIARITY_CYCLE[idx + 1] if idx + 1 < len(_FAMILIARITY_CYCLE) else None
+    return None
+
+
+def parse_position_spec_str(raw: str, default_min: int = 15) -> dict[str, int]:
+    """Parse 'ST (C):18,AM (L):12' or legacy 'ST (C),AM (L)' into {canonical_pos: min_1_20}."""
+    out: dict[str, int] = {}
+    dmin = max(1, min(20, int(default_min)))
+    for chunk in str(raw or "").split(","):
+        tok = chunk.strip()
+        if not tok:
+            continue
+        lbl = tok
+        mv = dmin
+        if ":" in tok:
+            left, right = tok.rsplit(":", 1)
+            try:
+                pmin = int(right.strip())
+                if 1 <= pmin <= 20:
+                    lbl = left.strip()
+                    mv = pmin
+            except ValueError:
+                pass
+        if lbl in POS_INDEX:
+            out[lbl] = mv
+    return out
+
+
+def format_position_spec_str(pos_mins: dict[str, int]) -> str:
+    """Serialize {canonical_pos: min_1_20} into stable tactical-order 'ST (C):18,AM (L):12' string."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for lbl, _tag, _nx, _ny in PITCH_POSITIONS:
+        if lbl in pos_mins:
+            mv = max(1, min(20, int(pos_mins[lbl])))
+            ordered.append(f"{lbl}:{mv}")
+            seen.add(lbl)
+    for lbl, mv in pos_mins.items():
+        if lbl not in seen and lbl in POS_INDEX:
+            ordered.append(f"{lbl}:{max(1, min(20, int(mv)))}")
+    return ",".join(ordered)
+
+
+class MiniPitchWidget(QWidget):
+    """Interactive QPainter mini football pitch with jersey icons that cycle FM familiarity degrees."""
+
+    selectionChanged = Signal()
+    positionFocused = Signal(str, int)  # (pos_label, rating) — empty pos_label if none focused
+
+    def __init__(
+        self,
+        pos_mins: dict[str, int],
+        palette: dict[str, Any],
+        parent: QWidget | None = None,
+        *,
+        zoom_pct: int = 100,
+    ) -> None:
+        super().__init__(parent)
+        self._z = max(1.0, min(1.45, float(zoom_pct) / 100.0))
+        self.setFixedSize(int(round(332 * self._z)), int(round(432 * self._z)))
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._palette = palette
+        self._is_light = palette.get("key") == "daylight"
+        self._pos_mins: dict[str, int] = {
+            k: max(1, min(20, int(v))) for k, v in (pos_mins or {}).items() if k in POS_INDEX
+        }
+        self._focused_pos: str | None = next(iter(self._pos_mins), None)
+        self._hover_pos: str | None = None
+
+    def pos_mins(self) -> dict[str, int]:
+        return dict(self._pos_mins)
+
+    def focused_pos(self) -> str | None:
+        return self._focused_pos if (self._focused_pos in self._pos_mins) else None
+
+    def clear_focus(self) -> None:
+        if self._focused_pos is not None:
+            self._focused_pos = None
+            self.update()
+            self.positionFocused.emit("", 0)
+
+    def set_focused_rating(self, rating: int) -> None:
+        if self._focused_pos and self._focused_pos in self._pos_mins:
+            val = max(1, min(20, int(rating)))
+            if self._pos_mins[self._focused_pos] != val:
+                self._pos_mins[self._focused_pos] = val
+                self.update()
+                self.selectionChanged.emit()
+
+    def clear_all(self) -> None:
+        self._pos_mins.clear()
+        self._focused_pos = None
+        self.update()
+        self.selectionChanged.emit()
+        self.positionFocused.emit("", 0)
+
+    def click_position(self, pos_label: str, *, right_click: bool = False) -> None:
+        """Cycle a position's FM familiarity degree (or clear on right-click)."""
+        if pos_label not in POS_INDEX:
+            return
+        if right_click:
+            if pos_label in self._pos_mins:
+                self._pos_mins.pop(pos_label, None)
+                if self._focused_pos == pos_label:
+                    self._focused_pos = next(iter(self._pos_mins), None)
+                self.update()
+                self.selectionChanged.emit()
+                if self._focused_pos:
+                    self.positionFocused.emit(self._focused_pos, self._pos_mins[self._focused_pos])
+                else:
+                    self.positionFocused.emit("", 0)
+            return
+
+        cur = self._pos_mins.get(pos_label)
+        nxt = _next_familiarity_cycle(cur)
+        if nxt is None:
+            self._pos_mins.pop(pos_label, None)
+            if self._focused_pos == pos_label:
+                self._focused_pos = next(iter(self._pos_mins), None)
+        else:
+            self._pos_mins[pos_label] = nxt
+            self._focused_pos = pos_label
+        self.update()
+        self.selectionChanged.emit()
+        if self._focused_pos and self._focused_pos in self._pos_mins:
+            self.positionFocused.emit(self._focused_pos, self._pos_mins[self._focused_pos])
+        else:
+            self.positionFocused.emit("", 0)
+
+    def _pitch_rect(self) -> QRectF:
+        return QRectF(8.0, 8.0, self.width() - 16.0, self.height() - 16.0)
+
+    def _jersey_center(self, nx: float, ny: float) -> QPointF:
+        pr = self._pitch_rect()
+        return QPointF(pr.left() + nx * pr.width(), pr.top() + ny * pr.height())
+
+    def _hit_test(self, pt: QPointF) -> str | None:
+        best_lbl: str | None = None
+        rad = 33.0 * self._z
+        best_d2 = rad * rad
+        for lbl, _tag, nx, ny in PITCH_POSITIONS:
+            c = self._jersey_center(nx, ny)
+            dx = pt.x() - c.x()
+            dy = pt.y() - c.y()
+            d2 = dx * dx + dy * dy
+            if d2 <= best_d2:
+                best_d2 = d2
+                best_lbl = lbl
+        return best_lbl
+
+    @staticmethod
+    def _jersey_path(cx: float, cy: float, s: float = 1.32) -> QPainterPath:
+        """Build a crisp scaled football jersey silhouette centered at (cx, cy)."""
+        top = cy - 17.5 * s
+        bot = cy + 17.5 * s
+        p = QPainterPath()
+        p.moveTo(cx - 5.4 * s, top)
+        p.quadTo(cx, top + 4.6 * s, cx + 5.4 * s, top)
+        p.lineTo(cx + 13.8 * s, top + 1.2 * s)
+        p.lineTo(cx + 22.8 * s, top + 9.2 * s)
+        p.lineTo(cx + 18.4 * s, top + 16.2 * s)
+        p.lineTo(cx + 14.4 * s, top + 13.0 * s)
+        p.lineTo(cx + 14.4 * s, bot)
+        p.lineTo(cx - 14.4 * s, bot)
+        p.lineTo(cx - 14.4 * s, top + 13.0 * s)
+        p.lineTo(cx - 18.4 * s, top + 16.2 * s)
+        p.lineTo(cx - 22.8 * s, top + 9.2 * s)
+        p.lineTo(cx - 13.8 * s, top + 1.2 * s)
+        p.closeSubpath()
+        return p
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        hit = self._hit_test(event.position())
+        if hit is not None:
+            if event.button() == Qt.MouseButton.RightButton:
+                self.click_position(hit, right_click=True)
+                event.accept()
+                return
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.click_position(hit, right_click=False)
+                self._show_pos_tooltip(hit, event.globalPosition().toPoint())
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        hit = self._hit_test(event.position())
+        if hit != self._hover_pos:
+            self._hover_pos = hit
+            self.update()
+            if hit is not None:
+                self._show_pos_tooltip(hit, event.globalPosition().toPoint())
+            else:
+                QToolTip.hideText()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        if self._hover_pos is not None:
+            self._hover_pos = None
+            self.update()
+        super().leaveEvent(event)
+
+    def _show_pos_tooltip(self, pos_label: str, gpos: QPoint) -> None:
+        cur = self._pos_mins.get(pos_label)
+        if cur is not None:
+            deg_lbl, deg_col = familiarity_degree_info(cur)
+            nxt = _next_familiarity_cycle(cur)
+            if nxt is not None:
+                n_lbl, _ = familiarity_degree_info(nxt)
+                nxt_line = f"Left-click: switch to {n_lbl} ({nxt}+)"
+            else:
+                nxt_line = "Left-click: turn Off"
+            tip = format_tooltip_html(
+                f"{pos_label} · {deg_lbl} ({cur}+)",
+                f"{nxt_line}\nRight-click: clear immediately\nUse slider/input on the right for exact 1–20.",
+                title_color=deg_col,
+            )
+        else:
+            tip = format_tooltip_html(
+                f"{pos_label} — Not filtered",
+                "Left-click: select Natural (18+)\nClick again to cycle: Accomplished (15+) → Competent (12+) → Unconvincing (9+) → Awkward (5+) → Makeshift (2+) → Off",
+            )
+        QToolTip.showText(gpos, tip, self)
+
+    def paintEvent(self, _event: Any) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pr = self._pitch_rect()
+
+        # Clip to rounded pitch bounds
+        clip = QPainterPath()
+        clip.addRoundedRect(pr, 9.0, 9.0)
+        p.save()
+        p.setClipPath(clip)
+
+        # Turf stripes
+        n_stripes = 8
+        sh = pr.height() / n_stripes
+        c_a = QColor("#d6eedd" if self._is_light else "#0c2016")
+        c_b = QColor("#cae7d3" if self._is_light else "#10281c")
+        for i in range(n_stripes):
+            p.fillRect(QRectF(pr.left(), pr.top() + i * sh, pr.width(), sh + 1.0), c_a if i % 2 == 0 else c_b)
+
+        # Pitch markings
+        line_col = QColor(255, 255, 255, 210) if self._is_light else QColor(255, 255, 255, 44)
+        p.setPen(QPen(line_col, 1.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        inset = pr.adjusted(7.0, 7.0, -7.0, -7.0)
+        p.drawRect(inset)
+        mid_y = inset.center().y()
+        p.drawLine(QPointF(inset.left(), mid_y), QPointF(inset.right(), mid_y))
+        p.drawEllipse(inset.center(), 28.0, 28.0)
+        p.setBrush(line_col)
+        p.drawEllipse(inset.center(), 2.2, 2.2)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+        # Top & bottom penalty areas + 6-yard boxes
+        pen_w = inset.width() * 0.56
+        pen_h = inset.height() * 0.145
+        six_w = inset.width() * 0.28
+        six_h = inset.height() * 0.055
+        cx = inset.center().x()
+        p.drawRect(QRectF(cx - pen_w / 2.0, inset.top(), pen_w, pen_h))
+        p.drawRect(QRectF(cx - six_w / 2.0, inset.top(), six_w, six_h))
+        p.drawRect(QRectF(cx - pen_w / 2.0, inset.bottom() - pen_h, pen_w, pen_h))
+        p.drawRect(QRectF(cx - six_w / 2.0, inset.bottom() - six_h, six_w, six_h))
+        p.restore()
+
+        # Outer pitch border
+        border_col = QColor("#86b898" if self._is_light else "#1f3c2d")
+        p.setPen(QPen(border_col, 1.3))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(pr, 9.0, 9.0)
+
+        # Draw all 14 jersey icons (scaled crisply with app zoom)
+        js = 1.32 * self._z
+        f_tag = QFont(self.font())
+        f_tag.setPixelSize(max(12, int(round(13 * self._z))))
+        f_tag.setBold(True)
+        f_tag_3 = QFont(self.font())
+        f_tag_3.setPixelSize(max(11, int(round(12 * self._z))))
+        f_tag_3.setBold(True)
+        f_badge = QFont(self.font())
+        f_badge.setPixelSize(max(10, int(round(11 * self._z))))
+        f_badge.setBold(True)
+
+        for lbl, tag, nx, ny in PITCH_POSITIONS:
+            c = self._jersey_center(nx, ny)
+            val = self._pos_mins.get(lbl)
+            is_sel = val is not None
+            is_hov = self._hover_pos == lbl
+            is_foc = self._focused_pos == lbl and is_sel
+            jpath = self._jersey_path(c.x(), c.y(), js)
+            tag_font = f_tag_3 if len(tag) >= 3 else f_tag
+
+            # Subtle focus halo on the active jersey being synced with the vertical slider
+            if is_foc:
+                fill_hex, _ = _familiarity_color_for_theme(val, self._is_light)
+                halo = QColor(fill_hex)
+                halo.setAlpha(95)
+                p.setPen(QPen(halo, 3.8 * self._z))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(jpath)
+
+            if is_sel:
+                fill_hex, txt_hex = _familiarity_color_for_theme(val, self._is_light)
+                fill_c = QColor(fill_hex)
+                if is_hov:
+                    fill_c = fill_c.lighter(112)
+                edge_c = QColor("#ffffff" if (is_foc or is_hov) else ("#0f172a" if self._is_light else "#041008"))
+                edge_c.setAlpha(225 if (is_foc or is_hov) else 165)
+                p.setBrush(fill_c)
+                p.setPen(QPen(edge_c, 1.5))
+                p.drawPath(jpath)
+
+                p.setFont(tag_font)
+                p.setPen(QColor(txt_hex))
+                p.drawText(QRectF(c.x() - 22.0 * self._z, c.y() - 16.5 * self._z, 44.0 * self._z, 19.0 * self._z), Qt.AlignmentFlag.AlignCenter, tag)
+
+                # Compact readable numeric familiarity badge on lower jersey hem (e.g. "18+")
+                badge_txt = f"{val}+"
+                bw = 30.0 * self._z
+                bh = 15.0 * self._z
+                b_rect = QRectF(c.x() - bw / 2.0, c.y() + 5.5 * self._z, bw, bh)
+                p.setBrush(QColor(8, 12, 18, 205))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawRoundedRect(b_rect, 4.0, 4.0)
+                p.setFont(f_badge)
+                p.setPen(QColor("#ffffff"))
+                p.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+            else:
+                if self._is_light:
+                    bg_c = QColor(255, 255, 255, 235 if is_hov else 204)
+                    bd_c = QColor("#1d64d8" if is_hov else "#64748b")
+                    fg_c = QColor("#0f172a" if is_hov else "#334155")
+                else:
+                    bg_c = QColor(34, 48, 62, 230) if is_hov else QColor(16, 26, 33, 205)
+                    bd_c = QColor(96, 165, 250, 225) if is_hov else QColor(255, 255, 255, 76)
+                    fg_c = QColor("#f8fafc" if is_hov else "#b4c3d6")
+                p.setBrush(bg_c)
+                p.setPen(QPen(bd_c, 1.4 if is_hov else 1.15))
+                p.drawPath(jpath)
+
+                p.setFont(tag_font)
+                p.setPen(fg_c)
+                p.drawText(QRectF(c.x() - 22.0 * self._z, c.y() - 9.5 * self._z, 44.0 * self._z, 20.0 * self._z), Qt.AlignmentFlag.AlignCenter, tag)
+
+        p.end()
+
+
+class PositionsPitchPopup(QDialog):
+    """Sleek dropdown popup combining the 14-position Mini Pitch with FM familiarity cycling and vertical 1–20 control."""
+
+    def __init__(
+        self,
+        pos_mins: dict[str, int],
+        min_position_rating: int,
+        palette: dict[str, Any],
+        parent: QWidget | None = None,
+        *,
+        zoom_pct: int = 100,
+    ) -> None:
+        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+        self._palette = palette
+        self._is_light = palette.get("key") == "daylight"
+        want_z = max(1.0, min(1.45, float(zoom_pct) / 100.0))
+        scr = (parent.screen() if parent is not None else None) or QGuiApplication.primaryScreen()
+        if scr is not None:
+            avail_h = scr.availableGeometry().height()
+            if avail_h > 0:
+                max_z = max(0.85, (avail_h - 115.0) / 432.0)
+                want_z = min(want_z, max_z)
+        self._z = want_z
+        eff_zoom = int(round(self._z * 100.0))
+        self._initial_min_pos = max(1, min(20, int(min_position_rating)))
+        self._min_pos_rating = self._initial_min_pos
+        self._min_pos_changed = False
+        self._syncing_rail = False
+        self._toggle_anchors: tuple[QWidget, ...] = ()
+        self._swallowed_anchor_click: bool = False
+        self.dismissed_on_anchor: QWidget | None = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        card = QFrame(self)
+        card.setObjectName("PitchPopupCard")
+        card.setStyleSheet(
+            f"QFrame#PitchPopupCard {{ background-color: {palette.get('panel', '#0b0e14')}; "
+            f"border: 1px solid {palette.get('line', '#1f2937')}; border-radius: 10px; }}"
+        )
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(12, 12, 12, 12)
+        cl.setSpacing(10)
+
+        # Main row: Mini Pitch (left) + Vertical Familiarity Rail (right)
+        body = QHBoxLayout()
+        body.setSpacing(12)
+
+        self.pitch = MiniPitchWidget(pos_mins, palette, card, zoom_pct=eff_zoom)
+        self.pitch.selectionChanged.connect(self._update_footer)
+        self.pitch.positionFocused.connect(self._on_pitch_focused)
+        body.addWidget(self.pitch)
+
+        # Right vertical familiarity strip (zoom-scaled, clearly legible)
+        rail_frame = QFrame(card)
+        rail_frame.setFixedWidth(int(round(138 * self._z)))
+        rail_frame.setStyleSheet(
+            f"QFrame {{ background-color: {palette.get('panel2', '#070a0f')}; "
+            f"border: 1px solid {palette.get('line_soft', '#141b24')}; border-radius: 8px; }}"
+        )
+        rl = QVBoxLayout(rail_frame)
+        rl.setContentsMargins(10, 10, 10, 10)
+        rl.setSpacing(8)
+        rl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+
+        self._px_sm = max(11, int(round(12 * self._z)))
+        self._px_md = max(12, int(round(13 * self._z)))
+        self._px_lg = max(14, int(round(15 * self._z)))
+
+        self.lbl_rail_target = QLabel("Min Fam", rail_frame)
+        self.lbl_rail_target.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_rail_target.setStyleSheet(
+            f"color: {palette.get('text_strong', '#ffffff')}; font-size: {self._px_md}px; font-weight: 700; border: none; background: transparent;"
+        )
+        rl.addWidget(self.lbl_rail_target)
+
+        self.lbl_degree = QLabel("Accomplished", rail_frame)
+        self.lbl_degree.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_degree.setMinimumHeight(int(round(28 * self._z)))
+        rl.addWidget(self.lbl_degree)
+
+        fam_tip = format_tooltip_html(
+            "Position Familiarity Threshold (1–20)",
+            "Controls FM's familiarity degree threshold (1–20).\n\n"
+            "• When a pitch jersey is selected, the slider/box fine-tunes ONLY that position's filter minimum (without altering your saved global setting).\n"
+            "• When editing 'Global Min' (no jersey focused, or click 'Global: N+' below), the slider/box updates your saved Natural/Playable Position threshold (used for the Positions column and persisted in config & profiles).\n\n"
+            "FM Degrees: Natural (18–20) · Accomplished (15–17) · Competent (12–14) · Unconvincing (9–11) · Awkward (5–8) · Makeshift (2–4)",
+        )
+
+        self.sl_fam = QSlider(Qt.Orientation.Vertical, rail_frame)
+        self.sl_fam.setRange(1, 20)
+        self.sl_fam.setSingleStep(1)
+        self.sl_fam.setPageStep(3)
+        self.sl_fam.setFixedSize(int(round(34 * self._z)), int(round(224 * self._z)))
+        self.sl_fam.setToolTip(fam_tip)
+        self.sl_fam.valueChanged.connect(self._on_slider_changed)
+        rl.addWidget(self.sl_fam, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.sp_fam = QSpinBox(rail_frame)
+        self.sp_fam.setRange(1, 20)
+        self.sp_fam.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.sp_fam.setFixedSize(int(round(78 * self._z)), int(round(34 * self._z)))
+        self.sp_fam.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sp_bg = "#ffffff" if self._is_light else "#111824"
+        sp_bd = "#94a3b8" if self._is_light else "#334155"
+        sp_fg = "#0f172a" if self._is_light else "#f8fafc"
+        self.sp_fam.setStyleSheet(
+            f"QSpinBox {{ font-size: {self._px_lg}px; font-weight: 700; "
+            f"background-color: {sp_bg}; color: {sp_fg}; border: 1px solid {sp_bd}; border-radius: 6px; padding: 2px 6px; }}"
+        )
+        self.sp_fam.setToolTip(fam_tip)
+        self.sp_fam.valueChanged.connect(self._on_spin_changed)
+        rl.addWidget(self.sp_fam, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.btn_global_min = QPushButton("", rail_frame)
+        self.btn_global_min.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_global_min.setAutoDefault(False)
+        self.btn_global_min.setDefault(False)
+        self.btn_global_min.setToolTip(
+            format_tooltip_html(
+                "Edit Saved Global Min Familiarity",
+                "Click to switch the slider/box to edit your saved global Min Position Familiarity (1–20) without clearing your selected pitch filters.",
+            )
+        )
+        self.btn_global_min.clicked.connect(self._focus_global_min)
+        rl.addWidget(self.btn_global_min)
+
+        body.addWidget(rail_frame)
+        cl.addLayout(body)
+
+        # Compact footer
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.lbl_summary = QLabel("", card)
+        self.lbl_summary.setObjectName("MutedLabel")
+        btn_h = max(30, int(round(32 * self._z)))
+        self.btn_clear = QPushButton("Clear", card)
+        self.btn_clear.setFixedHeight(btn_h)
+        self.btn_clear.clicked.connect(self._on_clear)
+        self.btn_apply = QPushButton("Apply", card)
+        self.btn_apply.setProperty("variant", "primary")
+        self.btn_apply.setFixedHeight(btn_h)
+        self.btn_apply.clicked.connect(self._on_apply_clicked)
+        foot.addWidget(self.lbl_summary, 1)
+        foot.addWidget(self.btn_clear)
+        foot.addWidget(self.btn_apply)
+        cl.addLayout(foot)
+
+        outer.addWidget(card)
+        self.adjustSize()
+
+        # Sync initial rail value from focused jersey (if any) or saved min_position_rating
+        foc = self.pitch.focused_pos()
+        if foc:
+            self._set_rail_visual(self.pitch.pos_mins()[foc], foc)
+        else:
+            self._set_rail_visual(self._min_pos_rating, "")
+        self._update_footer()
+
+    def popup_under(self, anchor: QWidget, *, toggle_anchors: tuple[QWidget, ...] = ()) -> int:
+        """Position cleanly below anchor widget clamped within screen bounds and exec()."""
+        seen: list[QWidget] = []
+        for w in (anchor, *toggle_anchors):
+            if w is not None and w not in seen:
+                seen.append(w)
+        self._toggle_anchors = tuple(seen)
+        self._swallowed_anchor_click = True
+        self.dismissed_on_anchor = None
+        self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+        self.adjustSize()
+        pos = anchor.mapToGlobal(QPoint(0, anchor.height() + 4))
+        screen = anchor.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            ag = screen.availableGeometry()
+            x = max(ag.left() + 6, min(pos.x(), ag.right() - self.width() - 6))
+            y = pos.y()
+            if y + self.height() > ag.bottom() - 6:
+                y = max(ag.top() + 6, anchor.mapToGlobal(QPoint(0, 0)).y() - self.height() - 4)
+            pos = QPoint(x, y)
+        self.move(pos)
+        return self.exec()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if not self.rect().contains(event.position().toPoint()):
+            event.accept()
+            self.reject()
+            return
+        super().mousePressEvent(event)
+
+    def hideEvent(self, event: Any) -> None:
+        super().hideEvent(event)
+
+    def _set_rail_visual(self, val: int, focus_lbl: str) -> None:
+        v = max(1, min(20, int(val)))
+        deg_lbl, _raw_hex = familiarity_degree_info(v)
+        fill_hex, _txt_hex = _familiarity_color_for_theme(v, self._is_light)
+        c = QColor(fill_hex)
+        self._syncing_rail = True
+        try:
+            self.sl_fam.setValue(v)
+            self.sp_fam.setValue(v)
+        finally:
+            self._syncing_rail = False
+
+        self.lbl_rail_target.setText(_PITCH_SHORT_TAG.get(focus_lbl, focus_lbl) if focus_lbl else "Global Min")
+        self.lbl_degree.setText(deg_lbl)
+        self.lbl_degree.setStyleSheet(
+            f"color: {fill_hex}; "
+            f"background-color: rgba({c.red()}, {c.green()}, {c.blue()}, {28 if self._is_light else 34}); "
+            f"border: 1px solid rgba({c.red()}, {c.green()}, {c.blue()}, 160); "
+            f"border-radius: 6px; font-size: {self._px_md}px; font-weight: 700; padding: 3px 8px;"
+        )
+        groove_bg = "#cbd5e1" if self._is_light else "#1e293b"
+        groove_bd = "#94a3b8" if self._is_light else "#334155"
+        handle_bg = "#ffffff"
+        self.sl_fam.setStyleSheet(
+            f"QSlider::groove:vertical {{ width: 8px; background: {groove_bg}; border: 1px solid {groove_bd}; border-radius: 4px; }}"
+            f"QSlider::add-page:vertical {{ background: {fill_hex}; border-radius: 4px; }}"
+            f"QSlider::sub-page:vertical {{ background: {groove_bg}; border-radius: 4px; }}"
+            f"QSlider::handle:vertical {{ height: 18px; width: 18px; margin: 0 -6px; border-radius: 9px; "
+            f"background: {handle_bg}; border: 2px solid {fill_hex}; }}"
+        )
+        self.btn_global_min.setText(f"Global: {self._min_pos_rating}+")
+        if focus_lbl:
+            self.btn_global_min.setStyleSheet(
+                f"QPushButton {{ color: {self._palette.get('muted', '#96a4b8')}; font-size: {self._px_sm}px; "
+                f"background: transparent; border: 1px solid {self._palette.get('line', '#1f2937')}; border-radius: 5px; padding: 3px 6px; min-height: 0px; }}"
+                f"QPushButton:hover {{ color: {self._palette.get('text_strong', '#ffffff')}; border-color: {self._palette.get('accent', '#60a5fa')}; }}"
+            )
+        else:
+            acc = self._palette.get("accent", "#60a5fa")
+            self.btn_global_min.setStyleSheet(
+                f"QPushButton {{ color: {acc}; font-size: {self._px_sm}px; font-weight: 700; "
+                f"background: transparent; border: 1px solid {acc}; border-radius: 5px; padding: 3px 6px; min-height: 0px; }}"
+            )
+
+    def _focus_global_min(self) -> None:
+        self.pitch.clear_focus()
+        self._set_rail_visual(self._min_pos_rating, "")
+
+    def _on_apply_clicked(self) -> None:
+        self.sp_fam.interpretText()
+        self.accept()
+
+    def _on_pitch_focused(self, pos_lbl: str, rating: int) -> None:
+        if pos_lbl and rating > 0:
+            self._set_rail_visual(rating, pos_lbl)
+        else:
+            self._set_rail_visual(self._min_pos_rating, "")
+
+    def _apply_rail_user_change(self, val: int) -> None:
+        v = max(1, min(20, int(val)))
+        foc = self.pitch.focused_pos()
+        if foc:
+            self.pitch.set_focused_rating(v)
+            self._set_rail_visual(v, foc)
+        else:
+            self._min_pos_rating = v
+            self._min_pos_changed = True
+            self._set_rail_visual(v, "")
+        self._update_footer()
+
+    def _on_slider_changed(self, val: int) -> None:
+        if self._syncing_rail:
+            return
+        self._apply_rail_user_change(val)
+
+    def _on_spin_changed(self, val: int) -> None:
+        if self._syncing_rail:
+            return
+        self._apply_rail_user_change(val)
+
+    def _on_clear(self) -> None:
+        self.pitch.clear_all()
+        self._set_rail_visual(self._min_pos_rating, "")
+        self._update_footer()
+
+    def _update_footer(self) -> None:
+        pm = self.pitch.pos_mins()
+        if not pm:
+            self.lbl_summary.setText("Click jersey to cycle · Right-click clear")
+        elif len(pm) == 1:
+            k, v = next(iter(pm.items()))
+            deg, _ = familiarity_degree_info(v)
+            self.lbl_summary.setText(f"{_PITCH_SHORT_TAG.get(k, k)} · {deg} ({v}+)")
+        else:
+            self.lbl_summary.setText(f"{len(pm)} positions selected")
+
+    def selected_position_mins(self) -> dict[str, int]:
+        return self.pitch.pos_mins()
+
+    def min_position_rating(self) -> int:
+        return self._min_pos_rating
+
+    def min_position_rating_changed(self) -> bool:
+        return self._min_pos_changed and (self._min_pos_rating != self._initial_min_pos)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._on_apply_clicked()
+            return
+        super().keyPressEvent(event)
+
+
+# ─────────────────────────────────────────────────────────────────────
 # 2. Quick & Advanced Filters + Saved "Quick Filter Filters"
 # ─────────────────────────────────────────────────────────────────────
 class QuickFiltersDialog(QDialog):
@@ -834,6 +1600,8 @@ class QuickFiltersDialog(QDialog):
         blay.setSpacing(10)
 
         # Helper: compact paired [Min] – [Max] widget
+        self._range_pairs: list[tuple[QLineEdit, QLineEdit, str | None, str, str]] = []
+
         def _make_range_pair(
             parent_w: QWidget,
             k_min: str,
@@ -854,15 +1622,8 @@ class QuickFiltersDialog(QDialog):
             le_max.setMinimumWidth(46)
             le_min.setAlignment(Qt.AlignmentFlag.AlignCenter)
             le_max.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            hidden = bool(priv_col and is_col_hidden_by_privacy(priv_col, self.privacy))
-            if hidden:
-                le_min.setEnabled(False)
-                le_max.setEnabled(False)
-                le_min.setPlaceholderText("Hidden")
-                le_max.setPlaceholderText("Hidden")
-            else:
-                le_min.setPlaceholderText(ph_min)
-                le_max.setPlaceholderText(ph_max)
+            self._range_pairs.append((le_min, le_max, priv_col, ph_min, ph_max))
+            self._apply_range_pair_privacy(le_min, le_max, priv_col, ph_min, ph_max)
             dash = QLabel("–", wrap)
             dash.setObjectName("MutedLabel")
             hl.addWidget(le_min, 1)
@@ -1090,7 +1851,7 @@ class QuickFiltersDialog(QDialog):
                 lbl.setObjectName("MutedLabel")
                 lbl.setMinimumWidth(112)
                 k_min, k_max = _legacy_attr_keys.get(aname, (f"attr:{aname}:min", f"attr:{aname}:max"))
-                priv_k = None if aname == "Determination" else f"attr:{aname}"
+                priv_k = "det" if aname == "Determination" else f"attr:{aname}"
                 pair = _make_range_pair(cell, k_min, k_max, summary_label=aname, priv_col=priv_k)
                 cl.addWidget(lbl)
                 cl.addWidget(pair, 1)
@@ -1267,6 +2028,41 @@ class QuickFiltersDialog(QDialog):
             dlg.deleteLater()
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
+    def _apply_range_pair_privacy(
+        self,
+        le_min: QLineEdit,
+        le_max: QLineEdit,
+        priv_col: str | None,
+        ph_min: str,
+        ph_max: str,
+    ) -> None:
+        hidden = bool(priv_col and is_col_hidden_by_privacy(priv_col, self.privacy))
+        masked = bool(not hidden and priv_col and is_col_masked_by_privacy(priv_col, self.privacy, self._scope))
+        if hidden or masked:
+            le_min.setEnabled(False)
+            le_max.setEnabled(False)
+            ph = "Hidden" if hidden else "Masked"
+            le_min.setPlaceholderText(ph)
+            le_max.setPlaceholderText(ph)
+            tip = (
+                "Disabled while Attribute Masking is active for external players (switch scope to My Club or adjust Settings → Privacy)."
+                if masked
+                else ""
+            )
+            le_min.setToolTip(tip)
+            le_max.setToolTip(tip)
+        else:
+            le_min.setEnabled(True)
+            le_max.setEnabled(True)
+            le_min.setPlaceholderText(ph_min)
+            le_max.setPlaceholderText(ph_max)
+            le_min.setToolTip("")
+            le_max.setToolTip("")
+
+    def _refresh_privacy_field_states(self) -> None:
+        for le_min, le_max, priv_col, ph_min, ph_max in getattr(self, "_range_pairs", ()):
+            self._apply_range_pair_privacy(le_min, le_max, priv_col, ph_min, ph_max)
+
     def _apply_spec(self, key: str) -> None:
         for le in self._fields.values():
             le.clear()
@@ -1278,9 +2074,12 @@ class QuickFiltersDialog(QDialog):
         self._set_combo(self.cb_eu, "")
         self._set_combo(self.cb_rc_mode, "")
         self._set_combo(self.cb_gender, "exclude_women")
+        self._set_combo(self.cb_skill_mode, "all")
         self._selected_skill_ids = []
         self._update_skills_btn()
-        if key == "wonderkid":
+        if key == "reset":
+            self._pos_str = ""
+        elif key == "wonderkid":
             self._fields["age_max"].setText("21")
             if self._fields["pa_min"].isEnabled():
                 self._fields["pa_min"].setText("145")
@@ -1340,11 +2139,12 @@ class QuickFiltersDialog(QDialog):
         try:
             res = self.state.load_quick_filter(name)
             data = res.get("filter", {})
-            self._load_values(data.get("adv_filters", {}), data.get("fields", {}))
-            if data.get("scope"):
+            if data.get("scope") in ("my_club", "all"):
                 self._scope = str(data["scope"])
             if "pos" in data:
                 self._pos_str = str(data.get("pos") or "")
+            self._refresh_privacy_field_states()
+            self._load_values(data.get("adv_filters", {}), data.get("fields", {}))
         except Exception as exc:
             QMessageBox.warning(self, "Load Failed", str(exc))
 
@@ -1595,6 +2395,9 @@ class ConfigsDialog(QDialog):
         lay.addLayout(top)
 
         self.list_w = QListWidget(self)
+        self.list_w.setMouseTracking(True)
+        self.list_w.viewport().setMouseTracking(True)
+        self.list_w.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         lay.addWidget(self.list_w, 1)
 
         row = QHBoxLayout()
@@ -1638,14 +2441,19 @@ class ConfigsDialog(QDialog):
         name = self.le_new.text().strip()
         if not name:
             return
-        res = self.state.save_profile(name, self._current_view_fn(), overwrite=False)
-        if not res.get("ok") and res.get("exists"):
-            if QMessageBox.question(self, "Overwrite?", f"Config '{name}' already exists. Overwrite it?") == QMessageBox.StandardButton.Yes:
-                res = self.state.save_profile(name, self._current_view_fn(), overwrite=True)
-        if res.get("ok"):
-            self.le_new.clear()
-            self._refresh()
-            self.profilesChanged.emit()
+        try:
+            res = self.state.save_profile(name, self._current_view_fn(), overwrite=False)
+            if not res.get("ok") and res.get("exists"):
+                if QMessageBox.question(self, "Overwrite?", f"Config '{name}' already exists. Overwrite it?") == QMessageBox.StandardButton.Yes:
+                    res = self.state.save_profile(name, self._current_view_fn(), overwrite=True)
+            if res.get("ok"):
+                self.le_new.clear()
+                self._refresh()
+                self.profilesChanged.emit()
+            elif res.get("error"):
+                QMessageBox.warning(self, "Save Failed", str(res["error"]))
+        except Exception as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
 
     def _load_sel(self) -> None:
         name = self._selected_name()
@@ -1663,10 +2471,13 @@ class ConfigsDialog(QDialog):
         name = self._selected_name()
         if not name:
             return
-        self.state.save_profile(name, self._current_view_fn(), overwrite=True)
-        self._refresh()
-        self.profilesChanged.emit()
-        QMessageBox.information(self, "Updated", f"Config '{name}' updated with current layout & settings.")
+        try:
+            self.state.save_profile(name, self._current_view_fn(), overwrite=True)
+            self._refresh()
+            self.profilesChanged.emit()
+            QMessageBox.information(self, "Updated", f"Config '{name}' updated with current layout & settings.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Update Failed", str(exc))
 
     def _rename_sel(self) -> None:
         old = self._selected_name()
@@ -1675,20 +2486,26 @@ class ConfigsDialog(QDialog):
         new, ok = QInputDialog.getText(self, "Rename Config", f"New name for '{old}':", text=old)
         if not ok or not new.strip():
             return
-        res = self.state.rename_profile(old, new.strip(), overwrite=False)
-        if not res.get("ok"):
-            QMessageBox.warning(self, "Rename Failed", str(res.get("error") or "Error"))
-        self._refresh()
-        self.profilesChanged.emit()
+        try:
+            res = self.state.rename_profile(old, new.strip(), overwrite=False)
+            if not res.get("ok"):
+                QMessageBox.warning(self, "Rename Failed", str(res.get("error") or "Error"))
+            self._refresh()
+            self.profilesChanged.emit()
+        except Exception as exc:
+            QMessageBox.warning(self, "Rename Failed", str(exc))
 
     def _toggle_auto(self) -> None:
         name = self._selected_name()
         if not name:
             return
-        cur_def = str(self.state.config.get("default_profile", "")).strip()
-        self.state.set_default_profile("" if cur_def == name else name)
-        self._refresh()
-        self.profilesChanged.emit()
+        try:
+            cur_def = str(self.state.config.get("default_profile", "")).strip()
+            self.state.set_default_profile("" if cur_def == name else name)
+            self._refresh()
+            self.profilesChanged.emit()
+        except Exception as exc:
+            QMessageBox.warning(self, "Auto-Load Failed", str(exc))
 
     def _delete_sel(self) -> None:
         name = self._selected_name()
@@ -1696,9 +2513,12 @@ class ConfigsDialog(QDialog):
             return
         if QMessageBox.question(self, "Delete Config", f"Delete saved config '{name}'?") != QMessageBox.StandardButton.Yes:
             return
-        self.state.delete_profile(name)
-        self._refresh()
-        self.profilesChanged.emit()
+        try:
+            self.state.delete_profile(name)
+            self._refresh()
+            self.profilesChanged.emit()
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -2881,4 +3701,385 @@ class UpdatesDialog(QDialog):
     def closeEvent(self, event: Any) -> None:
         self._detach_worker()
         super().closeEvent(event)
+
+
+# ─────────────────────────────────────────────────────────────────────
+# 7. Report Bug Dialog (Direct GitHub Issue via Cloudflare Worker + Offline Fallback)
+# ─────────────────────────────────────────────────────────────────────
+_ACTIVE_BUG_WORKERS: set[QThread] = set()
+
+
+class _BugSubmitWorker(QThread):
+    finishedOk = Signal(object)
+    finishedErr = Signal(str)
+
+    def __init__(self, state: Any, payload: dict[str, Any], parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._state = state
+        self._payload = payload
+
+    def run(self) -> None:
+        try:
+            if self._state is not None and hasattr(self._state, "submit_bug_report"):
+                res = self._state.submit_bug_report(**self._payload)
+            else:
+                res = _bug_stats.submit_bug_report(**self._payload)
+            self.finishedOk.emit(res)
+        except Exception as exc:
+            self.finishedErr.emit(str(exc))
+
+
+class ReportBugDialog(QDialog):
+    """Proper in-app bug reporter submitting sanitized reports via Cloudflare Worker -> GitHub Issues."""
+
+    def __init__(
+        self,
+        state: Any,
+        status_payload: dict[str, Any] | None = None,
+        *,
+        zoom_pct: int = 100,
+        prefill_category: str = "",
+        prefill_title: str = "",
+        prefill_description: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Report a Bug — FMPYTHONSCOUT")
+        screen = parent.screen() if parent is not None else None
+        if screen is not None:
+            av = screen.availableGeometry()
+            self.resize(min(680, av.width() - 48), min(640, av.height() - 56))
+        else:
+            self.resize(660, 620)
+        self.setMinimumSize(520, 480)
+
+        self.state = state
+        self._status = status_payload if isinstance(status_payload, dict) else {}
+        self._zoom_pct = int(zoom_pct)
+        self._worker: _BugSubmitWorker | None = None
+        self._created_url: str = ""
+        self._diag_full: dict[str, Any] = _bug_stats.collect_diagnostics(
+            self.state, self._status, zoom_pct=self._zoom_pct, include_errors=True
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        title_lbl = QLabel("Report a Bug", self)
+        title_lbl.setObjectName("BrandTitle")
+        sub_lbl = QLabel(
+            "Submits a bug report directly to the FMPYTHONSCOUT issue tracker — no GitHub account required.",
+            self,
+        )
+        sub_lbl.setObjectName("MutedLabel")
+        sub_lbl.setWordWrap(True)
+        root.addWidget(title_lbl)
+        root.addWidget(sub_lbl)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body = QWidget(scroll)
+        blay = QVBoxLayout(body)
+        blay.setContentsMargins(0, 2, 6, 4)
+        blay.setSpacing(10)
+
+        # Category + Title row
+        top_grid = QGridLayout()
+        top_grid.setHorizontalSpacing(10)
+        top_grid.setVerticalSpacing(6)
+        lbl_cat = QLabel("Category:", body)
+        lbl_cat.setObjectName("MutedLabel")
+        self.cb_category = QComboBox(body)
+        for cat in _bug_stats.BUG_CATEGORIES:
+            self.cb_category.addItem(cat, cat)
+        if prefill_category:
+            idx = self.cb_category.findData(prefill_category)
+            if idx >= 0:
+                self.cb_category.setCurrentIndex(idx)
+
+        lbl_title = QLabel("Summary *:", body)
+        lbl_title.setObjectName("MutedLabel")
+        self.le_title = QLineEdit(body)
+        self.le_title.setMaxLength(140)
+        self.le_title.setPlaceholderText("Short summary (e.g. 'Drawer shows wrong position badge for AML')")
+        if prefill_title:
+            self.le_title.setText(prefill_title[:140])
+
+        top_grid.addWidget(lbl_cat, 0, 0)
+        top_grid.addWidget(self.cb_category, 0, 1)
+        top_grid.addWidget(lbl_title, 1, 0)
+        top_grid.addWidget(self.le_title, 1, 1)
+        top_grid.setColumnStretch(1, 1)
+        blay.addLayout(top_grid)
+
+        # Description
+        lbl_desc = QLabel("What happened? *:", body)
+        lbl_desc.setObjectName("MutedLabel")
+        self.te_desc = QPlainTextEdit(body)
+        self.te_desc.setPlaceholderText("Describe the issue clearly — what were you doing and what went wrong?")
+        self.te_desc.setMinimumHeight(92)
+        if prefill_description:
+            self.te_desc.setPlainText(prefill_description)
+        blay.addWidget(lbl_desc)
+        blay.addWidget(self.te_desc)
+
+        # Steps to reproduce
+        lbl_steps = QLabel("Steps to reproduce (optional):", body)
+        lbl_steps.setObjectName("MutedLabel")
+        self.te_steps = QPlainTextEdit(body)
+        self.te_steps.setPlaceholderText("1. Load save…\n2. Open…\n3. Click…")
+        self.te_steps.setMinimumHeight(64)
+        self.te_steps.setMaximumHeight(110)
+        blay.addWidget(lbl_steps)
+        blay.addWidget(self.te_steps)
+
+        # Expected + Contact
+        opt_grid = QGridLayout()
+        opt_grid.setHorizontalSpacing(10)
+        opt_grid.setVerticalSpacing(6)
+        lbl_exp = QLabel("Expected:", body)
+        lbl_exp.setObjectName("MutedLabel")
+        self.le_expected = QLineEdit(body)
+        self.le_expected.setMaxLength(400)
+        self.le_expected.setPlaceholderText("Optional — what should have happened instead?")
+
+        lbl_contact = QLabel("Contact:", body)
+        lbl_contact.setObjectName("MutedLabel")
+        self.le_contact = QLineEdit(body)
+        self.le_contact.setMaxLength(120)
+        self.le_contact.setPlaceholderText("Optional — GitHub @handle, Discord, or email for follow-up")
+
+        opt_grid.addWidget(lbl_exp, 0, 0)
+        opt_grid.addWidget(self.le_expected, 0, 1)
+        opt_grid.addWidget(lbl_contact, 1, 0)
+        opt_grid.addWidget(self.le_contact, 1, 1)
+        opt_grid.setColumnStretch(1, 1)
+        blay.addLayout(opt_grid)
+
+        # Safe Diagnostics card
+        dcard = QFrame(body)
+        dcard.setObjectName("Card")
+        dlay = QVBoxLayout(dcard)
+        dlay.setContentsMargins(12, 10, 12, 10)
+        dlay.setSpacing(6)
+
+        dhdr = QHBoxLayout()
+        self.chk_diag = QCheckBox("Attach sanitized app & system diagnostics (no paths, usernames, or save names)", dcard)
+        self.chk_diag.setChecked(True)
+        self.chk_diag.toggled.connect(self._sync_diag_preview)
+        self.btn_toggle_prev = QPushButton("Preview ▾", dcard)
+        self.btn_toggle_prev.setCheckable(True)
+        self.btn_toggle_prev.toggled.connect(self._toggle_preview)
+        dhdr.addWidget(self.chk_diag, 1)
+        dhdr.addWidget(self.btn_toggle_prev)
+        dlay.addLayout(dhdr)
+
+        has_errs = bool(str(self._diag_full.get("recent_errors") or "").strip())
+        err_lbl = (
+            "Include recent in-app error tracebacks (captured automatically, paths scrubbed)"
+            if has_errs
+            else "Include recent in-app error tracebacks (none recorded this session)"
+        )
+        self.chk_errs = QCheckBox(err_lbl, dcard)
+        self.chk_errs.setChecked(has_errs)
+        self.chk_errs.setEnabled(has_errs)
+        self.chk_errs.toggled.connect(self._sync_diag_preview)
+        dlay.addWidget(self.chk_errs)
+
+        self.te_diag_preview = QPlainTextEdit(dcard)
+        self.te_diag_preview.setReadOnly(True)
+        self.te_diag_preview.setMinimumHeight(96)
+        self.te_diag_preview.setMaximumHeight(150)
+        self.te_diag_preview.hide()
+        dlay.addWidget(self.te_diag_preview)
+
+        blay.addWidget(dcard)
+        blay.addStretch(1)
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+
+        # Status / Result strip
+        self.status_card = QFrame(self)
+        self.status_card.setObjectName("Card")
+        slay = QHBoxLayout(self.status_card)
+        slay.setContentsMargins(12, 8, 12, 8)
+        slay.setSpacing(8)
+        self.lbl_status = QLabel("", self.status_card)
+        self.lbl_status.setWordWrap(True)
+        self.btn_open_issue = QPushButton("Open Issue in Browser", self.status_card)
+        self.btn_open_issue.setProperty("variant", "primary")
+        self.btn_open_issue.clicked.connect(self._open_created_issue)
+        self.btn_open_issue.hide()
+        slay.addWidget(self.lbl_status, 1)
+        slay.addWidget(self.btn_open_issue)
+        self.status_card.hide()
+        root.addWidget(self.status_card)
+
+        # Footer action bar
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.btn_copy = QPushButton("Copy Markdown", self)
+        self.btn_copy.setToolTip("Copy the formatted bug report and diagnostics to your clipboard")
+        self.btn_copy.clicked.connect(self._copy_markdown)
+        self.btn_gh_fallback = QPushButton("Open on GitHub", self)
+        self.btn_gh_fallback.setToolTip("Open a pre-filled GitHub New Issue form in your browser")
+        self.btn_gh_fallback.clicked.connect(self._open_github_fallback)
+
+        self.btn_cancel = QPushButton("Cancel", self)
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_submit = QPushButton("Submit Bug Report", self)
+        self.btn_submit.setProperty("variant", "primary")
+        self.btn_submit.clicked.connect(self._submit)
+
+        foot.addWidget(self.btn_copy)
+        foot.addWidget(self.btn_gh_fallback)
+        foot.addStretch(1)
+        foot.addWidget(self.btn_cancel)
+        foot.addWidget(self.btn_submit)
+        root.addLayout(foot)
+
+        self._sync_diag_preview()
+        self.le_title.setFocus()
+
+    def _active_diagnostics(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.chk_diag.isChecked():
+            for k, v in self._diag_full.items():
+                if k != "recent_errors":
+                    out[k] = v
+        if self.chk_errs.isChecked() and self._diag_full.get("recent_errors"):
+            out["recent_errors"] = self._diag_full["recent_errors"]
+        return out
+
+    def _sync_diag_preview(self) -> None:
+        diag = self._active_diagnostics()
+        if not diag:
+            self.te_diag_preview.setPlainText("(No diagnostics attached)")
+            return
+        lines = [f"{k}: {v}" for k, v in diag.items() if k != "recent_errors" and v not in (None, "")]
+        if diag.get("recent_errors"):
+            lines.append("")
+            lines.append("--- Recent In-App Errors ---")
+            lines.append(str(diag["recent_errors"]))
+        self.te_diag_preview.setPlainText("\n".join(lines))
+
+    def _toggle_preview(self, checked: bool) -> None:
+        self.te_diag_preview.setVisible(bool(checked))
+        self.btn_toggle_prev.setText("Hide Preview ▴" if checked else "Preview ▾")
+
+    def _build_payload(self) -> dict[str, Any]:
+        return {
+            "category": str(self.cb_category.currentData() or "Other"),
+            "title": self.le_title.text().strip(),
+            "description": self.te_desc.toPlainText().strip(),
+            "steps": self.te_steps.toPlainText().strip(),
+            "expected": self.le_expected.text().strip(),
+            "contact": self.le_contact.text().strip(),
+            "diagnostics": self._active_diagnostics(),
+        }
+
+    def _show_status(self, text: str, *, kind: str = "info", issue_url: str = "") -> None:
+        self._created_url = issue_url
+        self.lbl_status.setText(text)
+        is_light = self.palette().window().color().lightness() > 140
+        if kind == "ok":
+            fg = "#15803d" if is_light else "#4ade80"
+        elif kind == "err":
+            fg = "#dc2626" if is_light else "#f87171"
+        else:
+            fg = "#1d4ed8" if is_light else "#93c5fd"
+        self.lbl_status.setStyleSheet(f"color: {fg}; font-weight: 600;")
+        self.btn_open_issue.setVisible(bool(issue_url))
+        self.status_card.show()
+
+    def _copy_markdown(self) -> None:
+        p = self._build_payload()
+        md = _bug_stats.format_bug_report_markdown(**p)
+        QGuiApplication.clipboard().setText(md)
+        self._show_status("Copied formatted bug report to clipboard.", kind="info")
+
+    def _open_github_fallback(self) -> None:
+        p = self._build_payload()
+        url = _bug_stats.build_github_fallback_url(**p)
+        QDesktopServices.openUrl(QUrl(url))
+
+    def _open_created_issue(self) -> None:
+        if self._created_url:
+            QDesktopServices.openUrl(QUrl(self._created_url))
+
+    def _set_busy(self, busy: bool) -> None:
+        for w in (
+            self.cb_category, self.le_title, self.te_desc, self.te_steps,
+            self.le_expected, self.le_contact, self.chk_diag, self.btn_submit,
+        ):
+            w.setEnabled(not busy)
+        if not busy:
+            self.chk_errs.setEnabled(bool(str(self._diag_full.get("recent_errors") or "").strip()))
+        else:
+            self.chk_errs.setEnabled(False)
+        self.btn_submit.setText("Submitting…" if busy else "Submit Bug Report")
+
+    def _submit(self) -> None:
+        payload = self._build_payload()
+        if len(payload["title"]) < 4:
+            self._show_status("Please enter a short summary (at least 4 characters).", kind="err")
+            self.le_title.setFocus()
+            return
+        if len(payload["description"]) < 10:
+            self._show_status("Please describe what happened (at least 10 characters).", kind="err")
+            self.te_desc.setFocus()
+            return
+
+        self._set_busy(True)
+        self._show_status("Sending bug report…", kind="info")
+        self._detach_worker()
+        w = _BugSubmitWorker(self.state, payload)
+        w.finishedOk.connect(self._on_submit_ok)
+        w.finishedErr.connect(self._on_submit_err)
+        w.finished.connect(lambda _w=w: (_ACTIVE_BUG_WORKERS.discard(_w), _w.deleteLater()))
+        _ACTIVE_BUG_WORKERS.add(w)
+        self._worker = w
+        w.start()
+
+    def _on_submit_ok(self, res: dict[str, Any]) -> None:
+        self._worker = None
+        num = int(res.get("issue_number") or 0)
+        url = str(res.get("issue_url") or "")
+        msg = f"Thank you! Bug report submitted as GitHub Issue #{num}." if num else "Thank you! Bug report submitted."
+        self._show_status(msg, kind="ok", issue_url=url)
+        self.btn_submit.setText("Submitted")
+        self.btn_submit.setEnabled(False)
+        self.btn_cancel.setText("Close")
+
+    def _on_submit_err(self, err: str) -> None:
+        self._worker = None
+        self._set_busy(False)
+        self._show_status(
+            f"Could not submit automatically: {err} — you can click 'Open on GitHub' or 'Copy Markdown' below.",
+            kind="err",
+        )
+
+    def _detach_worker(self) -> None:
+        w = self._worker
+        self._worker = None
+        if w is not None:
+            try:
+                w.finishedOk.disconnect(self._on_submit_ok)
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                w.finishedErr.disconnect(self._on_submit_err)
+            except (RuntimeError, TypeError):
+                pass
+
+    def done(self, r: int) -> None:
+        self._detach_worker()
+        super().done(r)
+
+    def closeEvent(self, event: Any) -> None:
+        self._detach_worker()
+        super().closeEvent(event)
+
 

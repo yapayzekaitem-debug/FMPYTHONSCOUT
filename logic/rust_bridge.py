@@ -18,16 +18,19 @@ LOGIC_DIR = Path(__file__).resolve().parent
 # Primary path inside logic/data/native/ is synced automatically by v1.0.0/v1.0.1+ in-app updaters.
 NATIVE_DIRS: tuple[Path, ...] = (LOGIC_DIR / "data" / "native", LOGIC_DIR / "native")
 
-_EXPECTED_CORE_VERSION = 103
+_EXPECTED_CORE_VERSION = 104
 
 PLAYER_ROW_STRUCT = struct.Struct("<Qq5Ii4I2i11Ii8H19B5x")
 SEASON_STAT_STRUCT = struct.Struct("<6Id")
 
 _PACK_PLAN_HDR = struct.Struct("<ddH").pack
 _PACK_ATTR_ITEM = struct.Struct("<Bd21d").pack
-_PACK_PA_ITEM = struct.Struct("<BdBB21d21d").pack
 _PACK_OPT_SINGLE = struct.Struct("<BBd21d").pack
 _PACK_OPT_WF = struct.Struct("<BBBd21d").pack
+_PACK_OPT_POS_FAM = struct.Struct("<BHd21d").pack
+_PACK_SYN_HDR = struct.Struct("<dBB").pack
+_PACK_SYN_TERM = struct.Struct("<BBH21d").pack
+_PACK_20D = struct.Struct("<20d").pack
 _PACK_U8 = struct.Struct("<B").pack
 _PACK_U16 = struct.Struct("<H").pack
 _PACK_DEV_HDR = struct.Struct("<BBd").pack
@@ -77,6 +80,7 @@ def _load_native_core() -> Any | None:
 
             lib.fm_eval_role_plans.argtypes = [
                 ctypes.c_char_p,   # attr_ptr (*const u8)
+                ctypes.c_char_p,   # pos_ptr (*const u8)
                 ctypes.c_char_p,   # dense_ptr (*const u8)
                 ctypes.c_size_t,   # n_players
                 ctypes.c_char_p,   # plans_blob_ptr (*const u8)
@@ -225,16 +229,10 @@ def _pack_single_plan(spec: tuple[Any, ...]) -> bytes:
         _SINGLE_PLAN_CACHE.move_to_end(spec)
         return cached
 
-    vec_items, pac_acc, prof_item, sport_item, wf_item, denom, min_cov = spec
+    vec_items, synergies, prof_item, sport_item, wf_item, pos_fam_item, denom, min_cov = spec
     parts: list[bytes] = [_PACK_PLAN_HDR(float(denom), float(min_cov), len(vec_items))]
     for idx, weight, table in vec_items:
         parts.append(_PACK_ATTR_ITEM(int(idx), float(weight), *table[:21]))
-
-    if pac_acc is not None:
-        w_syn, pac_idx, acc_idx, pac_s, acc_s = pac_acc
-        parts.append(_PACK_PA_ITEM(1, float(w_syn), int(pac_idx), int(acc_idx), *pac_s[:21], *acc_s[:21]))
-    else:
-        parts.append(_PACK_U8(0))
 
     if prof_item is not None:
         p_idx, w_p, t_p = prof_item
@@ -253,6 +251,21 @@ def _pack_single_plan(spec: tuple[Any, ...]) -> bytes:
         parts.append(_PACK_OPT_WF(1, int(lf_idx), int(rf_idx), float(w_wf), *t_wf[:21]))
     else:
         parts.append(_PACK_U8(0))
+
+    if pos_fam_item is not None:
+        pmask, w_pf, t_pf = pos_fam_item
+        parts.append(_PACK_OPT_POS_FAM(1, int(pmask), float(w_pf), *t_pf[:21]))
+    else:
+        parts.append(_PACK_U8(0))
+
+    parts.append(_PACK_U16(len(synergies)))
+    for w_syn, out_curve, syn_terms in synergies:
+        has_oc = 1 if out_curve is not None else 0
+        parts.append(_PACK_SYN_HDR(float(w_syn), has_oc, len(syn_terms)))
+        if out_curve is not None:
+            parts.append(_PACK_20D(*out_curve[:20]))
+        for kind, idx, pmask, shape21 in syn_terms:
+            parts.append(_PACK_SYN_TERM(int(kind), int(idx), int(pmask), *shape21[:21]))
 
     blob = b"".join(parts)
     _SINGLE_PLAN_CACHE[spec] = blob
@@ -428,6 +441,7 @@ def eval_role_plans_rust(
     rc = int(
         _LIB.fm_eval_role_plans(
             slab.attr_buf,
+            slab.pos_buf,
             slab.dense_attr,
             n,
             p_blob,

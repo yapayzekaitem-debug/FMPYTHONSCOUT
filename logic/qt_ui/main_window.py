@@ -34,11 +34,14 @@ from PySide6.QtWidgets import (
 )
 
 import analyze as core_analyze
+from dwrs import familiarity_degree_info
+from exporter_io import _read_text_with_fallback
 from qt_ui.columns import (
     COL_PRESETS,
     ColDef,
     build_col_catalog,
     col_tooltip_parts,
+    format_tooltip_html,
     is_col_hidden_by_privacy,
     nation_display_name,
     parse_height_bound,
@@ -49,9 +52,14 @@ from qt_ui.dialogs import (
     ColumnsDialog,
     ConfigsDialog,
     MultiSelectDialog,
+    PositionsPitchPopup,
     QuickFiltersDialog,
+    ReportBugDialog,
     SetupWizardDialog,
     UpdatesDialog,
+    _PITCH_SHORT_TAG,
+    format_position_spec_str,
+    parse_position_spec_str,
 )
 from qt_ui.drawer import PlayerDrawer
 from qt_ui.settings_dialog import SettingsDialog
@@ -157,10 +165,12 @@ class ExportCsvDialog(QDialog):
         b_up = QPushButton("Upload File(s)…", self)
         b_del = QPushButton("Delete Selected File", self)
         b_del.setProperty("variant", "danger")
+        self.btn_del = b_del
         b_none = QPushButton("None (Full Save)", self)
         b_up.clicked.connect(self._upload_files)
         b_del.clicked.connect(self._delete_selected)
         b_none.clicked.connect(self._clear_all)
+        self.list_w.currentItemChanged.connect(lambda *_: self._sync_delete_btn())
         row1.addWidget(b_up)
         row1.addWidget(b_del)
         row1.addStretch(1)
@@ -180,6 +190,18 @@ class ExportCsvDialog(QDialog):
 
         self._refresh()
 
+    def _sync_delete_btn(self) -> None:
+        it = self.list_w.currentItem()
+        p = str(it.data(Qt.ItemDataRole.UserRole) or "") if it is not None else ""
+        is_csv = bool(p) and Path(p).suffix.lower() == ".csv"
+        self.btn_del.setEnabled(is_csv)
+        if not p:
+            self.btn_del.setToolTip("Select a .csv export file in the list to delete it.")
+        elif not is_csv:
+            self.btn_del.setToolTip("Only .csv export files can be deleted here (HTML exports are read-only).")
+        else:
+            self.btn_del.setToolTip(f"Permanently delete '{Path(p).name}'")
+
     def _refresh(self) -> None:
         payload = self.state.exports_payload()
         active_paths = {str(Path(p).resolve()).lower() for p in (self.state.active_export_paths or [])}
@@ -193,6 +215,7 @@ class ExportCsvDialog(QDialog):
             checked = str(Path(p).resolve()).lower() in active_paths
             it.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
             self.list_w.addItem(it)
+        self._sync_delete_btn()
 
     def _upload_files(self) -> None:
         cfg = self.state.config if hasattr(self.state, "config") and isinstance(self.state.config, dict) else {}
@@ -207,7 +230,7 @@ class ExportCsvDialog(QDialog):
         if not paths:
             return
         try:
-            items = [(Path(p).name, Path(p).read_text(encoding="utf-8", errors="replace")) for p in paths]
+            items = [(Path(p).name, _read_text_with_fallback(Path(p))) for p in paths]
             self.state.set_export_uploads(items)
             self.changed = True
             self.accept()
@@ -418,10 +441,14 @@ class ScoutMainWindow(QMainWindow):
         self.simplify_roles: bool = default_simp
         self.currency: str = str(cfg.get("currency") or "EUR")
         self.zoom_pct: int = 100
+        self.main_scroll_speed: int = 100
+        self.drawer_scroll_speed: int = 100
         self.total_matched: int = 0
 
         self.scope: str = "my_club" if self.status.get("save") else "all"
+        self._search_text: str = ""
         self.selected_positions: list[str] = []
+        self.selected_position_mins: dict[str, int] = {}
         self.target_roles: list[str] = []
         self.sort_bys: list[str] = ["proj_ca"]
         self.sort_dirs: dict[str, str] = {"proj_ca": "desc"}
@@ -499,10 +526,30 @@ class ScoutMainWindow(QMainWindow):
     def _rebuild_col_catalog(self) -> None:
         self.all_cols, self.col_by_key = build_col_catalog(self.status.get("roles", []))
 
-    def _apply_view_dict(self, av: dict[str, Any]) -> None:
+    def _apply_view_dict(self, av: dict[str, Any], *, reset_missing: bool = False) -> None:
         """Apply a saved view or profile dict (supports both Qt keys and legacy v2 profile keys like MAIN.json)."""
-        if not isinstance(av, dict) or not av:
+        if not isinstance(av, dict) or (not av and not reset_missing):
             return
+        if reset_missing:
+            cfg = self.status.get("config", {})
+            self.visible_keys = list(COL_PRESETS["default"])
+            self.col_widths = {}
+            self.width_mode = "fit"
+            self.freeze_first = True
+            self.simplify_roles = str(cfg.get("dwrs", {}).get("rating_mode", "strict")) in ("strict", "positional_blank")
+            self.currency = str(cfg.get("currency") or "EUR")
+            self.zoom_pct = 100
+            self.main_scroll_speed = 100
+            self.drawer_scroll_speed = 100
+            self.scope = "my_club" if self.status.get("save") else "all"
+            self.sort_bys = ["proj_ca"]
+            self.sort_dirs = {"proj_ca": "desc"}
+            self.target_roles = []
+            self._set_position_mins({})
+            self.col_filters = {}
+            self.adv_filters = {"gender_mode": "exclude_women"}
+            self.qf_fields = {}
+            self._search_text = ""
         if isinstance(av.get("visible"), list) and av["visible"]:
             vis = [k for k in av["visible"] if k in self.col_by_key]
             if vis:
@@ -523,6 +570,16 @@ class ScoutMainWindow(QMainWindow):
             self.currency = str(av["currency"])
         if av.get("zoom"):
             self.zoom_pct = max(50, min(200, int(av["zoom"])))
+        if av.get("main_scroll_speed") is not None:
+            try:
+                self.main_scroll_speed = max(25, min(400, int(av["main_scroll_speed"])))
+            except (TypeError, ValueError):
+                pass
+        if av.get("drawer_scroll_speed") is not None:
+            try:
+                self.drawer_scroll_speed = max(25, min(400, int(av["drawer_scroll_speed"])))
+            except (TypeError, ValueError):
+                pass
         raw_sorts = av.get("sort_bys") or av.get("sortKeys")
         if isinstance(raw_sorts, list) and raw_sorts:
             self.sort_bys = [str(s) for s in raw_sorts if str(s).strip()]
@@ -541,14 +598,48 @@ class ScoutMainWindow(QMainWindow):
             self.adv_filters = merged_adv
         if isinstance(av.get("qf_fields"), dict):
             self.qf_fields = {str(k): str(v) for k, v in av["qf_fields"].items() if str(v).strip()}
+        if "search" in av:
+            self._search_text = str(av.get("search") or "").strip()
         qobj = av.get("query")
+        raw_target_roles = av.get("target_roles") if isinstance(av.get("target_roles"), list) else None
         if isinstance(qobj, dict):
             sc = qobj.get("scope")
             if sc in ("my_club", "all"):
                 self.scope = str(sc)
-            pos_raw = str(qobj.get("pos") or "").strip()
-            if pos_raw:
-                self.selected_positions = [p.strip() for p in pos_raw.split(",") if p.strip()]
+            if "pos" in qobj:
+                pos_raw = str(qobj.get("pos") or "").strip()
+                parsed = parse_position_spec_str(pos_raw, default_min=self._min_position_rating()) if pos_raw else {}
+                self._set_position_mins(parsed)
+            if "search" in qobj:
+                self._search_text = str(qobj.get("search") or "").strip()
+            if raw_target_roles is None and isinstance(qobj.get("roles"), list):
+                raw_target_roles = qobj["roles"]
+        if isinstance(raw_target_roles, list):
+            self.target_roles = [str(r) for r in raw_target_roles if f"role:{r}" in self.col_by_key]
+            for rid in self.target_roles:
+                rk = f"role:{rid}"
+                if rk not in self.visible_keys:
+                    self.visible_keys.append(rk)
+
+    def _min_position_rating(self) -> int:
+        try:
+            return max(1, min(20, int(self.status.get("config", {}).get("dwrs", {}).get("min_position_rating", 15))))
+        except (TypeError, ValueError):
+            return 15
+
+    def _set_position_mins(self, pos_mins: dict[str, int]) -> None:
+        self.selected_position_mins = {str(k): max(1, min(20, int(v))) for k, v in (pos_mins or {}).items()}
+        self.selected_positions = list(self.selected_position_mins.keys())
+
+    def _pos_spec_str(self) -> str:
+        if self.selected_position_mins:
+            return format_position_spec_str(self.selected_position_mins)
+        return ",".join(self.selected_positions)
+
+    def _filter_strip_pos_labels(self) -> list[str]:
+        if self.selected_position_mins:
+            return [f"{_PITCH_SHORT_TAG.get(k, k)} {v}+" for k, v in self.selected_position_mins.items()]
+        return list(self.selected_positions)
 
     def _is_backgrounded(self) -> bool:
         if self.isMinimized() or not self.isVisible():
@@ -687,6 +778,8 @@ class ScoutMainWindow(QMainWindow):
         self.btn_pin.setToolTip("Keep FMPYTHONSCOUT floating above FM27")
         self.btn_setup = QPushButton("Setup", bar1)
         self.btn_updates = QPushButton("Updates", bar1)
+        self.btn_report_bug = QPushButton("Report Bug", bar1)
+        self.btn_report_bug.setToolTip("Report a bug or issue directly from FMPYTHONSCOUT")
         self.btn_configs = QPushButton("Configs", bar1)
         self.btn_settings = QPushButton("Settings && Formulas", bar1)
         self.btn_export_csv = QPushButton("Export CSV", bar1)
@@ -695,12 +788,13 @@ class ScoutMainWindow(QMainWindow):
         self.btn_quit = QPushButton("Quit", bar1)
         self.btn_quit.setProperty("variant", "danger")
 
-        for b in (self.btn_pin, self.btn_setup, self.btn_updates, self.btn_configs, self.btn_settings, self.btn_export_csv, self.btn_export_all, self.btn_quit):
+        for b in (self.btn_pin, self.btn_setup, self.btn_updates, self.btn_report_bug, self.btn_configs, self.btn_settings, self.btn_export_csv, self.btn_export_all, self.btn_quit):
             b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
         self.btn_pin.toggled.connect(self._toggle_pin)
         self.btn_setup.clicked.connect(self._open_setup)
         self.btn_updates.clicked.connect(self._open_updates)
+        self.btn_report_bug.clicked.connect(self._open_report_bug)
         self.btn_configs.clicked.connect(self._open_configs)
         self.btn_settings.clicked.connect(self._open_settings)
         self.btn_export_csv.clicked.connect(lambda: self._export_csv(all_roles=False))
@@ -713,6 +807,7 @@ class ScoutMainWindow(QMainWindow):
         l1.addWidget(self.btn_pin)
         l1.addWidget(self.btn_setup)
         l1.addWidget(self.btn_updates)
+        l1.addWidget(self.btn_report_bug)
         l1.addWidget(self.btn_configs)
         l1.addWidget(self.btn_settings)
         l1.addWidget(self.btn_export_csv)
@@ -826,7 +921,9 @@ class ScoutMainWindow(QMainWindow):
         self.le_search.setPlaceholderText("Search name / club / UID…")
         self.le_search.setMinimumWidth(160)
         self.le_search.setMaximumWidth(260)
-        self.le_search.textEdited.connect(lambda: self._search_timer.start())
+        if self._search_text:
+            self.le_search.setText(self._search_text)
+        self.le_search.textEdited.connect(self._on_search_edited)
 
         self.btn_positions = QPushButton("All Positions ▾", bar3)
         self.btn_positions.clicked.connect(self._open_positions_picker)
@@ -849,6 +946,30 @@ class ScoutMainWindow(QMainWindow):
         self.btn_top.setEnabled(False)
         self.btn_top.clicked.connect(self.table_widget_scroll_top)
 
+        ms_tip = "Main Menu Scroll Speed (25%–400%, default 100%)"
+        lbl_ms = QLabel("Main Menu Scroll", bar3)
+        lbl_ms.setObjectName("MutedLabel")
+        lbl_ms.setToolTip(ms_tip)
+        self.sl_main_scroll = QSlider(Qt.Orientation.Horizontal, bar3)
+        self.sl_main_scroll.setRange(25, 400)
+        self.sl_main_scroll.setSingleStep(5)
+        self.sl_main_scroll.setPageStep(25)
+        self.sl_main_scroll.setFixedWidth(58)
+        self.sl_main_scroll.setValue(self.main_scroll_speed)
+        self.sl_main_scroll.setToolTip(ms_tip)
+        self.sl_main_scroll.valueChanged.connect(self._on_main_scroll_slider)
+
+        self.sp_main_scroll = QSpinBox(bar3)
+        self.sp_main_scroll.setRange(25, 400)
+        self.sp_main_scroll.setSingleStep(10)
+        self.sp_main_scroll.setSuffix("%")
+        self.sp_main_scroll.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.sp_main_scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sp_main_scroll.setFixedWidth(68)
+        self.sp_main_scroll.setValue(self.main_scroll_speed)
+        self.sp_main_scroll.setToolTip(ms_tip)
+        self.sp_main_scroll.valueChanged.connect(self._on_main_scroll_spin)
+
         l3.addWidget(self.cb_scope)
         l3.addWidget(self.le_search, 1)
         l3.addWidget(self.btn_positions)
@@ -858,6 +979,9 @@ class ScoutMainWindow(QMainWindow):
         l3.addWidget(self.btn_clear_f)
         l3.addWidget(self.btn_top)
         l3.addStretch(1)
+        l3.addWidget(lbl_ms)
+        l3.addWidget(self.sl_main_scroll)
+        l3.addWidget(self.sp_main_scroll)
         root.addWidget(bar3)
 
         # ═══ MAIN WORKSPACE: Resizable QSplitter (Table + Right Player Drawer) ═══
@@ -885,6 +1009,7 @@ class ScoutMainWindow(QMainWindow):
         self.drawer.rawToggled.connect(self._on_drawer_raw_toggled)
         self.drawer.copyNameRequested.connect(lambda name: self._copy_player_name(name, 0))
         self.drawer.wagePeriodChanged.connect(self._on_drawer_wage_period_changed)
+        self.drawer.scrollSpeedChanged.connect(self._on_drawer_scroll_changed)
 
         self.splitter.addWidget(self.table_widget)
         self.splitter.addWidget(self.drawer)
@@ -907,6 +1032,12 @@ class ScoutMainWindow(QMainWindow):
         sl.addStretch(1)
         root.addWidget(sbar)
 
+        # Subtle greyed-out scrim overlay shown over the main window while Settings & Formulas is open
+        self.modal_backdrop = QWidget(central)
+        self.modal_backdrop.setObjectName("ModalBackdrop")
+        self.modal_backdrop.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.modal_backdrop.hide()
+
         # Loading overlay, Toast label & closeable 10s Update notification banner
         self.overlay = LoadingOverlay(central)
         self.toast_lbl = QLabel("", central)
@@ -922,6 +1053,10 @@ class ScoutMainWindow(QMainWindow):
     def _apply_theme_and_zoom(self) -> None:
         self._palette = resolve_palette(self.status.get("config", {}).get("ui"))
         self.app.setStyleSheet(build_qss(self._palette, self.zoom_pct))
+        if hasattr(self, "modal_backdrop"):
+            is_light = self._palette.get("key") == "daylight"
+            veil = "rgba(15, 23, 42, 84)" if is_light else "rgba(18, 22, 28, 138)"
+            self.modal_backdrop.setStyleSheet(f"QWidget#ModalBackdrop {{ background-color: {veil}; }}")
         self.table_widget.apply_theme(
             self._palette,
             self.zoom_pct,
@@ -940,6 +1075,8 @@ class ScoutMainWindow(QMainWindow):
             height_unit=self._height_unit(),
             wage_period=self.state.get_drawer_wage_period(),
         )
+        self.table_widget.set_scroll_speed(self.main_scroll_speed)
+        self.drawer.set_scroll_speed(self.drawer_scroll_speed)
         if self._active_drawer_uid is not None and self.drawer.isVisible():
             self._open_player_drawer(self._active_drawer_uid)
         self.update_banner.apply_palette(self._palette)
@@ -965,6 +1102,33 @@ class ScoutMainWindow(QMainWindow):
 
     def _on_zoom_spin(self, val: int) -> None:
         self._set_zoom(val)
+
+    def _set_main_scroll_speed(self, pct: int) -> None:
+        pct = max(25, min(400, int(pct)))
+        if pct == self.main_scroll_speed:
+            return
+        self.main_scroll_speed = pct
+        self.sl_main_scroll.blockSignals(True)
+        self.sl_main_scroll.setValue(pct)
+        self.sl_main_scroll.blockSignals(False)
+        self.sp_main_scroll.blockSignals(True)
+        self.sp_main_scroll.setValue(pct)
+        self.sp_main_scroll.blockSignals(False)
+        self.table_widget.set_scroll_speed(pct)
+        self._schedule_view_save()
+
+    def _on_main_scroll_slider(self, val: int) -> None:
+        self._set_main_scroll_speed(val)
+
+    def _on_main_scroll_spin(self, val: int) -> None:
+        self._set_main_scroll_speed(val)
+
+    def _on_drawer_scroll_changed(self, pct: int) -> None:
+        pct = max(25, min(400, int(pct)))
+        if pct == self.drawer_scroll_speed:
+            return
+        self.drawer_scroll_speed = pct
+        self._schedule_view_save()
 
     # ── Startup & Polling ────────────────────────────────────────────
     def _startup_kickoff(self) -> None:
@@ -1132,19 +1296,43 @@ class ScoutMainWindow(QMainWindow):
                 break
         self.cb_currency.blockSignals(False)
 
-        # Scope
+        # Scope & Search
         self.cb_scope.blockSignals(True)
         for i in range(self.cb_scope.count()):
             if self.cb_scope.itemData(i) == self.scope:
                 self.cb_scope.setCurrentIndex(i)
                 break
         self.cb_scope.blockSignals(False)
+        if hasattr(self, "le_search") and self.le_search.text() != self._search_text:
+            self.le_search.blockSignals(True)
+            self.le_search.setText(self._search_text)
+            self.le_search.blockSignals(False)
 
         # Width mode buttons
         self.btn_fit.setChecked(self.width_mode == "fit")
         self.btn_compact.setChecked(self.width_mode == "compact")
         self.btn_auto.setChecked(self.width_mode == "auto")
         self.btn_freeze.setChecked(self.freeze_first)
+
+        if hasattr(self, "sl_zoom") and hasattr(self, "sp_zoom"):
+            self.sl_zoom.blockSignals(True)
+            self.sl_zoom.setValue(max(70, min(160, self.zoom_pct)))
+            self.sl_zoom.blockSignals(False)
+            self.sp_zoom.blockSignals(True)
+            self.sp_zoom.setValue(self.zoom_pct)
+            self.sp_zoom.blockSignals(False)
+
+        if hasattr(self, "sl_main_scroll") and hasattr(self, "sp_main_scroll"):
+            self.sl_main_scroll.blockSignals(True)
+            self.sl_main_scroll.setValue(self.main_scroll_speed)
+            self.sl_main_scroll.blockSignals(False)
+            self.sp_main_scroll.blockSignals(True)
+            self.sp_main_scroll.setValue(self.main_scroll_speed)
+            self.sp_main_scroll.blockSignals(False)
+        if hasattr(self, "table_widget"):
+            self.table_widget.set_scroll_speed(self.main_scroll_speed)
+        if hasattr(self, "drawer"):
+            self.drawer.set_scroll_speed(self.drawer_scroll_speed)
 
         self._sync_export_button()
         self._sync_filter_badges()
@@ -1161,12 +1349,45 @@ class ScoutMainWindow(QMainWindow):
         self.btn_import_csv.style().polish(self.btn_import_csv)
 
     def _sync_filter_badges(self) -> None:
+        min_pos = self._min_position_rating()
+        min_deg, min_col = familiarity_degree_info(min_pos)
         if not self.selected_positions:
             self.btn_positions.setText("All Pos ▾")
-        elif len(self.selected_positions) <= 2:
-            self.btn_positions.setText(",".join(self.selected_positions) + " ▾")
+            self.btn_positions.setProperty("variant", "")
+            self.btn_positions.setToolTip(
+                format_tooltip_html(
+                    f"Positions Filter · Min Familiarity: {min_deg} ({min_pos}+)",
+                    "Click to open the Mini-Pitch position selector.\n"
+                    "Click pitch jerseys to cycle FM familiarity degrees, or drag the right slider to change your saved Min Position Familiarity (1–20).",
+                    title_color=min_col,
+                )
+            )
         else:
-            self.btn_positions.setText(f"Pos ({len(self.selected_positions)}) ▾")
+            if len(self.selected_positions) <= 2:
+                if self.selected_position_mins:
+                    lbls = [f"{_PITCH_SHORT_TAG.get(p, p)} {self.selected_position_mins[p]}+" for p in self.selected_positions if p in self.selected_position_mins]
+                    self.btn_positions.setText(", ".join(lbls) + " ▾")
+                else:
+                    self.btn_positions.setText(",".join(self.selected_positions) + " ▾")
+            else:
+                self.btn_positions.setText(f"Pos ({len(self.selected_positions)}) ▾")
+            self.btn_positions.setProperty("variant", "active")
+            tip_lines: list[str] = []
+            for p in self.selected_positions:
+                mv = self.selected_position_mins.get(p, min_pos)
+                dl, _ = familiarity_degree_info(mv)
+                tip_lines.append(f"• {p}: {dl} ({mv}+)")
+            tip_lines.append("")
+            tip_lines.append(f"Saved Min Position Familiarity: {min_deg} ({min_pos}+)")
+            self.btn_positions.setToolTip(
+                format_tooltip_html(
+                    f"Positions Filter ({len(self.selected_positions)} selected)",
+                    "\n".join(tip_lines),
+                    title_color=min_col,
+                )
+            )
+        self.btn_positions.style().unpolish(self.btn_positions)
+        self.btn_positions.style().polish(self.btn_positions)
 
         if not self.target_roles:
             self.btn_roles.setText("Target Roles ▾")
@@ -1183,28 +1404,45 @@ class ScoutMainWindow(QMainWindow):
         self.btn_filters.style().polish(self.btn_filters)
 
     # ── Table Structure & Query Execution ────────────────────────────
-    def _refresh_table_structure(self, rows: list[dict[str, Any]] | None = None) -> None:
-        cols = self._effective_columns()
-        self.table_widget.set_freeze_first(self.freeze_first)
-        self.table_widget.set_columns_and_rows(
-            cols,
-            list(rows) if rows is not None else None,
-            col_widths=self.col_widths,
-            width_mode=self.width_mode,
-            privacy=self._privacy(),
-            currency=self.currency,
-            eur_rate=self._eur_rate(),
-            existing_filters=self.col_filters,
-            selected_pos=self.selected_positions,
-            height_unit=self._height_unit(),
-        )
-        self.table_widget.model.set_sort_state(self.sort_bys, self.sort_dirs, self.col_filters)
-        self.table_widget.header.viewport().update()
-        self.table_widget.frozen_header.viewport().update()
-        self.btn_columns.setText(f"Columns ({len(cols)})")
+    def _reparse_unit_col_filters(self) -> bool:
+        money_keys = {"value", "wage_yr", "wage_mo", "wage_wk", "release_clause"}
+        changed = False
+        eur_rate = self._eur_rate()
+        h_unit = self._height_unit()
+        for ck, spec in list(self.col_filters.items()):
+            if not isinstance(spec, dict):
+                continue
+            is_money = ck in money_keys
+            is_height = ck == "height_cm"
+            if not (is_money or is_height):
+                continue
+            for raw_k, bound_k in (("min_raw", "min"), ("max_raw", "max")):
+                raw_s = str(spec.get(raw_k) or "").strip()
+                if not raw_s:
+                    continue
+                val = parse_money_bound(raw_s, self.currency, eur_rate) if is_money else parse_height_bound(raw_s, h_unit)
+                if val is not None and spec.get(bound_k) != val:
+                    spec[bound_k] = val
+                    changed = True
+        return changed
 
-    def _build_query_params(self, *, for_export: bool = False) -> dict[str, Any]:
+    def _merged_col_filters(self) -> dict[str, Any]:
         merged_filters = copy.deepcopy(self.col_filters)
+        money_keys = {"value", "wage_yr", "wage_mo", "wage_wk", "release_clause"}
+        eur_rate = self._eur_rate()
+        h_unit = self._height_unit()
+        for ck, spec in merged_filters.items():
+            if not isinstance(spec, dict):
+                continue
+            if ck in money_keys or ck == "height_cm":
+                is_money = ck in money_keys
+                for raw_k, bound_k in (("min_raw", "min"), ("max_raw", "max")):
+                    raw_s = str(spec.get(raw_k) or "").strip()
+                    if raw_s:
+                        val = parse_money_bound(raw_s, self.currency, eur_rate) if is_money else parse_height_bound(raw_s, h_unit)
+                        if val is not None:
+                            spec[bound_k] = val
+
         # Apply Quick Filter numeric fields (supports legacy keys + all 13 hidden & all 47 attribute min/max pairs!)
         qf_map = {
             "age_min": ("age", "min", False), "age_max": ("age", "max", False),
@@ -1245,10 +1483,10 @@ class ScoutMainWindow(QMainWindow):
                 col_key = fk[4:-4]
             else:
                 continue
-            if is_money:
-                val = parse_money_bound(raw, self.currency, self._eur_rate())
+            if is_money or col_key in money_keys:
+                val = parse_money_bound(raw, self.currency, eur_rate)
             elif col_key == "height_cm":
-                val = parse_height_bound(raw, self._height_unit())
+                val = parse_height_bound(raw, h_unit)
             else:
                 try:
                     val = float(raw)
@@ -1257,19 +1495,80 @@ class ScoutMainWindow(QMainWindow):
             if val is not None:
                 entry = merged_filters.setdefault(col_key, {})
                 entry[bound] = val
+        return merged_filters
 
+    def _active_header_filter_map(self) -> dict[str, Any]:
+        hdr = self._merged_col_filters()
+        adv = self.adv_filters or {}
+        if adv.get("free_transfer"):
+            hdr.setdefault("club", {"min": 1})
+            hdr.setdefault("contract_end", {"min": 1})
+        if adv.get("loan_mode"):
+            hdr.setdefault("on_loan", {"min": 1})
+        if adv.get("contract_expiry"):
+            hdr.setdefault("contract_end", {"min": 1})
+        fm = str(adv.get("foot_mode") or "").strip().lower()
+        if fm:
+            if fm == "left":
+                hdr.setdefault("left_foot", {"min": 1})
+            elif fm == "right":
+                hdr.setdefault("right_foot", {"min": 1})
+            else:
+                hdr.setdefault("left_foot", {"min": 1})
+                hdr.setdefault("right_foot", {"min": 1})
+        hg = str(adv.get("hg_mode") or "").strip().lower()
+        if hg == "club":
+            hdr.setdefault("club", {"min": 1})
+        elif hg in ("nation", "domestic"):
+            hdr.setdefault("nation", {"min": 1})
+        if adv.get("eu_mode"):
+            hdr.setdefault("nation", {"min": 1})
+        if adv.get("release_clause_mode"):
+            hdr.setdefault("release_clause", {"min": 1})
+        if adv.get("skill_ids"):
+            hdr.setdefault("skill_count", {"min": 1})
+        return hdr
+
+    def _refresh_table_structure(self, rows: list[dict[str, Any]] | None = None) -> None:
+        cols = self._effective_columns()
+        self.table_widget.set_freeze_first(self.freeze_first)
+        self.table_widget.set_columns_and_rows(
+            cols,
+            list(rows) if rows is not None else None,
+            col_widths=self.col_widths,
+            width_mode=self.width_mode,
+            privacy=self._privacy(),
+            currency=self.currency,
+            eur_rate=self._eur_rate(),
+            existing_filters=self.col_filters,
+            selected_pos=self._filter_strip_pos_labels(),
+            height_unit=self._height_unit(),
+            scope=self.scope,
+        )
+        self.table_widget.model.set_sort_state(
+            self.sort_bys, self.sort_dirs, self._active_header_filter_map(), self.selected_positions
+        )
+        self.table_widget.header.viewport().update()
+        self.table_widget.frozen_header.viewport().update()
+        self.btn_columns.setText(f"Columns ({len(cols)})")
+
+    def _build_query_params(self, *, for_export: bool = False) -> dict[str, Any]:
+        merged_filters = self._merged_col_filters()
         cols = self._effective_columns()
         req_roles = [c.role_id for c in cols if c.role_id]
         for rid in self.target_roles:
             if rid not in req_roles:
                 req_roles.append(rid)
 
+        search_txt = self.le_search.text().strip() if hasattr(self, "le_search") else self._search_text
+        self._search_text = search_txt
         params: dict[str, Any] = {
             "scope": self.scope,
-            "search": self.le_search.text().strip(),
-            "pos": ",".join(self.selected_positions),
+            "search": search_txt,
+            "pos": self._pos_spec_str(),
             "roles": req_roles,
             "role": self.target_roles[0] if self.target_roles else "",
+            "role_col_strict": bool(self.simplify_roles),
             "col_filters": merged_filters,
             "adv_filters": copy.deepcopy(self.adv_filters),
             "sort_bys": list(self.sort_bys),
@@ -1356,7 +1655,9 @@ class ScoutMainWindow(QMainWindow):
         self.total_matched = int(res.get("total_matched", 0))
         self._last_query_ms = float(res.get("elapsed_ms", 0.0))
 
-        self.table_widget.model.set_sort_state(self.sort_bys, self.sort_dirs, self.col_filters)
+        self.table_widget.model.set_sort_state(
+            self.sort_bys, self.sort_dirs, self._active_header_filter_map(), self.selected_positions
+        )
         self.table_widget.header.viewport().update()
         self.table_widget.frozen_header.viewport().update()
         prev_scroll = self.table_widget.table.verticalScrollBar().value()
@@ -1439,6 +1740,8 @@ class ScoutMainWindow(QMainWindow):
     def _on_query_failed(self, req_id: int, msg: str) -> None:
         if req_id != self._query_req_id:
             return
+        if hasattr(self.state, "record_runtime_error"):
+            self.state.record_runtime_error("Query", msg)
         self.lbl_match_stat.setText("Query error")
         self._show_toast(f"Query failed: {msg}")
 
@@ -1503,6 +1806,8 @@ class ScoutMainWindow(QMainWindow):
 
     def _on_save_failed(self, msg: str) -> None:
         self.overlay.hide()
+        if hasattr(self.state, "record_runtime_error"):
+            self.state.record_runtime_error("SaveLoad", msg)
         QMessageBox.warning(self, "Save Load Failed", msg)
 
     # ── Table Interactions: Sort, Context Menu, Filters, Drawer, Copy ─
@@ -1585,8 +1890,20 @@ class ScoutMainWindow(QMainWindow):
 
     def _delete_col(self, col_key: str) -> None:
         if col_key in self.visible_keys and len(self.visible_keys) > 1:
+            col = self.col_by_key.get(col_key)
+            rm_sort_keys = {col_key}
+            if col is not None and col.server:
+                rm_sort_keys.add(col.server)
             self.visible_keys.remove(col_key)
             self.col_filters.pop(col_key, None)
+            if col_key.startswith("role:"):
+                rid = col_key[5:]
+                if rid in self.target_roles:
+                    self.target_roles = [r for r in self.target_roles if r != rid]
+                    self._sync_filter_badges()
+            if any(sk in rm_sort_keys for sk in self.sort_bys):
+                self.sort_bys = [sk for sk in self.sort_bys if sk not in rm_sort_keys] or ["proj_ca"]
+                self.sort_dirs = {sk: self.sort_dirs.get(sk, "desc") for sk in self.sort_bys}
             self._refresh_table_structure()
             self._schedule_view_save()
             self._run_query(reset_page=False)
@@ -1604,8 +1921,17 @@ class ScoutMainWindow(QMainWindow):
         self.btn_auto.setChecked(True)
         self._schedule_view_save()
 
+    def _on_search_edited(self, txt: str) -> None:
+        self._search_text = txt.strip()
+        self._schedule_view_save()
+        self._search_timer.start()
+
     def _on_inline_filters_changed(self) -> None:
-        self.col_filters = self.table_widget.filter_strip.collect_filters()
+        strip_cols = {c.key for c in self.table_widget.filter_strip._columns}
+        preserved = {k: v for k, v in self.col_filters.items() if k not in strip_cols}
+        preserved.update(self.table_widget.filter_strip.collect_filters())
+        self.col_filters = preserved
+        self._schedule_view_save()
         self._run_query(reset_page=True)
 
     def _on_player_row_clicked(self, uid: int) -> None:
@@ -1669,8 +1995,20 @@ class ScoutMainWindow(QMainWindow):
         if code == self.currency:
             return
         self.currency = code
+        had_money_qf = any(
+            str(self.qf_fields.get(k) or "").strip()
+            for k in (
+                "val_min", "val_max", "wage_min", "wage_max", "rc_min", "rc_max",
+                "col:value:min", "col:value:max", "col:wage_yr:min", "col:wage_yr:max",
+                "col:wage_mo:min", "col:wage_mo:max", "col:wage_wk:min", "col:wage_wk:max",
+                "col:release_clause:min", "col:release_clause:max",
+            )
+        )
+        col_changed = self._reparse_unit_col_filters()
         self._apply_theme_and_zoom()
         self._schedule_view_save()
+        if col_changed or had_money_qf:
+            self._run_query(reset_page=True)
 
     def _set_width_mode(self, mode: str) -> None:
         self.width_mode = mode
@@ -1692,11 +2030,21 @@ class ScoutMainWindow(QMainWindow):
 
     def _on_scope_changed(self) -> None:
         self.scope = str(self.cb_scope.currentData() or "all")
+        if str(self._privacy().get("attribute_masking_mode") or "off").strip().lower() != "off":
+            self._refresh_table_structure()
+        self._schedule_view_save()
         self._run_query(reset_page=True)
 
     def _clear_all_filters(self) -> None:
+        self._search_text = ""
         self.le_search.clear()
-        self.selected_positions = []
+        self._set_position_mins({})
+        old_role_keys = {f"role:{rid}" for rid in self.target_roles}
+        if old_role_keys:
+            kept = [k for k in self.visible_keys if k not in old_role_keys]
+            self.visible_keys = kept or ["name"]
+            self.sort_bys = [sk for sk in self.sort_bys if sk not in old_role_keys] or ["proj_ca"]
+            self.sort_dirs = {sk: self.sort_dirs.get(sk, "desc") for sk in self.sort_bys}
         self.target_roles = []
         self.col_filters = {}
         self.qf_fields = {}
@@ -1704,6 +2052,7 @@ class ScoutMainWindow(QMainWindow):
         self.table_widget.filter_strip.clear_all()
         self._sync_filter_badges()
         self._refresh_table_structure()
+        self._schedule_view_save()
         self._run_query(reset_page=True)
 
     def _dispose_dialog(self, dlg: QDialog) -> None:
@@ -1714,14 +2063,49 @@ class ScoutMainWindow(QMainWindow):
 
     # ── Dialog Launchers ─────────────────────────────────────────────
     def _open_positions_picker(self) -> None:
-        positions = [(p, p) for p in self.status.get("positions", [])]
-        dlg = MultiSelectDialog("Filter by Positions", positions, self.selected_positions, parent=self)
+        anchor: QWidget = self.btn_positions
+        inline_pos_btn: QWidget | None = None
+        info = self.table_widget.filter_strip._inputs.get("positions")
+        if isinstance(info, dict) and isinstance(info.get("btn"), QWidget) and info["btn"].isVisible():
+            inline_pos_btn = info["btn"]
+            if self.sender() is self.table_widget:
+                anchor = inline_pos_btn
+        suppressed = getattr(self, "_pos_popup_suppressed_anchor", None)
+        closed_at = float(getattr(self, "_pos_popup_closed_at", 0.0))
+        self._pos_popup_suppressed_anchor = None
+        if suppressed is anchor and (time.monotonic() - closed_at) < 0.35:
+            return
+        # Ensure selected_position_mins is populated if selected_positions was set externally
+        init_mins = dict(self.selected_position_mins)
+        if not init_mins and self.selected_positions:
+            dmin = self._min_position_rating()
+            init_mins = {p: dmin for p in self.selected_positions}
+        toggle_anchors = (self.btn_positions, inline_pos_btn) if inline_pos_btn is not None else (self.btn_positions,)
+        dlg = PositionsPitchPopup(init_mins, self._min_position_rating(), self._palette, parent=self, zoom_pct=self.zoom_pct)
         try:
-            if dlg.exec() == QDialog.DialogCode.Accepted:
-                self.selected_positions = dlg.selected_keys()
-                self.table_widget.filter_strip.set_selected_positions(self.selected_positions)
+            code = dlg.popup_under(anchor, toggle_anchors=toggle_anchors)
+            if code == QDialog.DialogCode.Accepted:
+                self._set_position_mins(dlg.selected_position_mins())
+                if dlg.min_position_rating_changed():
+                    new_min = dlg.min_position_rating()
+                    try:
+                        new_st = self.state.update_config({
+                            "dwrs": {"min_position_rating": new_min},
+                            "persist": True,
+                            "profile": self.state.active_profile or None,
+                        })
+                        self.status = new_st
+                        deg_lbl, _ = familiarity_degree_info(new_min)
+                        self._show_toast(f"Min Position Familiarity saved: {deg_lbl} ({new_min}+)")
+                    except Exception as exc:
+                        QMessageBox.warning(self, "Save Failed", str(exc))
+                self.table_widget.filter_strip.set_selected_positions(self._filter_strip_pos_labels())
                 self._sync_filter_badges()
+                self._schedule_view_save()
                 self._run_query(reset_page=True)
+            elif dlg.dismissed_on_anchor is not None:
+                self._pos_popup_suppressed_anchor = dlg.dismissed_on_anchor
+                self._pos_popup_closed_at = time.monotonic()
         finally:
             self._dispose_dialog(dlg)
 
@@ -1751,6 +2135,7 @@ class ScoutMainWindow(QMainWindow):
                 else:
                     self.col_filters.pop("nation", None)
                 self.table_widget.filter_strip.set_nation_codes(codes)
+                self._schedule_view_save()
                 self._run_query(reset_page=True)
         finally:
             self._dispose_dialog(dlg)
@@ -1778,6 +2163,17 @@ class ScoutMainWindow(QMainWindow):
         try:
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 new_roles = dlg.selected_keys()
+                old_set = set(self.target_roles)
+                new_set = set(new_roles)
+                removed_keys = {f"role:{rid}" for rid in (old_set - new_set)}
+                if removed_keys:
+                    self.visible_keys = [k for k in self.visible_keys if k not in removed_keys] or ["name"]
+                    for rk in removed_keys:
+                        self.col_filters.pop(rk, None)
+                for rid in new_roles:
+                    rk = f"role:{rid}"
+                    if rk in self.col_by_key and rk not in self.visible_keys:
+                        self.visible_keys.append(rk)
                 group_ids = {str(g["id"]) for g in core_analyze.STRICT_ROLE_GROUPS} if hasattr(core_analyze, "STRICT_ROLE_GROUPS") else None
                 if group_ids is None:
                     from qt_ui.columns import STRICT_ROLE_GROUPS
@@ -1805,7 +2201,7 @@ class ScoutMainWindow(QMainWindow):
             adv_filters=self.adv_filters,
             qf_fields=self.qf_fields,
             scope=self.scope,
-            pos_str=",".join(self.selected_positions),
+            pos_str=self._pos_spec_str(),
             skills_catalog=self.status.get("skills", []),
             privacy=self._privacy(),
             currency=self.currency,
@@ -1818,11 +2214,22 @@ class ScoutMainWindow(QMainWindow):
                 if res is not None:
                     self.adv_filters = res["adv_filters"]
                     self.qf_fields = res["fields"]
+                    prev_scope = self.scope
                     if res.get("scope") in ("my_club", "all"):
                         self.scope = res["scope"]
-                    if res.get("pos"):
-                        self.selected_positions = [p.strip() for p in res["pos"].split(",") if p.strip()]
+                    if "pos" in res:
+                        raw_pos = str(res.get("pos") or "").strip()
+                        self._set_position_mins(parse_position_spec_str(raw_pos, default_min=self._min_position_rating()) if raw_pos else {})
+                    self.table_widget.filter_strip.set_selected_positions(self._filter_strip_pos_labels())
                     self._sync_header_and_controls()
+                    if self.scope != prev_scope and str(self._privacy().get("attribute_masking_mode") or "off").strip().lower() != "off":
+                        self._refresh_table_structure()
+                    else:
+                        self.table_widget.model.set_sort_state(
+                            self.sort_bys, self.sort_dirs, self._active_header_filter_map(), self.selected_positions
+                        )
+                        self.table_widget.header.viewport().update()
+                        self.table_widget.frozen_header.viewport().update()
                     self._schedule_view_save()
                     self._run_query(reset_page=True)
         finally:
@@ -1838,7 +2245,25 @@ class ScoutMainWindow(QMainWindow):
         )
         try:
             if dlg.exec() == QDialog.DialogCode.Accepted:
+                prev_vis = list(self.visible_keys)
+                prev_vis_roles = {k[5:] for k in prev_vis if k.startswith("role:")}
                 self.visible_keys, self.simplify_roles = dlg.result_columns()
+                removed_keys = set(prev_vis) - set(self.visible_keys)
+                if removed_keys:
+                    rm_sort_keys: set[str] = set(removed_keys)
+                    for rk in removed_keys:
+                        self.col_filters.pop(rk, None)
+                        c = self.col_by_key.get(rk)
+                        if c is not None and c.server:
+                            rm_sort_keys.add(c.server)
+                    if any(sk in rm_sort_keys for sk in self.sort_bys):
+                        self.sort_bys = [sk for sk in self.sort_bys if sk not in rm_sort_keys] or ["proj_ca"]
+                        self.sort_dirs = {sk: self.sort_dirs.get(sk, "desc") for sk in self.sort_bys}
+                now_vis_roles = {k[5:] for k in self.visible_keys if k.startswith("role:")}
+                removed_roles = prev_vis_roles - now_vis_roles
+                if removed_roles:
+                    self.target_roles = [r for r in self.target_roles if r not in removed_roles]
+                self._sync_filter_badges()
                 self._apply_theme_and_zoom()
                 self._refresh_table_structure()
                 self._schedule_view_save()
@@ -1856,25 +2281,51 @@ class ScoutMainWindow(QMainWindow):
                 if self.state.active_export is not None and self.scope == "my_club":
                     self.scope = "all"
                     self._sync_header_and_controls()
+                    if str(self._privacy().get("attribute_masking_mode") or "off").strip().lower() != "off":
+                        self._refresh_table_structure()
                 self._run_query(reset_page=True)
         finally:
             self._dispose_dialog(dlg)
 
+    def _set_modal_backdrop(self, visible: bool) -> None:
+        if not hasattr(self, "modal_backdrop"):
+            return
+        if visible:
+            cw = self.centralWidget()
+            if cw is not None:
+                self.modal_backdrop.setGeometry(cw.rect())
+            self.modal_backdrop.raise_()
+            self.modal_backdrop.show()
+        else:
+            self.modal_backdrop.hide()
+
     def _open_settings(self) -> None:
         self.status = self.state.status_payload()
-        dlg = SettingsDialog(self.state, self.status, self._palette, self)
-        dlg.settingsApplied.connect(self._on_settings_applied)
+        dlg: SettingsDialog | None = None
         try:
+            dlg = SettingsDialog(self.state, self.status, self._palette, self)
+            dlg.settingsApplied.connect(self._on_settings_applied)
+            self._set_modal_backdrop(True)
             dlg.exec()
+        except Exception as exc:
+            self._set_modal_backdrop(False)
+            if hasattr(self.state, "record_runtime_error"):
+                self.state.record_runtime_error("OpenSettings", exc)
+            QMessageBox.critical(self, "Failed to Open Settings", str(exc))
         finally:
-            self._dispose_dialog(dlg)
+            self._set_modal_backdrop(False)
+            if dlg is not None:
+                self._dispose_dialog(dlg)
 
     def _on_settings_applied(self, new_status: dict[str, Any]) -> None:
         self.status = new_status
         self._rebuild_col_catalog()
+        self._reparse_unit_col_filters()
         self._apply_theme_and_zoom()
         self._sync_header_and_controls()
         self._refresh_table_structure()
+        self.table_widget.set_scroll_speed(self.main_scroll_speed)
+        self.drawer.set_scroll_speed(self.drawer_scroll_speed)
         if self._active_drawer_uid is not None and self.drawer.isVisible():
             self._open_player_drawer(self._active_drawer_uid)
         self.update_banner.apply_palette(self._palette)
@@ -1900,10 +2351,11 @@ class ScoutMainWindow(QMainWindow):
         self.status = res.get("state") or self.state.status_payload(include_auto=True)
         prof = res.get("profile") or {}
         self._rebuild_col_catalog()
-        self._apply_view_dict(prof)
+        self._apply_view_dict(prof, reset_missing=True)
         self._apply_theme_and_zoom()
         self._sync_header_and_controls()
         self._refresh_table_structure()
+        self._schedule_view_save()
         self._run_query(reset_page=True)
         self._show_toast(f"Loaded config '{res.get('name', '')}'")
 
@@ -1931,6 +2383,29 @@ class ScoutMainWindow(QMainWindow):
         finally:
             self._dispose_dialog(dlg)
         self._sync_update_indicator(self.state.updates_status())
+
+    def _open_report_bug(
+        self,
+        _checked: bool = False,
+        *,
+        prefill_category: str = "",
+        prefill_title: str = "",
+        prefill_description: str = "",
+    ) -> None:
+        self.status = self.state.status_payload()
+        dlg = ReportBugDialog(
+            self.state,
+            self.status,
+            zoom_pct=self.zoom_pct,
+            prefill_category=prefill_category,
+            prefill_title=prefill_title,
+            prefill_description=prefill_description,
+            parent=self,
+        )
+        try:
+            dlg.exec()
+        finally:
+            self._dispose_dialog(dlg)
 
     def _restart_app_now(self, sync_requirements: bool = False) -> None:
         self._persist_view_state()
@@ -1977,14 +2452,18 @@ class ScoutMainWindow(QMainWindow):
 
     # ── View Persistence & Toast ─────────────────────────────────────
     def _current_view_snapshot(self) -> dict[str, Any]:
+        search_txt = self.le_search.text().strip() if hasattr(self, "le_search") else self._search_text
         return {
             "visible": list(self.visible_keys),
+            "target_roles": list(self.target_roles),
             "col_widths": dict(self.col_widths),
             "width_mode": self.width_mode,
             "freeze_first": self.freeze_first,
             "simplify_roles": self.simplify_roles,
             "currency": self.currency,
             "zoom": self.zoom_pct,
+            "main_scroll_speed": self.main_scroll_speed,
+            "drawer_scroll_speed": self.drawer_scroll_speed,
             "sort_bys": list(self.sort_bys),
             "sort_dirs": dict(self.sort_dirs),
             "col_filters": copy.deepcopy(self.col_filters),
@@ -1992,7 +2471,9 @@ class ScoutMainWindow(QMainWindow):
             "qf_fields": dict(self.qf_fields),
             "query": {
                 "scope": self.scope,
-                "pos": ",".join(self.selected_positions),
+                "pos": self._pos_spec_str(),
+                "search": search_txt,
+                "roles": list(self.target_roles),
             },
         }
 
@@ -2049,6 +2530,8 @@ class ScoutMainWindow(QMainWindow):
         cw = self.centralWidget()
         if cw and self.overlay.isVisible():
             self.overlay.setGeometry(cw.rect())
+        if cw and hasattr(self, "modal_backdrop") and self.modal_backdrop.isVisible():
+            self.modal_backdrop.setGeometry(cw.rect())
         if hasattr(self, "update_banner") and self.update_banner.isVisible():
             self.update_banner.reposition()
         if self.width_mode == "fit":
@@ -2075,6 +2558,8 @@ class ScoutMainWindow(QMainWindow):
         if hasattr(self, "update_banner"):
             self.update_banner.dismiss()
         self._persist_view_state()
+        if hasattr(self.state, "stop_session_stats"):
+            self.state.stop_session_stats()
         self.state.stop_watches()
         for w in list(self._old_workers):
             if w.isRunning():

@@ -255,7 +255,73 @@ class QtUiParityTests(unittest.TestCase):
                     self.assertTrue(all(sp.value() == 0.0 for sp in sdlg._age_spins.values()))
                     sdlg._reset_dev_age_curve()
                     self.assertGreater(sdlg._age_spins["18"].value(), 0.5)
+
+                    # Natural Position Min moved out of Settings Tab 1 to Mini-Pitch Dropdown
+                    self.assertFalse(hasattr(sdlg, "sp_min_pos"))
+                    # Global Position Familiarity Boost + scope + override tooltip + tracker display
+                    self.assertAlmostEqual(sdlg.sp_pos_fam.value(), 0.0, places=2)
+                    self.assertIn("overrides", sdlg.sp_pos_fam.toolTip().lower())
+                    sdlg.sp_pos_fam.setValue(25.0)
+                    sdlg._set_combo_data(sdlg.cb_pos_fam_scope, "roles")
+                    self.assertIn("pos fam +25.0 (Roles)", sdlg.status_pill.text())
+                    # Custom synergy immediately updates Weights & Curves & tracker
+                    sdlg.custom_synergies = [{"name": "SpeedX", "attrs": ["Pace", "Acceleration", "Stamina"], "pool": "outfield"}]
+                    sdlg._refresh_synergy_metadata()
+                    sdlg._populate_curve_list()
+                    sdlg._update_status_pill()
+                    self.assertIn("1 custom synergy", sdlg.status_pill.text())
+                    curve_names = [sdlg.curve_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(sdlg.curve_list.count())]
+                    self.assertIn("SpeedX", curve_names)
+                    self.assertIn("PacAccSynergy", curve_names)
+                    self.assertIn("Position Familiarity", curve_names)
+                    # Privacy band style supports 3/4/5/6/custom + inline spinbox
+                    sdlg._set_combo_data(sdlg.cb_mask_style, "range_custom")
+                    sdlg.sp_mask_band_span.setValue(7)
+                    self.assertFalse(sdlg.sp_mask_band_span.isHidden())
+                    pl = sdlg._collect_payload()
+                    self.assertEqual(pl["privacy"]["mask_style"], "range_custom")
+                    self.assertEqual(pl["privacy"]["mask_band_span"], 7)
+                    self.assertEqual(pl["dwrs"]["pos_familiarity_boost"], 25.0)
+                    self.assertEqual(pl["dwrs"]["pos_familiarity_scope"], "roles")
+                    self.assertEqual(pl["dwrs"]["custom_synergies"][0]["name"], "SpeedX")
                     sdlg.close()
+
+                    # 2b. Mini-Pitch Positions Dropdown cycling, vertical slider sync & FM band coloring
+                    from qt_ui.dialogs import PositionsPitchPopup, format_position_spec_str, parse_position_spec_str
+                    from qt_ui.theme import masked_stat_color
+                    ppop = PositionsPitchPopup({}, 15, win._palette, win)
+                    self.assertEqual(ppop.sp_fam.value(), 15)
+                    self.assertEqual(ppop.lbl_degree.text(), "Accomplished")
+                    # Cycle ST (C): 18 -> 15 -> 12 -> 9 -> 5 -> 2 -> Off
+                    for expected_v, expected_deg in ((18, "Natural"), (15, "Accomplished"), (12, "Competent"), (9, "Unconvincing"), (5, "Awkward"), (2, "Makeshift")):
+                        ppop.pitch.click_position("ST (C)")
+                        self.assertEqual(ppop.selected_position_mins().get("ST (C)"), expected_v)
+                        self.assertEqual(ppop.sp_fam.value(), expected_v)
+                        self.assertEqual(ppop.lbl_degree.text(), expected_deg)
+                    ppop.pitch.click_position("ST (C)")
+                    self.assertNotIn("ST (C)", ppop.selected_position_mins())
+                    # Vertical slider updates both focused jersey and saved min_position_rating
+                    ppop.pitch.click_position("AM (L)")
+                    ppop.sl_fam.setValue(16)
+                    self.assertEqual(ppop.selected_position_mins().get("AM (L)"), 16)
+                    self.assertEqual(ppop.lbl_degree.text(), "Accomplished")
+                    self.assertTrue(ppop.min_position_rating_changed())
+                    self.assertEqual(ppop.min_position_rating(), 16)
+                    self.assertEqual(parse_position_spec_str(format_position_spec_str(ppop.selected_position_mins())), {"AM (L)": 16})
+                    ppop.close()
+
+                    # Band width masking & FM-authentic band coloring (not flat grey!)
+                    for style_key, expected_span, custom_sp in (("range_tight", 3, 4), ("range_4", 4, 4), ("range_wide", 5, 4), ("range_6", 6, 4), ("range_custom", 7, 7)):
+                        txt = core_ui._mask_attr_value(42, "Pace", 14, {"attribute_masking_mode": "band_ranges", "mask_style": style_key, "mask_band_span": custom_sp}, None)
+                        lo_s, hi_s = txt.split("-")
+                        self.assertEqual(int(hi_s) - int(lo_s), expected_span)
+                        self.assertTrue(int(lo_s) <= 14 <= int(hi_s))
+                    c_hi, _, _ = masked_stat_color("16-19", win._palette)
+                    c_mid, _, _ = masked_stat_color("11-14", win._palette)
+                    c_dash, _, _ = masked_stat_color("—", win._palette)
+                    self.assertEqual(c_hi.name().lower(), "#2ed44d")
+                    self.assertEqual(c_mid.name().lower(), "#eac127")
+                    self.assertEqual(c_dash.name().lower(), win._palette["muted"].lower())
 
                     # 3. SetupWizardDialog Step 2 auto-installs 1-column UID view into FM27 views folder
                     setup_dlg = SetupWizardDialog(state, state.setup_payload(), win)
@@ -307,11 +373,13 @@ class QtUiParityTests(unittest.TestCase):
                         "nation_keys": ["TR"],
                         "attrs": {"Finishing": 17, "Pace": 18, "Determination": 16},
                         "strict_scores": {"ST": 79.2, "AM/W": 74.5},
+                        "pos_ratings": {"ST (C)": 20, "AM (L)": 16, "AM (C)": 13, "GK": 1},
                         "all_scores": {"CF": 79.2},
                         "skills": ["Places Shots"],
                         "extra": {"Scout Rec": "A+"},
                     }, None, raw_mode=False)
                     self.assertEqual(drawer.title_lbl.text(), "Drawer Test Player")
+                    self.assertFalse(drawer._pos_pitch_wrap.isHidden())
                     # Wage period auto-remembers globally regardless of saving/loading config profiles!
                     state.set_drawer_wage_period("monthly")
                     self.assertEqual(state.get_drawer_wage_period(), "monthly")

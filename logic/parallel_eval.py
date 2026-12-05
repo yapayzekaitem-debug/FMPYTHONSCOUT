@@ -174,6 +174,10 @@ def _build_engine_from_cfg(dwrs_cfg: dict[str, Any]) -> DwrsEngine:
         custom_curves=dwrs_cfg.get("custom_curves"),
         custom_role_mods=dwrs_cfg.get("custom_role_mods"),
         custom_role_weights=dwrs_cfg.get("custom_role_weights"),
+        pos_familiarity_boost=float(dwrs_cfg.get("pos_familiarity_boost", 0.0)),
+        pos_familiarity_scope=str(dwrs_cfg.get("pos_familiarity_scope", "both")),
+        custom_role_familiarity=dwrs_cfg.get("custom_role_familiarity"),
+        custom_synergies=dwrs_cfg.get("custom_synergies"),
     )
 
 
@@ -459,7 +463,7 @@ class ParallelEvaluator:
             for pidx, spec in plan_specs.items():
                 if cancel is not None and cancel.cancelled:
                     raise InterruptedError("Query cancelled")
-                _, raw_b = fk.run_role_slice_bytes((slab.attr_buf, slab.dense_attr, 0, n, spec))
+                _, raw_b = fk.run_role_slice_bytes((slab.attr_buf, slab.pos_buf, slab.dense_attr, 0, n, spec))
                 vals = array("d")
                 vals.frombytes(raw_b)
                 if slab.row_id_contiguous:
@@ -477,6 +481,7 @@ class ParallelEvaluator:
         w = min(self.workers, n)
         chunk = (n + w - 1) // w
         attr_mv = memoryview(slab.attr_buf)
+        pos_mv = memoryview(slab.pos_buf)
         dense_mv = memoryview(slab.dense_attr)
         out_map: dict[int, array] = {}
 
@@ -492,7 +497,7 @@ class ParallelEvaluator:
                     raw_bufs[pidx] = ba
                     raw_mvs[pidx] = mv
                     for s in range(0, n, chunk):
-                        tasks.append((attr_mv, dense_mv, mv, s, min(n, s + chunk), spec))
+                        tasks.append((attr_mv, pos_mv, dense_mv, mv, s, min(n, s + chunk), spec))
                 try:
                     self._run_futures(pool, fk.run_role_slice, tasks, cancel)
                 finally:
@@ -513,7 +518,7 @@ class ParallelEvaluator:
                         out_map[pidx] = arr
             else:
                 for pidx, spec in plan_specs.items():
-                    tasks_p = [(slab.attr_buf, slab.dense_attr, s, min(n, s + chunk), spec) for s in range(0, n, chunk)]
+                    tasks_p = [(slab.attr_buf, slab.pos_buf, slab.dense_attr, s, min(n, s + chunk), spec) for s in range(0, n, chunk)]
                     parts = self._run_futures(pool, fk.run_role_slice_bytes, tasks_p, cancel)
                     parts.sort(key=lambda x: x[0])
                     vals = array("d")
@@ -531,6 +536,7 @@ class ParallelEvaluator:
                         out_map[pidx] = arr
         finally:
             attr_mv.release()
+            pos_mv.release()
             dense_mv.release()
 
         return out_map

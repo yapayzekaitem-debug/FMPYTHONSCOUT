@@ -45,16 +45,32 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from dev import _EMPIRICAL_AGE_WEIGHTS, _LEGACY_BASELINE_AGE_REF
+from dev import _EMPIRICAL_AGE_WEIGHTS, _LEGACY_BASELINE_AGE_REF, _is_legacy_default_age_table
 from dwrs import (
     CANONICAL_POSITION_GROUPS,
+    CUSTOMIZABLE_GK_ATTRS,
+    CUSTOMIZABLE_OUTFIELD_ATTRS,
+    POS_FAMILIARITY_ATTR,
+    familiarity_degree_info,
     normalize_custom_curves,
+    normalize_custom_role_familiarity,
     normalize_custom_role_mods,
     normalize_custom_role_weights,
+    normalize_custom_synergies,
     normalize_custom_weights,
+    normalize_pos_familiarity_boost,
+    normalize_pos_familiarity_scope,
 )
 from qt_ui.columns import PRIVACY_HIDDEN_ATTR_META, SHORT_LABEL, format_tooltip_html
 from qt_ui.theme import THEMES
+
+_SHORT_EXTRA_LABELS = {
+    POS_FAMILIARITY_ATTR: "PosFam",
+    "PacAccSynergy": "Pac×Acc",
+    "Weak Foot": "WF",
+}
+_FAM_SCOPE_SHORT = {"both": "Both", "positions": "Pos", "roles": "Roles"}
+_FAM_SCOPE_LONG = {"both": "Both (Positions & Roles)", "positions": "Positions Only", "roles": "Roles Only"}
 
 _ROLE_BASE_TEXT = int(Qt.ItemDataRole.UserRole) + 10
 _ROLE_CHANGE_BADGE = int(Qt.ItemDataRole.UserRole) + 11
@@ -81,11 +97,20 @@ class _WeightTargetDelegate(QStyledItemDelegate):
         is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
         is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
 
-        # Row background
+        # Row background (distinct hover grey vs selected highlight)
         if target_id is None:
             painter.fillRect(rect, QColor(self._palette.get("panel2", "#070a0f")))
-        elif is_selected or is_hovered:
+        elif is_selected and is_hovered:
+            sel_hov = QColor("#bfdbfe" if self._is_light else "#1d385c")
+            painter.fillRect(rect, sel_hov)
+        elif is_selected:
             painter.fillRect(rect, QColor(self._palette.get("active_row", "#152740")))
+        elif is_hovered:
+            hov_col = QColor("#e2e8f0" if self._is_light else "#1c2533")
+            painter.fillRect(rect, hov_col)
+            if badge_text:
+                tint = QColor(217, 119, 6, 20) if self._is_light else QColor(245, 184, 61, 22)
+                painter.fillRect(rect, tint)
         elif badge_text:
             tint = QColor(217, 119, 6, 18) if self._is_light else QColor(245, 184, 61, 20)
             painter.fillRect(rect, tint)
@@ -291,9 +316,14 @@ class BipolarWeightRow(QFrame):
         spin_limit: float | None = None,
         decimals: int | None = None,
         step: float | None = None,
+        default_label: str = "",
+        tooltip: str = "",
+        force_modified: bool | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.attr = attr
         self.default_val = default_val
         self.bipolar = bipolar
@@ -301,6 +331,7 @@ class BipolarWeightRow(QFrame):
         self._step = (0.05 if bipolar else 1.0) if step is None else float(step)
         self._spin_limit = (2.0 if bipolar else 500.0) if spin_limit is None else float(spin_limit)
         self._palette = palette
+        self._force_modified = force_modified
         self._blocking = False
         self._scale = 100  # integer slider steps per 1.0 unit
 
@@ -311,6 +342,9 @@ class BipolarWeightRow(QFrame):
         self.name_lbl = QLabel(attr, self)
         self.name_lbl.setMinimumWidth(148)
         self.name_lbl.setMaximumWidth(180)
+        if tooltip:
+            self.name_lbl.setToolTip(tooltip)
+            self.setToolTip(tooltip)
         lay.addWidget(self.name_lbl)
 
         self.slider = QSlider(Qt.Orientation.Horizontal, self)
@@ -339,13 +373,13 @@ class BipolarWeightRow(QFrame):
         self.spin.installEventFilter(self._no_wheel)
 
         def_str = f"{default_val:+.2f}" if self._decimals >= 2 else f"{default_val:.1f}"
-        self.def_lbl = QLabel(f"def {def_str}", self)
+        self.def_lbl = QLabel(default_label or f"def {def_str}", self)
         self.def_lbl.setObjectName("MutedLabel")
-        self.def_lbl.setFixedWidth(92)
+        self.def_lbl.setFixedWidth(96)
         lay.addWidget(self.def_lbl)
 
         self.btn_rst = QPushButton("↺", self)
-        self.btn_rst.setToolTip(f"Reset {attr} to default ({def_str})")
+        self.btn_rst.setToolTip(f"Reset {attr} to {default_label or ('default (' + def_str + ')')}")
         self.btn_rst.setFixedSize(26, 24)
         self.btn_rst.setStyleSheet("padding: 0px;")
         self.btn_rst.clicked.connect(lambda: self.resetClicked.emit(self.attr))
@@ -356,7 +390,11 @@ class BipolarWeightRow(QFrame):
         self.spin.valueChanged.connect(self._from_spin)
 
     def _update_visuals(self, val: float) -> None:
-        modified = abs(val - self.default_val) > 1e-4
+        modified = (
+            bool(self._force_modified)
+            if (self._force_modified is not None and abs(val - self.default_val) <= 1e-4)
+            else abs(val - self.default_val) > 1e-4
+        )
         self.btn_rst.setVisible(modified)
         pal = self._palette
         if self.bipolar:
@@ -371,7 +409,13 @@ class BipolarWeightRow(QFrame):
                 f"QSlider::handle:horizontal {{ width: 13px; height: 13px; margin: -5px 0; border-radius: 7px; background: #fff; border: 2px solid {accent}; }}"
             )
         border = pal.get("warn", "#d29922") if modified else "transparent"
-        self.setStyleSheet(f"BipolarWeightRow {{ border: 1px solid {border}; border-radius: 5px; background: transparent; }}")
+        is_light = pal.get("key") == "daylight"
+        hover_bg = "rgba(15, 23, 42, 0.06)" if is_light else "rgba(148, 163, 184, 0.12)"
+        hover_bd = pal.get("warn", "#d29922") if modified else ("rgba(15, 23, 42, 0.16)" if is_light else "rgba(148, 163, 184, 0.26)")
+        self.setStyleSheet(
+            f"BipolarWeightRow {{ border: 1px solid {border}; border-radius: 5px; background: transparent; }}"
+            f"BipolarWeightRow:hover {{ background-color: {hover_bg}; border-color: {hover_bd}; }}"
+        )
 
     def _sync_slider_bounds(self, iv: int) -> None:
         max_cap = int(round(self._spin_limit * self._scale))
@@ -554,10 +598,12 @@ class DevAgeCanvasWidget(QWidget):
         self._ages: list[int] = list(range(15, 30))
         self._outfield: list[float] = [1.0] * 15
         self._gk: list[float] = [1.0] * 15
+        self._show_gk: bool = True
 
-    def set_series(self, outfield: list[float], gk: list[float]) -> None:
+    def set_series(self, outfield: list[float], gk: list[float], *, show_gk: bool = True) -> None:
         self._outfield = list(outfield)
         self._gk = list(gk)
+        self._show_gk = bool(show_gk)
         self.update()
 
     def paintEvent(self, _event: Any) -> None:
@@ -600,18 +646,330 @@ class DevAgeCanvasWidget(QWidget):
             p.drawPath(path)
 
         _draw_line(self._outfield, QColor(pal.get("accent", "#60a5fa")), False)
-        _draw_line(self._gk, QColor(pal.get("good", "#3fb950")), True)
+        if self._show_gk:
+            _draw_line(self._gk, QColor(pal.get("good", "#3fb950")), True)
 
         # Legend
-        p.setPen(QColor(pal.get("accent", "#60a5fa")))
-        p.drawText(QRectF(rect.right() - 190, 4, 90, 14), Qt.AlignmentFlag.AlignRight, "— Outfield")
-        p.setPen(QColor(pal.get("good", "#3fb950")))
-        p.drawText(QRectF(rect.right() - 95, 4, 95, 14), Qt.AlignmentFlag.AlignRight, "-- GK (shifted)")
+        if self._show_gk:
+            p.setPen(QColor(pal.get("accent", "#60a5fa")))
+            p.drawText(QRectF(rect.right() - 190, 4, 90, 14), Qt.AlignmentFlag.AlignRight, "— Outfield")
+            p.setPen(QColor(pal.get("good", "#3fb950")))
+            p.drawText(QRectF(rect.right() - 95, 4, 95, 14), Qt.AlignmentFlag.AlignRight, "-- GK (shifted)")
+        else:
+            p.setPen(QColor(pal.get("accent", "#60a5fa")))
+            p.drawText(QRectF(rect.right() - 120, 4, 120, 14), Qt.AlignmentFlag.AlignRight, "— All Positions")
         p.end()
 
 
+class CustomSynergiesDialog(QDialog):
+    """Clean, compact manager for user-defined multi-attribute synergies (A × B × C…)."""
+
+    def __init__(
+        self,
+        existing: list[dict[str, Any]],
+        palette: dict[str, Any],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Custom Attribute Synergies")
+        self.resize(660, 470)
+        self._palette = palette
+        self._synergies: list[dict[str, Any]] = copy.deepcopy(normalize_custom_synergies(existing))
+        self._checked_attrs: list[str] = []
+
+        # Build clean deduplicated attribute catalog (Outfield + GK + extras like Weak Foot & Position Familiarity)
+        out_set = {a for a in CUSTOMIZABLE_OUTFIELD_ATTRS if a != "PacAccSynergy"}
+        gk_set = {a for a in CUSTOMIZABLE_GK_ATTRS if a != "PacAccSynergy"}
+        self._out_only = out_set - gk_set
+        self._gk_only = gk_set - out_set
+        all_attrs = sorted(out_set | gk_set, key=lambda s: (0 if s in (POS_FAMILIARITY_ATTR, "Weak Foot") else 1, s.lower()))
+        self._all_attrs = all_attrs
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        intro = QLabel(
+            "Combine 2–8 attributes multiplicatively (e.g. Pace × Acceleration × Stamina). "
+            "Each synergy automatically appears in Weights & Roles (for weighting) and Curves (1–20) (for curve shaping).",
+            self,
+        )
+        intro.setObjectName("MutedLabel")
+        intro.setWordWrap(True)
+        root.addWidget(intro)
+
+        cols = QHBoxLayout()
+        cols.setSpacing(12)
+
+        # Left column: Create New Synergy
+        left_card = QFrame(self)
+        left_card.setObjectName("Card")
+        ll = QVBoxLayout(left_card)
+        ll.setContentsMargins(10, 10, 10, 10)
+        ll.setSpacing(7)
+
+        lt = QLabel("Create Synergy", left_card)
+        lt.setObjectName("CardTitle")
+        ll.addWidget(lt)
+
+        self.le_attr_search = QLineEdit(left_card)
+        self.le_attr_search.setPlaceholderText("Filter attributes…")
+        self.le_attr_search.textChanged.connect(self._rebuild_attr_list)
+        ll.addWidget(self.le_attr_search)
+
+        self.attr_list = QListWidget(left_card)
+        self.attr_list.setMouseTracking(True)
+        self.attr_list.viewport().setMouseTracking(True)
+        self.attr_list.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.attr_list.itemClicked.connect(self._on_attr_row_clicked)
+        self.attr_list.itemChanged.connect(self._on_attr_toggled)
+        ll.addWidget(self.attr_list, 1)
+
+        self.lbl_formula = QLabel("Pick 2 or more attributes above", left_card)
+        self.lbl_formula.setObjectName("Pill")
+        self.lbl_formula.setWordWrap(True)
+        ll.addWidget(self.lbl_formula)
+
+        name_row = QHBoxLayout()
+        name_row.setSpacing(6)
+        self.le_name = QLineEdit(left_card)
+        self.le_name.setPlaceholderText("Optional name (auto if blank)")
+        self.cb_pool = QComboBox(left_card)
+        self.cb_pool.addItem("Auto Pool", "auto")
+        self.cb_pool.addItem("Outfield & GK", "both")
+        self.cb_pool.addItem("Outfield Only", "outfield")
+        self.cb_pool.addItem("GK Only", "gk")
+        self.cb_pool.setToolTip(
+            format_tooltip_html(
+                "Synergy Pool",
+                "Controls whether this synergy appears in Outfield, Goalkeeper, or Both weight & curve lists.\n"
+                "Auto Pool automatically detects the right pool from the attributes you picked.",
+            )
+        )
+        name_row.addWidget(self.le_name, 1)
+        name_row.addWidget(self.cb_pool)
+        ll.addLayout(name_row)
+
+        add_row = QHBoxLayout()
+        self.btn_clear_pick = QPushButton("Clear Picks", left_card)
+        self.btn_clear_pick.clicked.connect(self._clear_picks)
+        self.btn_add = QPushButton("+ Add Synergy", left_card)
+        self.btn_add.setProperty("variant", "primary")
+        self.btn_add.setEnabled(False)
+        self.btn_add.clicked.connect(self._add_synergy)
+        add_row.addWidget(self.btn_clear_pick)
+        add_row.addStretch(1)
+        add_row.addWidget(self.btn_add)
+        ll.addLayout(add_row)
+        cols.addWidget(left_card, 1)
+
+        # Right column: Existing Synergies
+        right_card = QFrame(self)
+        right_card.setObjectName("Card")
+        rl = QVBoxLayout(right_card)
+        rl.setContentsMargins(10, 10, 10, 10)
+        rl.setSpacing(7)
+
+        rt = QLabel("Active Custom Synergies", right_card)
+        rt.setObjectName("CardTitle")
+        rl.addWidget(rt)
+
+        builtin = QLabel("Built-in: PacAccSynergy (Pace × Acceleration) is always available in Weights & Curves.", right_card)
+        builtin.setObjectName("MutedLabel")
+        builtin.setWordWrap(True)
+        rl.addWidget(builtin)
+
+        self.syn_list = QListWidget(right_card)
+        self.syn_list.setMouseTracking(True)
+        self.syn_list.viewport().setMouseTracking(True)
+        self.syn_list.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.syn_list.itemSelectionChanged.connect(self._sync_remove_btn)
+        rl.addWidget(self.syn_list, 1)
+
+        rem_row = QHBoxLayout()
+        rem_row.addStretch(1)
+        self.btn_remove = QPushButton("Remove Selected", right_card)
+        self.btn_remove.setProperty("variant", "danger")
+        self.btn_remove.setEnabled(False)
+        self.btn_remove.clicked.connect(self._remove_selected)
+        rem_row.addWidget(self.btn_remove)
+        rl.addLayout(rem_row)
+        cols.addWidget(right_card, 1)
+
+        root.addLayout(cols, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        btn_cancel = QPushButton("Cancel", self)
+        btn_done = QPushButton("Done", self)
+        btn_done.setProperty("variant", "primary")
+        btn_cancel.clicked.connect(self.reject)
+        btn_done.clicked.connect(self.accept)
+        foot.addWidget(btn_cancel)
+        foot.addWidget(btn_done)
+        root.addLayout(foot)
+
+        self._rebuild_attr_list()
+        self._rebuild_syn_list()
+
+    def _rebuild_attr_list(self) -> None:
+        q = self.le_attr_search.text().strip().lower()
+        checked_set = set(self._checked_attrs)
+        self.attr_list.blockSignals(True)
+        self.attr_list.clear()
+        for attr in self._all_attrs:
+            if q and q not in attr.lower():
+                continue
+            tag = " [GK]" if attr in self._gk_only else (" [Out]" if attr in self._out_only else "")
+            it = QListWidgetItem(f"{attr}{tag}")
+            it.setData(Qt.ItemDataRole.UserRole, attr)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked if attr in checked_set else Qt.CheckState.Unchecked)
+            self.attr_list.addItem(it)
+        self.attr_list.blockSignals(False)
+
+    def _on_attr_row_clicked(self, item: QListWidgetItem) -> None:
+        # Clicking anywhere on the row label outside the checkbox toggles its check state (DPI/zoom-aware)
+        pos = self.attr_list.viewport().mapFromGlobal(self.attr_list.cursor().pos())
+        rect = self.attr_list.visualItemRect(item)
+        opt = QStyleOptionViewItem()
+        self.attr_list.initViewItemOption(opt)
+        opt.rect = rect
+        opt.features |= QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        cb_rect = self.attr_list.style().subElementRect(
+            QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, self.attr_list
+        )
+        if not cb_rect.adjusted(-3, -3, 3, 3).contains(pos):
+            item.setCheckState(
+                Qt.CheckState.Unchecked
+                if item.checkState() == Qt.CheckState.Checked
+                else Qt.CheckState.Checked
+            )
+
+    def _on_attr_toggled(self, item: QListWidgetItem) -> None:
+        attr = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not attr:
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            if attr not in self._checked_attrs:
+                if len(self._checked_attrs) >= 8:
+                    self.attr_list.blockSignals(True)
+                    item.setCheckState(Qt.CheckState.Unchecked)
+                    self.attr_list.blockSignals(False)
+                    return
+                self._checked_attrs.append(attr)
+        else:
+            if attr in self._checked_attrs:
+                self._checked_attrs.remove(attr)
+        self._update_formula_preview()
+
+    def _update_formula_preview(self) -> None:
+        n = len(self._checked_attrs)
+        if n < 2:
+            if n == 0:
+                self.lbl_formula.setText("Pick 2–8 attributes above")
+            else:
+                self.lbl_formula.setText(f"{self._checked_attrs[0]} × … (pick at least 1 more)")
+            self.btn_add.setEnabled(False)
+        else:
+            self.lbl_formula.setText(" × ".join(self._checked_attrs))
+            self.btn_add.setEnabled(True)
+
+    def _clear_picks(self) -> None:
+        self._checked_attrs.clear()
+        self.le_name.clear()
+        self._rebuild_attr_list()
+        self._update_formula_preview()
+
+    def _resolve_pool(self, attrs: list[str]) -> str:
+        has_gk_only = any(a in self._gk_only for a in attrs)
+        has_out_only = any(a in self._out_only for a in attrs)
+        if has_gk_only and has_out_only:
+            return ""
+        choice = str(self.cb_pool.currentData() or "auto")
+        if choice == "gk" and not has_out_only:
+            return "gk"
+        if choice == "outfield" and not has_gk_only:
+            return "outfield"
+        if choice == "both" and not has_gk_only and not has_out_only:
+            return "both"
+        if has_gk_only:
+            return "gk"
+        if has_out_only:
+            return "outfield"
+        return "both"
+
+    def _add_synergy(self, *, silent: bool = False) -> bool:
+        if len(self._checked_attrs) < 2:
+            return False
+        attrs = list(self._checked_attrs)
+        pool = self._resolve_pool(attrs)
+        if not pool:
+            if not silent:
+                QMessageBox.warning(
+                    self,
+                    "Incompatible Attributes",
+                    "Cannot mix Outfield-only [Out] and Goalkeeper-only [GK] attributes in the same synergy.",
+                )
+            return False
+        raw_name = self.le_name.text().strip()
+        if not raw_name:
+            parts = [SHORT_LABEL.get(a, _SHORT_EXTRA_LABELS.get(a, a[:4])) for a in attrs]
+            raw_name = "×".join(parts) + " Syn"
+        candidate = {"name": raw_name, "attrs": attrs, "pool": pool}
+        existing_names = {s["name"].lower() for s in self._synergies}
+        if raw_name.lower() in existing_names:
+            if not silent:
+                QMessageBox.warning(self, "Duplicate Name", f"A custom synergy named '{raw_name}' already exists.")
+            return False
+        normalized = normalize_custom_synergies(self._synergies + [candidate])
+        if len(normalized) == len(self._synergies):
+            if not silent:
+                QMessageBox.warning(
+                    self,
+                    "Invalid Synergy",
+                    "That name conflicts with a built-in attribute/synergy or uses incompatible attributes. Try another name.",
+                )
+            return False
+        self._synergies = normalized
+        self._clear_picks()
+        self._rebuild_syn_list()
+        return True
+
+    def accept(self) -> None:
+        # If user checked 2+ attributes and clicked Done directly, auto-add that synergy instead of dropping it
+        if len(self._checked_attrs) >= 2:
+            self._add_synergy(silent=True)
+        super().accept()
+
+    def _rebuild_syn_list(self) -> None:
+        self.syn_list.clear()
+        pool_lbls = {"both": "Outfield & GK", "outfield": "Outfield", "gk": "GK"}
+        for s in self._synergies:
+            formula = " × ".join(s["attrs"])
+            pl = pool_lbls.get(s.get("pool", "both"), "Outfield & GK")
+            it = QListWidgetItem(f"{s['name']}\n  {formula}  [{pl}]")
+            it.setData(Qt.ItemDataRole.UserRole, s["name"])
+            self.syn_list.addItem(it)
+        self._sync_remove_btn()
+
+    def _sync_remove_btn(self) -> None:
+        self.btn_remove.setEnabled(self.syn_list.currentItem() is not None)
+
+    def _remove_selected(self) -> None:
+        it = self.syn_list.currentItem()
+        if it is None:
+            return
+        name = str(it.data(Qt.ItemDataRole.UserRole) or "")
+        self._synergies = [s for s in self._synergies if s["name"] != name]
+        self._rebuild_syn_list()
+
+    def synergies(self) -> list[dict[str, Any]]:
+        return copy.deepcopy(self._synergies)
+
+
 class SettingsDialog(QDialog):
-    """Full 6-tab Settings & Formulas dialog matching 100% of backend capabilities."""
+    """Full 8-tab Settings & Formulas dialog with calm single-focus tabs, live status pill, synced sliders, interactive QPainter 1-20 & Dev Age curves, Privacy & Masking, Display, and Files & Engine."""
 
     settingsApplied = Signal(dict)
     weighingsChanged = Signal()
@@ -640,6 +998,8 @@ class SettingsDialog(QDialog):
         self.dwrs_cfg = copy.deepcopy(cfg.get("dwrs", {}))
         self.dev_cfg = copy.deepcopy(cfg.get("development", {}))
         self.priv_cfg = copy.deepcopy(cfg.get("privacy", {}))
+        if self.dwrs_cfg.get("include_hidden_hg", True) and self.priv_cfg.get("exclude_hidden_from_ratings"):
+            self.priv_cfg["exclude_hidden_from_ratings"] = False
         self.ui_cfg = copy.deepcopy(cfg.get("ui", {}))
         self.facepack_dir = str(cfg.get("facepack_dir") or "")
         self.save_parser_mode = str(cfg.get("save_parser_mode") or "rust").strip().lower()
@@ -647,17 +1007,26 @@ class SettingsDialog(QDialog):
             self.save_parser_mode = "rust"
         self.save_parser_info = copy.deepcopy(self.status.get("save_parser") or {})
 
-        self.pos_meta = self.status.get("position_weights", {})
-        self.curve_meta = self.status.get("attribute_curves", {})
-        self.role_meta = self.status.get("role_mods", {})
+        self.pos_meta = copy.deepcopy(self.status.get("position_weights", {}))
+        self.curve_meta = copy.deepcopy(self.status.get("attribute_curves", {}))
+        self.role_meta = copy.deepcopy(self.status.get("role_mods", {}))
 
+        self._preserved_min_pos: int = max(1, min(20, int(self.dwrs_cfg.get("min_position_rating", 15))))
         self.custom_weights: dict[str, dict[str, float]] = copy.deepcopy(self.dwrs_cfg.get("custom_weights") or {})
         self.custom_curves: dict[str, dict[str, list[float]]] = copy.deepcopy(self.dwrs_cfg.get("custom_curves") or {})
         self.custom_role_mods: dict[str, dict[str, float]] = copy.deepcopy(self.dwrs_cfg.get("custom_role_mods") or {})
         self.custom_role_weights: dict[str, dict[str, float]] = copy.deepcopy(self.dwrs_cfg.get("custom_role_weights") or {})
+        self.custom_role_familiarity: dict[str, float] = normalize_custom_role_familiarity(
+            self.dwrs_cfg.get("custom_role_familiarity")
+        )
+        self.custom_synergies: list[dict[str, Any]] = normalize_custom_synergies(
+            self.dwrs_cfg.get("custom_synergies")
+        )
 
         self._cur_curve_pool = "outfield"
         self._cur_curve_attr = ""
+        self._committing_inputs = False
+        self._prev_dev_mode: str = str(self.dev_cfg.get("dev_mode", "empirical"))
         self._curve_spins: list[QDoubleSpinBox] = []
         self._age_spins: dict[str, QDoubleSpinBox] = {}
         self._priv_hidden_checks: dict[str, QCheckBox] = {}
@@ -674,6 +1043,9 @@ class SettingsDialog(QDialog):
             for w in self.findChildren(cls):
                 w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
                 w.installEventFilter(self._no_wheel_filter)
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -692,14 +1064,16 @@ class SettingsDialog(QDialog):
         hdr.addStretch(1)
         root.addLayout(hdr)
 
-        # 6-Tab widget (escaped && for Qt tab mnemonics, concise titles so all 6 fit with zero scroll arrows)
+        # 8 calm, single-focus tabs (escaped && for Qt tab mnemonics; concise titles fit on one row with zero scroll arrows)
         self.tabs = QTabWidget(self)
-        self.tabs.addTab(self._build_tab_formulas(), "Formulas")
+        self.tabs.addTab(self._build_tab_formulas(), "Ratings")
         self.tabs.addTab(self._build_tab_weights(), "Weights && Roles")
         self.tabs.addTab(self._build_tab_curves(), "Curves (1–20)")
+        self.tabs.addTab(self._build_tab_development(), "Development")
         self.tabs.addTab(self._build_tab_dev_age(), "Dev Age")
-        self.tabs.addTab(self._build_tab_privacy(), "Privacy && Masking")
-        self.tabs.addTab(self._build_tab_theme(), "Theme && Display")
+        self.tabs.addTab(self._build_tab_privacy(), "Privacy")
+        self.tabs.addTab(self._build_tab_theme(), "Display")
+        self.tabs.addTab(self._build_tab_system(), "Files && Engine")
         root.addWidget(self.tabs, 1)
 
         # Footer: exported_weighings bar + actions
@@ -791,59 +1165,132 @@ class SettingsDialog(QDialog):
         self.lbl_rating_info.setObjectName("MutedLabel")
         self.lbl_rating_info.setWordWrap(True)
 
-        self.sp_min_pos = QSpinBox(c1)
-        self.sp_min_pos.setRange(1, 20)
-        self.sp_min_pos.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
-        self.sp_min_pos.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.chk_hidden_hg = QCheckBox("Include Hidden Match Attributes (Consistency, Important Matches, Pressure, Professionalism)", c1)
-        self.chk_hidden_hg.toggled.connect(self._update_status_pill)
+        self.chk_hidden_hg.toggled.connect(self._on_hidden_hg_toggled)
+
+        # Global Position Familiarity Boost row (default 0.0 = off; scope: Both / Positions Only / Roles Only)
+        self.pos_fam_box = QFrame(c1)
+        self.pos_fam_box.setObjectName("SettingRow")
+        self.pos_fam_box.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.pos_fam_box.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        pf_lay = QHBoxLayout(self.pos_fam_box)
+        pf_lay.setContentsMargins(6, 4, 6, 4)
+        pf_lay.setSpacing(8)
+        self._pos_fam_syncing = False
+
+        fam_boost_tip = format_tooltip_html(
+            "Global Position Familiarity Boost (Default: 0.0 — Off)",
+            "Applies a global Position Familiarity weight across your chosen scope:\n"
+            "• Both: applies to both 10 Position Groups and 79 Individual Roles\n"
+            "• Positions Only: applies only to Positional ratings (FM27 Positional, Positional Blank, & Drawer Positional Ratings)\n"
+            "• Roles Only: applies only to Individual Role ratings (Positional + Role Mix, Role-Only Blank, FM26 Classic, & Role-Only profiles)\n\n"
+            "Individual Override Rule:\n"
+            "If you also set a different 'Position Familiarity' weight for a specific Position Group or Role in Weights & Roles, "
+            "that individual setting overrides this global value for that position or role (setting an individual position/role to 0 overrides a non-zero global boost).\n\n"
+            "Tip: Shape how 1–20 familiarity scores in Curves (1–20) → Position Familiarity.",
+            title_color=_tip_col,
+        )
+        self.lbl_pos_fam = QLabel("Global Position Familiarity Boost:", self.pos_fam_box)
+        self.lbl_pos_fam.setToolTip(fam_boost_tip)
+        self.sl_pos_fam = QSlider(Qt.Orientation.Horizontal, self.pos_fam_box)
+        self.sl_pos_fam.setRange(-100, 100)
+        self.sl_pos_fam.setMinimumWidth(130)
+        self.sl_pos_fam.setToolTip(fam_boost_tip)
+        self.sp_pos_fam = QDoubleSpinBox(self.pos_fam_box)
+        self.sp_pos_fam.setRange(-500.0, 500.0)
+        self.sp_pos_fam.setDecimals(1)
+        self.sp_pos_fam.setSingleStep(5.0)
+        self.sp_pos_fam.setFixedWidth(74)
+        self.sp_pos_fam.setLocale(QLocale.c())
+        self.sp_pos_fam.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+        self.sp_pos_fam.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sp_pos_fam.setToolTip(fam_boost_tip)
+        self.cb_pos_fam_scope = QComboBox(self.pos_fam_box)
+        self.cb_pos_fam_scope.addItem("Both (Positions & Roles)", "both")
+        self.cb_pos_fam_scope.addItem("Positions Only", "positions")
+        self.cb_pos_fam_scope.addItem("Roles Only", "roles")
+        self.cb_pos_fam_scope.setToolTip(fam_boost_tip)
+        self.btn_pos_fam_reset = QPushButton("↺", self.pos_fam_box)
+        self.btn_pos_fam_reset.setFixedSize(26, 24)
+        self.btn_pos_fam_reset.setStyleSheet("padding: 0px;")
+        self.btn_pos_fam_reset.setToolTip("Reset Global Position Familiarity Boost to 0.0 (Off)")
+        self.btn_pos_fam_reset.clicked.connect(self._reset_global_pos_fam)
+        self.sl_pos_fam.valueChanged.connect(self._on_pos_fam_slider)
+        self.sp_pos_fam.valueChanged.connect(self._on_pos_fam_spin)
+        self.cb_pos_fam_scope.currentIndexChanged.connect(self._on_pos_fam_scope_changed)
+
+        pf_lay.addWidget(self.lbl_pos_fam)
+        pf_lay.addWidget(self.sl_pos_fam, 1)
+        pf_lay.addWidget(self.sp_pos_fam)
+        pf_lay.addWidget(self.cb_pos_fam_scope)
+        pf_lay.addWidget(self.btn_pos_fam_reset)
 
         # Shared Role Share / Tilt Scale container (visible in FM27 Role-Adjusted & FM26 Classic)
         self.role_share_box = QFrame(c1)
-        self.role_share_box.setStyleSheet("QFrame { background: transparent; border: none; }")
-        rs_lay = QGridLayout(self.role_share_box)
-        rs_lay.setContentsMargins(0, 6, 0, 2)
-        rs_lay.setHorizontalSpacing(10)
-        rs_lay.setVerticalSpacing(6)
+        self.role_share_box.setObjectName("RoleShareWrap")
+        self.role_share_box.setStyleSheet("QFrame#RoleShareWrap { background: transparent; border: none; }")
+        rs_outer = QHBoxLayout(self.role_share_box)
+        rs_outer.setContentsMargins(0, 4, 0, 2)
+        rs_outer.setSpacing(8)
+        rs_rows = QVBoxLayout()
+        rs_rows.setContentsMargins(0, 0, 0, 0)
+        rs_rows.setSpacing(4)
         self._share_syncing = False
 
-        self.lbl_role_share = QLabel("Outfield Role Share:", self.role_share_box)
-        self.sl_role_share = QSlider(Qt.Orientation.Horizontal, self.role_share_box)
+        rs_row1 = QFrame(self.role_share_box)
+        rs_row1.setObjectName("SettingRow")
+        rs_row1.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        rs_row1.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        r1l = QHBoxLayout(rs_row1)
+        r1l.setContentsMargins(6, 3, 6, 3)
+        r1l.setSpacing(10)
+        self.lbl_role_share = QLabel("Outfield Role Share:", rs_row1)
+        self.lbl_role_share.setMinimumWidth(148)
+        self.sl_role_share = QSlider(Qt.Orientation.Horizontal, rs_row1)
         self.sl_role_share.setRange(0, 95)
         self.sl_role_share.setMinimumWidth(140)
-        self.sp_role_share = QDoubleSpinBox(self.role_share_box)
+        self.sp_role_share = QDoubleSpinBox(rs_row1)
         self.sp_role_share.setRange(0.0, 0.95)
         self.sp_role_share.setDecimals(2)
         self.sp_role_share.setSingleStep(0.01)
         self.sp_role_share.setFixedWidth(72)
-        self.lbl_role_share_badge = QLabel("", self.role_share_box)
+        self.lbl_role_share_badge = QLabel("", rs_row1)
         self.lbl_role_share_badge.setMinimumWidth(132)
+        r1l.addWidget(self.lbl_role_share)
+        r1l.addWidget(self.sl_role_share, 1)
+        r1l.addWidget(self.sp_role_share)
+        r1l.addWidget(self.lbl_role_share_badge)
 
-        self.lbl_gk_role_share = QLabel("GK Role Share:", self.role_share_box)
-        self.sl_gk_role_share = QSlider(Qt.Orientation.Horizontal, self.role_share_box)
+        rs_row2 = QFrame(self.role_share_box)
+        rs_row2.setObjectName("SettingRow")
+        rs_row2.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        rs_row2.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        r2l = QHBoxLayout(rs_row2)
+        r2l.setContentsMargins(6, 3, 6, 3)
+        r2l.setSpacing(10)
+        self.lbl_gk_role_share = QLabel("GK Role Share:", rs_row2)
+        self.lbl_gk_role_share.setMinimumWidth(148)
+        self.sl_gk_role_share = QSlider(Qt.Orientation.Horizontal, rs_row2)
         self.sl_gk_role_share.setRange(0, 95)
         self.sl_gk_role_share.setMinimumWidth(140)
-        self.sp_gk_role_share = QDoubleSpinBox(self.role_share_box)
+        self.sp_gk_role_share = QDoubleSpinBox(rs_row2)
         self.sp_gk_role_share.setRange(0.0, 0.95)
         self.sp_gk_role_share.setDecimals(2)
         self.sp_gk_role_share.setSingleStep(0.01)
         self.sp_gk_role_share.setFixedWidth(72)
-        self.lbl_gk_role_share_badge = QLabel("", self.role_share_box)
+        self.lbl_gk_role_share_badge = QLabel("", rs_row2)
         self.lbl_gk_role_share_badge.setMinimumWidth(132)
+        r2l.addWidget(self.lbl_gk_role_share)
+        r2l.addWidget(self.sl_gk_role_share, 1)
+        r2l.addWidget(self.sp_gk_role_share)
+        r2l.addWidget(self.lbl_gk_role_share_badge)
 
+        rs_rows.addWidget(rs_row1)
+        rs_rows.addWidget(rs_row2)
         self.btn_share_1to1 = QPushButton("Normal 1:1", self.role_share_box)
         self.btn_share_1to1.clicked.connect(self._reset_role_shares_1to1)
-
-        rs_lay.addWidget(self.lbl_role_share, 0, 0)
-        rs_lay.addWidget(self.sl_role_share, 0, 1)
-        rs_lay.addWidget(self.sp_role_share, 0, 2)
-        rs_lay.addWidget(self.lbl_role_share_badge, 0, 3)
-        rs_lay.addWidget(self.btn_share_1to1, 0, 4, 2, 1, Qt.AlignmentFlag.AlignVCenter)
-        rs_lay.addWidget(self.lbl_gk_role_share, 1, 0)
-        rs_lay.addWidget(self.sl_gk_role_share, 1, 1)
-        rs_lay.addWidget(self.sp_gk_role_share, 1, 2)
-        rs_lay.addWidget(self.lbl_gk_role_share_badge, 1, 3)
-        rs_lay.setColumnStretch(1, 1)
+        rs_outer.addLayout(rs_rows, 1)
+        rs_outer.addWidget(self.btn_share_1to1, 0, Qt.AlignmentFlag.AlignVCenter)
 
         # Legacy-only Key / Preferable multipliers container (FM26 Classic only)
         self.legacy_box = QWidget(c1)
@@ -886,27 +1333,39 @@ class SettingsDialog(QDialog):
 
         g1.addWidget(QLabel("Rating Model:"), 0, 0)
         g1.addWidget(self.cb_rating_mode, 0, 1)
-        g1.addWidget(QLabel("Natural Position Min (1–20):"), 0, 2)
-        g1.addWidget(self.sp_min_pos, 0, 3)
+        g1.setColumnStretch(1, 1)
         l1.addLayout(g1)
         l1.addWidget(self.lbl_rating_info)
         l1.addWidget(self.chk_hidden_hg)
+        l1.addWidget(self.pos_fam_box)
         l1.addWidget(self.role_share_box)
         l1.addWidget(self.legacy_box)
         lay.addWidget(c1)
+        lay.addStretch(1)
+        scroll.setWidget(w)
+        return scroll
 
-        # Development card
+    # ── Tab 4: Development Model ─────────────────────────────────────
+    def _build_tab_development(self) -> QWidget:
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(12)
+
         c2 = QFrame(w)
         c2.setObjectName("Card")
         l2 = QVBoxLayout(c2)
-        l2.setSpacing(8)
+        l2.setContentsMargins(14, 12, 14, 12)
+        l2.setSpacing(10)
         t2 = QLabel("Development Probability & Projected CA", c2)
         t2.setObjectName("CardTitle")
         l2.addWidget(t2)
 
         g2 = QGridLayout()
-        g2.setHorizontalSpacing(12)
-        g2.setVerticalSpacing(6)
+        g2.setHorizontalSpacing(14)
+        g2.setVerticalSpacing(10)
         self.cb_dev_mode = QComboBox(c2)
         self.cb_dev_mode.addItem("FM27 Empirical (Default)", "empirical")
         self.cb_dev_mode.addItem("Classic Age-Table", "legacy")
@@ -917,6 +1376,7 @@ class SettingsDialog(QDialog):
         self.lbl_dev_info.setWordWrap(True)
 
         self.chk_gap_aware = QCheckBox("Use Gap-Aware Mode for primary Dev%", c2)
+        self.chk_gap_aware.toggled.connect(self._update_status_pill)
         self.sp_prof_w = QDoubleSpinBox(c2)
         self.sp_amb_w = QDoubleSpinBox(c2)
         self.sp_det_w = QDoubleSpinBox(c2)
@@ -1046,14 +1506,19 @@ class SettingsDialog(QDialog):
         self.chk_show_zero.setChecked(True)
         self.chk_show_zero.toggled.connect(self._render_weight_rows)
 
+        self.btn_synergies = QPushButton("+ Synergies", w)
+        self.btn_synergies.clicked.connect(self._open_custom_synergies)
+
         self.lbl_weight_hint = QLabel("", w)
         self.lbl_weight_hint.setObjectName("MutedLabel")
         self.lbl_weight_hint.setWordWrap(True)
 
         row2.addWidget(self.le_weight_filter)
         row2.addWidget(self.chk_show_zero)
-        row2.addWidget(self.lbl_weight_hint, 1)
+        row2.addWidget(self.btn_synergies)
+        row2.addStretch(1)
         lay.addLayout(row2)
+        lay.addWidget(self.lbl_weight_hint)
 
         self.weight_scroll = QScrollArea(w)
         self.weight_scroll.setWidgetResizable(True)
@@ -1135,7 +1600,7 @@ class SettingsDialog(QDialog):
         for idx, (_delta, attr, dv, cv) in enumerate(badge_source):
             if idx >= 2:
                 break
-            lbl = SHORT_LABEL.get(attr, attr) if use_short else attr
+            lbl = SHORT_LABEL.get(attr, _SHORT_EXTRA_LABELS.get(attr, attr)) if use_short else attr
             if is_role:
                 ch_short = f"{lbl} {cv:+.2f}" if abs(dv) < 1e-4 else f"{lbl} {dv:+.2f}→{cv:+.2f}"
             else:
@@ -1162,8 +1627,14 @@ class SettingsDialog(QDialog):
         mode = self._cur_rating_mode()
         tip_title = ""
         if self._weight_mode == "pos":
+            g_pf_val, _ = self._inherited_pos_fam_for_group()
             if mode == "positional_blank":
-                ov = {k: v for k, v in self.custom_weights.get(target_id, {}).items() if abs(float(v)) >= 1e-4}
+                ov = {
+                    k: v
+                    for k, v in self.custom_weights.get(target_id, {}).items()
+                    if (k == POS_FAMILIARITY_ATTR and abs(float(v) - g_pf_val) >= 1e-4)
+                    or (k != POS_FAMILIARITY_ATTR and abs(float(v)) >= 1e-4)
+                }
                 entries = sorted(
                     [(abs(float(v)), str(a), float(v)) for a, v in ov.items()],
                     key=lambda t: (-t[0], t[1].lower()),
@@ -1184,14 +1655,18 @@ class SettingsDialog(QDialog):
                     tip_title = f"{base_label.strip()} — {len(entries)} Weights Set"
             else:
                 grp = next((g for g in self.pos_meta.get("groups", []) if g["id"] == target_id), None)
-                defaults = grp.get("defaults", {}) if grp else {}
+                defaults = dict(grp.get("defaults", {})) if grp else {}
+                if abs(g_pf_val) >= 1e-4:
+                    defaults[POS_FAMILIARITY_ATTR] = g_pf_val
                 ov = self.custom_weights.get(target_id, {})
                 badge, tip_body = self._format_target_changes(ov, defaults, is_role=False)
                 tip_title = f"{base_label.strip()} — {len(ov)} Modified"
         elif mode == "role_blank" or target_id in self.custom_role_weights:
-            sw = self.custom_role_weights.get(target_id, {})
+            sw = dict(self.custom_role_weights.get(target_id, {}))
+            if target_id in self.custom_role_familiarity:
+                sw[POS_FAMILIARITY_ATTR] = float(self.custom_role_familiarity[target_id])
             entries = sorted(
-                [(abs(float(v)), str(a), float(v)) for a, v in sw.items() if abs(float(v)) >= 1e-4],
+                [(abs(float(v)), str(a), float(v)) for a, v in sw.items() if (a == POS_FAMILIARITY_ATTR and target_id in self.custom_role_familiarity) or abs(float(v)) >= 1e-4],
                 key=lambda t: (-t[0], t[1].lower()),
             )
             if not entries:
@@ -1204,7 +1679,7 @@ class SettingsDialog(QDialog):
             else:
                 use_short = len(entries) > 1
                 top_parts = [
-                    f"{SHORT_LABEL.get(a, a) if use_short else a} {self._fmt_num_compact(v)}"
+                    f"{SHORT_LABEL.get(a, _SHORT_EXTRA_LABELS.get(a, a)) if use_short else a} {self._fmt_num_compact(v)}"
                     for _, a, v in entries[:2]
                 ]
                 extra = len(entries) - len(top_parts)
@@ -1228,7 +1703,15 @@ class SettingsDialog(QDialog):
             defaults = rspec.get("defaults", {}) if rspec else {}
             ov = self.custom_role_mods.get(target_id, {})
             badge, tip_body = self._format_target_changes(ov, defaults, is_role=True)
-            tip_title = f"{base_label.strip()} — {len(ov)} Modified"
+            mod_cnt = len(ov)
+            if target_id in self.custom_role_familiarity:
+                rf_v = float(self.custom_role_familiarity[target_id])
+                rf_tag = f"PosFam {self._fmt_num_compact(rf_v)}"
+                badge = f"{rf_tag}, {badge}" if badge else rf_tag
+                rf_line = f"• {POS_FAMILIARITY_ATTR}: {self._fmt_num_compact(rf_v)} (role override)"
+                tip_body = f"{rf_line}\n{tip_body}" if tip_body else rf_line
+                mod_cnt += 1
+            tip_title = f"{base_label.strip()} — {mod_cnt} Modified"
 
         display_text = f"{base_label}  ● {badge}" if badge else base_label
         self.cb_weight_target.setItemText(idx, display_text)
@@ -1338,28 +1821,45 @@ class SettingsDialog(QDialog):
                     "Adjust attribute importance for each of the 10 position groups (positive = desired, 0 = ignored, negative = penalized)."
                 )
             defaults = {} if is_pos_blank else grp.get("defaults", {})
+            raw_ov = self.custom_weights.get(target, {})
             overrides = (
-                {k: v for k, v in self.custom_weights.get(target, {}).items() if abs(float(v)) >= 1e-4}
+                {k: v for k, v in raw_ov.items() if k == POS_FAMILIARITY_ATTR or abs(float(v)) >= 1e-4}
                 if is_pos_blank
-                else self.custom_weights.get(target, {})
+                else raw_ov
             )
-            max_w = max([abs(float(v)) for v in defaults.values()] + [abs(float(v)) for v in overrides.values()] + [30.0])
+            g_pf_val, g_pf_lbl = self._inherited_pos_fam_for_group()
+            syn_formulas = self.pos_meta.get("synergy_formulas") or {}
+            max_w = max(
+                [abs(float(v)) for v in defaults.values()]
+                + [abs(float(v)) for v in overrides.values()]
+                + [abs(g_pf_val), 30.0]
+            )
             slider_max = min(500.0, max(40.0, round(max_w * 1.5, 0)))
+
+            def _eff_pos_val(a: str) -> float:
+                if a in overrides:
+                    return float(overrides[a])
+                if a == POS_FAMILIARITY_ATTR:
+                    return g_pf_val
+                return float(defaults.get(a, 0.0))
+
             ordered = sorted(
                 attrs,
                 key=lambda a: (
-                    -abs(overrides.get(a, defaults.get(a, 0.0))),
-                    0 if overrides.get(a, defaults.get(a, 0.0)) >= 0 else 1,
+                    -abs(_eff_pos_val(a)),
+                    0 if _eff_pos_val(a) >= 0 else 1,
                     a.lower(),
                 ),
             )
             for attr in ordered:
                 if q and q not in attr.lower():
                     continue
-                dval = float(defaults.get(attr, 0.0))
+                is_pf = attr == POS_FAMILIARITY_ATTR
+                dval = g_pf_val if is_pf else float(defaults.get(attr, 0.0))
                 cur = float(overrides[attr]) if attr in overrides else dval
                 if not show_zero and abs(cur) < 1e-4 and abs(dval) < 1e-4 and attr not in overrides:
                     continue
+                row_tip = self._attr_row_tooltip(attr, syn_formulas, is_role=False)
                 row = BipolarWeightRow(
                     attr,
                     cur,
@@ -1369,6 +1869,9 @@ class SettingsDialog(QDialog):
                     spin_limit=500.0,
                     decimals=1,
                     step=1.0,
+                    default_label=(g_pf_lbl if is_pf else ""),
+                    tooltip=row_tip,
+                    force_modified=(True if (is_pf and attr in overrides) else None),
                     palette=self.palette,
                     parent=self.weight_container,
                 )
@@ -1380,6 +1883,8 @@ class SettingsDialog(QDialog):
             if rspec is None:
                 return
             attrs = self.role_meta.get("gk_attrs", []) if rspec.get("is_gk") else self.role_meta.get("outfield_attrs", [])
+            syn_formulas = self.role_meta.get("synergy_formulas") or self.pos_meta.get("synergy_formulas") or {}
+            stratum_grp = str(rspec.get("stratum", ""))
             is_role_blank = mode == "role_blank"
             is_standalone = is_role_blank or (target in self.custom_role_weights)
             self.chk_role_standalone.blockSignals(True)
@@ -1391,6 +1896,8 @@ class SettingsDialog(QDialog):
                 else "Use ONLY this role's own weights (ignore Position Group & Role Share)"
             )
             self.chk_role_standalone.blockSignals(False)
+
+            inh_pf_val, inh_pf_lbl = self._inherited_pos_fam_for_role(stratum_grp, is_standalone=is_standalone)
 
             if is_standalone:
                 sw = self.custom_role_weights.get(target, {})
@@ -1405,36 +1912,56 @@ class SettingsDialog(QDialog):
                 self.btn_zero_group.setToolTip(
                     "Set every attribute weight for ONLY this role to 0.0 so you can build it from scratch (all other roles stay untouched)."
                 )
-                max_w = max([abs(float(v)) for v in sw.values()] + [30.0])
+                max_w = max(
+                    [abs(float(v)) for v in sw.values()]
+                    + [abs(inh_pf_val), abs(float(self.custom_role_familiarity.get(target, 0.0))), 30.0]
+                )
                 slider_max = min(500.0, max(40.0, round(max_w * 1.5, 0)))
+
+                def _eff_sw(a: str) -> float:
+                    if a == POS_FAMILIARITY_ATTR:
+                        return float(self.custom_role_familiarity[target]) if target in self.custom_role_familiarity else inh_pf_val
+                    return float(sw.get(a, 0.0))
+
                 ordered = sorted(
                     attrs,
                     key=lambda a: (
-                        -abs(float(sw.get(a, 0.0))),
-                        0 if float(sw.get(a, 0.0)) >= 0 else 1,
+                        -abs(_eff_sw(a)),
+                        0 if _eff_sw(a) >= 0 else 1,
                         a.lower(),
                     ),
                 )
                 for attr in ordered:
                     if q and q not in attr.lower():
                         continue
-                    cur = float(sw.get(attr, 0.0))
-                    if not show_zero and abs(cur) < 1e-4:
+                    is_pf = attr == POS_FAMILIARITY_ATTR
+                    dval = inh_pf_val if is_pf else 0.0
+                    cur = _eff_sw(attr)
+                    has_ov = (target in self.custom_role_familiarity) if is_pf else (attr in sw)
+                    if not show_zero and abs(cur) < 1e-4 and abs(dval) < 1e-4 and not has_ov:
                         continue
+                    row_tip = self._attr_row_tooltip(attr, syn_formulas, is_role=True)
                     row = BipolarWeightRow(
                         attr,
                         cur,
-                        0.0,
+                        dval,
                         bipolar=True,
                         max_val=slider_max,
                         spin_limit=500.0,
                         decimals=1,
                         step=1.0,
+                        default_label=(inh_pf_lbl if is_pf else ""),
+                        tooltip=row_tip,
+                        force_modified=(True if (is_pf and target in self.custom_role_familiarity) else None),
                         palette=self.palette,
                         parent=self.weight_container,
                     )
-                    row.valueChanged.connect(lambda a, v, rid=target: self._set_role_standalone_weight(rid, a, v))
-                    row.resetClicked.connect(lambda a, rid=target: self._reset_role_standalone_attr(rid, a))
+                    if is_pf:
+                        row.valueChanged.connect(lambda _a, v, rid=target, dv=dval: self._set_role_familiarity(rid, v, dv))
+                        row.resetClicked.connect(lambda _a, rid=target: self._reset_role_familiarity(rid))
+                    else:
+                        row.valueChanged.connect(lambda a, v, rid=target: self._set_role_standalone_weight(rid, a, v))
+                        row.resetClicked.connect(lambda a, rid=target: self._reset_role_standalone_attr(rid, a))
                     self.weight_rows_lay.addWidget(row)
             else:
                 if mode == "positional_blank":
@@ -1445,28 +1972,216 @@ class SettingsDialog(QDialog):
                     out_m = max(0.0, min(2.0, float(self.sp_role_share.value()) / 0.33))
                     gk_m = max(0.0, min(3.0, float(self.sp_gk_role_share.value()) / 0.20))
                     self.lbl_weight_hint.setText(
-                        f"Tilt mode (layered onto {rspec.get('stratum', '')} Position Group · scale Outfield {out_m:.2f}× / GK {gk_m:.2f}×). Check the box above for 100% standalone weights."
+                        f"Tilt mode (layered onto {stratum_grp} Position Group · scale Outfield {out_m:.2f}× / GK {gk_m:.2f}×). Check the box above for 100% standalone weights."
                     )
                 self.btn_zero_group.setToolTip("Set every tilt modifier for this role to 0.00 so you can customize from scratch.")
                 defaults = rspec.get("defaults", {})
                 overrides = self.custom_role_mods.get(target, {})
-                ordered = sorted(
-                    attrs,
-                    key=lambda a: (-abs(overrides.get(a, defaults.get(a, 0.0))), a.lower()),
-                )
+                pf_cur = float(self.custom_role_familiarity[target]) if target in self.custom_role_familiarity else inh_pf_val
+                pf_max = min(500.0, max(40.0, round(max(abs(pf_cur), abs(inh_pf_val), 30.0) * 1.5, 0)))
+
+                def _sort_tilt_key(a: str) -> tuple[int, float, str]:
+                    if a == POS_FAMILIARITY_ATTR:
+                        active_pf = (target in self.custom_role_familiarity) or abs(pf_cur) >= 1e-4
+                        return (0 if active_pf else 1, -abs(pf_cur) if active_pf else 0.0, a.lower())
+                    return (1, -abs(overrides.get(a, defaults.get(a, 0.0))), a.lower())
+
+                ordered = sorted(attrs, key=_sort_tilt_key)
                 for attr in ordered:
                     if q and q not in attr.lower():
+                        continue
+                    row_tip = self._attr_row_tooltip(attr, syn_formulas, is_role=True)
+                    if attr == POS_FAMILIARITY_ATTR:
+                        has_ov = target in self.custom_role_familiarity
+                        if not show_zero and abs(pf_cur) < 1e-4 and abs(inh_pf_val) < 1e-4 and not has_ov:
+                            continue
+                        row = BipolarWeightRow(
+                            attr,
+                            pf_cur,
+                            inh_pf_val,
+                            bipolar=True,
+                            max_val=pf_max,
+                            spin_limit=500.0,
+                            decimals=1,
+                            step=1.0,
+                            default_label=inh_pf_lbl,
+                            tooltip=row_tip,
+                            force_modified=(True if has_ov else None),
+                            palette=self.palette,
+                            parent=self.weight_container,
+                        )
+                        row.valueChanged.connect(lambda _a, v, rid=target, dv=inh_pf_val: self._set_role_familiarity(rid, v, dv))
+                        row.resetClicked.connect(lambda _a, rid=target: self._reset_role_familiarity(rid))
+                        self.weight_rows_lay.addWidget(row)
                         continue
                     dval = float(defaults.get(attr, 0.0))
                     cur = float(overrides[attr]) if attr in overrides else dval
                     if not show_zero and abs(cur) < 1e-4 and abs(dval) < 1e-4 and attr not in overrides:
                         continue
-                    row = BipolarWeightRow(attr, cur, dval, bipolar=True, max_val=2.0, palette=self.palette, parent=self.weight_container)
+                    row = BipolarWeightRow(
+                        attr,
+                        cur,
+                        dval,
+                        bipolar=True,
+                        max_val=2.0,
+                        tooltip=row_tip,
+                        palette=self.palette,
+                        parent=self.weight_container,
+                    )
                     row.valueChanged.connect(lambda a, v, rid=target, dv=dval: self._set_role_mod(rid, a, v, dv))
                     row.resetClicked.connect(lambda a, rid=target: self._reset_role_attr(rid, a))
                     self.weight_rows_lay.addWidget(row)
 
         self.weight_rows_lay.addStretch(1)
+        self.weight_rows_lay.activate()
+        self.weight_container.adjustSize()
+
+    def _inherited_pos_fam_for_group(self) -> tuple[float, str]:
+        g_val = float(self.sp_pos_fam.value()) if hasattr(self, "sp_pos_fam") else 0.0
+        g_scope = str(self.cb_pos_fam_scope.currentData() or "both") if hasattr(self, "cb_pos_fam_scope") else "both"
+        if g_scope in ("both", "positions") and abs(g_val) >= 1e-4:
+            return g_val, f"global {g_val:+.1f}"
+        return 0.0, "def 0.0"
+
+    def _inherited_pos_fam_for_role(self, stratum_grp: str, *, is_standalone: bool) -> tuple[float, str]:
+        if not is_standalone and stratum_grp:
+            pos_ov = self.custom_weights.get(stratum_grp, {})
+            if POS_FAMILIARITY_ATTR in pos_ov:
+                pv = float(pos_ov[POS_FAMILIARITY_ATTR])
+                return pv, f"pos {pv:+.1f}"
+        g_val = float(self.sp_pos_fam.value()) if hasattr(self, "sp_pos_fam") else 0.0
+        g_scope = str(self.cb_pos_fam_scope.currentData() or "both") if hasattr(self, "cb_pos_fam_scope") else "both"
+        if g_scope in ("both", "roles") and abs(g_val) >= 1e-4:
+            return g_val, f"global {g_val:+.1f}"
+        return 0.0, "def 0.0"
+
+    def _attr_row_tooltip(self, attr: str, syn_formulas: dict[str, list[str]], *, is_role: bool) -> str:
+        if attr == POS_FAMILIARITY_ATTR:
+            scope_txt = "this individual role" if is_role else "this position group"
+            return format_tooltip_html(
+                "Position Familiarity Boost",
+                f"Direct familiarity weight (-500 to +500) for {scope_txt}, scored from the player's 1–20 FM familiarity in the position.\n\n"
+                "Setting a value here overrides the Global Position Familiarity Boost (even setting 0.0 disables a non-zero global boost for just this target).\n"
+                "Customize its 1–20 response curve in Curves (1–20) → Position Familiarity.",
+            )
+        if attr in syn_formulas:
+            formula = " × ".join(syn_formulas[attr])
+            return format_tooltip_html(
+                f"{attr} (Synergy)",
+                f"Formula: {formula}\n\n"
+                "Multiplies the 1–20 curved scores of each component attribute, then applies this synergy's own curve from Curves (1–20).",
+            )
+        return ""
+
+    def _set_role_familiarity(self, rid: str, val: float, dval: float) -> None:
+        if rid in self.custom_role_weights:
+            self.custom_role_weights[rid].pop(POS_FAMILIARITY_ATTR, None)
+        if abs(val - dval) < 1e-4:
+            self.custom_role_familiarity.pop(rid, None)
+        else:
+            self.custom_role_familiarity[rid] = round(float(val), 4)
+        self._refresh_weight_target_item(rid)
+        self._update_status_pill()
+
+    def _reset_role_familiarity(self, rid: str) -> None:
+        self.custom_role_familiarity.pop(rid, None)
+        if rid in self.custom_role_weights:
+            self.custom_role_weights[rid].pop(POS_FAMILIARITY_ATTR, None)
+        self._refresh_weight_target_item(rid)
+        self._render_weight_rows()
+        self._update_status_pill()
+
+    def _update_synergies_button(self) -> None:
+        n = len(self.custom_synergies)
+        self.btn_synergies.setText(f"Synergies ({n})" if n else "+ Synergies")
+        self.btn_synergies.setProperty("variant", "active" if n else "")
+        self.btn_synergies.style().unpolish(self.btn_synergies)
+        self.btn_synergies.style().polish(self.btn_synergies)
+        if n:
+            lines = [f"• {s['name']}: {' × '.join(s['attrs'])}" for s in self.custom_synergies]
+            tip = format_tooltip_html(
+                f"Custom Synergies ({n})",
+                "\n".join(lines) + "\n\nClick to add or remove custom multi-attribute synergies.\nAll custom synergies appear in both Weights & Roles and Curves (1–20).",
+            )
+        else:
+            tip = format_tooltip_html(
+                "Custom Attribute Synergies",
+                "Create your own multiplicative synergies (e.g. Pace × Acceleration × Stamina or Finishing × Composure).\n"
+                "Every synergy you add automatically appears in Weights & Roles AND Curves (1–20).",
+            )
+        self.btn_synergies.setToolTip(tip)
+
+    def _refresh_synergy_metadata(self) -> None:
+        """Keep pos_meta, role_meta, and curve_meta in sync with self.custom_synergies live."""
+        self.custom_synergies = normalize_custom_synergies(self.custom_synergies)
+        out_syn = [s["name"] for s in self.custom_synergies if s.get("pool") in ("outfield", "both")]
+        gk_syn = [s["name"] for s in self.custom_synergies if s.get("pool") in ("gk", "both")]
+        syn_formulas: dict[str, list[str]] = {"PacAccSynergy": ["Pace", "Acceleration"]}
+        for s in self.custom_synergies:
+            syn_formulas[s["name"]] = list(s["attrs"])
+
+        out_attrs = list(CUSTOMIZABLE_OUTFIELD_ATTRS) + out_syn
+        gk_attrs = list(CUSTOMIZABLE_GK_ATTRS) + gk_syn
+        valid_out = set(out_attrs)
+        valid_gk = set(gk_attrs)
+        valid_all = valid_out | valid_gk
+
+        self.pos_meta["outfield_attrs"] = list(out_attrs)
+        self.pos_meta["gk_attrs"] = list(gk_attrs)
+        self.pos_meta["synergy_formulas"] = dict(syn_formulas)
+
+        self.role_meta["outfield_attrs"] = list(out_attrs)
+        self.role_meta["gk_attrs"] = list(gk_attrs)
+        self.role_meta["synergy_formulas"] = dict(syn_formulas)
+
+        linear = [round(i / 19.0, 6) for i in range(20)]
+        for pool, attrs_list in (("outfield", out_attrs), ("gk", gk_attrs)):
+            pmeta = self.curve_meta.setdefault(pool, {})
+            pmeta["attrs"] = list(attrs_list)
+            pmeta["synergy_formulas"] = dict(syn_formulas)
+            defs = pmeta.setdefault("defaults", {})
+            effs = pmeta.setdefault("effective", {})
+            for a in attrs_list:
+                if a not in defs:
+                    defs[a] = list(linear)
+                if a not in effs:
+                    effs[a] = list(self.custom_curves.get(pool, {}).get(a, defs[a]))
+
+        # Prune orphaned weights/mods/curves referencing removed custom synergies
+        for bucket_map in (self.custom_weights, self.custom_role_mods, self.custom_role_weights):
+            for tid in list(bucket_map.keys()):
+                inner = bucket_map[tid]
+                for a in list(inner.keys()):
+                    if a not in valid_all:
+                        inner.pop(a, None)
+                if not inner and bucket_map is not self.custom_role_weights:
+                    bucket_map.pop(tid, None)
+        for pool, vset in (("outfield", valid_out), ("gk", valid_gk)):
+            cb = self.custom_curves.get(pool)
+            if isinstance(cb, dict):
+                for a in list(cb.keys()):
+                    if a not in vset:
+                        cb.pop(a, None)
+                if not cb:
+                    self.custom_curves.pop(pool, None)
+
+        self._update_synergies_button()
+
+    def _open_custom_synergies(self) -> None:
+        dlg = CustomSynergiesDialog(self.custom_synergies, self.palette, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.custom_synergies = dlg.synergies()
+            self._refresh_synergy_metadata()
+            cur_target = self.cb_weight_target.currentData()
+            self._populate_weight_targets()
+            if cur_target:
+                for i in range(self.cb_weight_target.count()):
+                    if self.cb_weight_target.itemData(i) == cur_target:
+                        self.cb_weight_target.setCurrentIndex(i)
+                        break
+            self._render_weight_rows()
+            self._populate_curve_list()
+            self._update_status_pill()
 
     def _set_pos_weight(self, gid: str, attr: str, val: float, dval: float) -> None:
         bucket = self.custom_weights.setdefault(gid, {})
@@ -1476,6 +2191,8 @@ class SettingsDialog(QDialog):
                 self.custom_weights.pop(gid, None)
         else:
             bucket[attr] = round(val, 4)
+        if attr == POS_FAMILIARITY_ATTR:
+            self._prune_redundant_pos_fam_overrides()
         self._refresh_weight_target_item(gid)
         self._update_status_pill()
 
@@ -1484,6 +2201,8 @@ class SettingsDialog(QDialog):
             self.custom_weights[gid].pop(attr, None)
             if not self.custom_weights[gid]:
                 self.custom_weights.pop(gid, None)
+        if attr == POS_FAMILIARITY_ATTR:
+            self._prune_redundant_pos_fam_overrides()
         self._refresh_weight_target_item(gid)
         self._render_weight_rows()
         self._update_status_pill()
@@ -1552,33 +2271,48 @@ class SettingsDialog(QDialog):
             return
         mode = self._cur_rating_mode()
         if self._weight_mode == "pos":
+            g_pf_val, _ = self._inherited_pos_fam_for_group()
             if mode == "positional_blank":
-                self.custom_weights.pop(target, None)
+                if abs(g_pf_val) >= 1e-4:
+                    self.custom_weights[target] = {POS_FAMILIARITY_ATTR: 0.0}
+                else:
+                    self.custom_weights.pop(target, None)
             else:
                 grp = next((g for g in self.pos_meta.get("groups", []) if g["id"] == target), None)
                 if grp is None:
                     return
                 defaults = grp.get("defaults", {})
                 zero_map = {str(a): 0.0 for a, v in defaults.items() if abs(float(v)) >= 1e-4}
+                if abs(g_pf_val) >= 1e-4:
+                    zero_map[POS_FAMILIARITY_ATTR] = 0.0
                 if zero_map:
                     self.custom_weights[target] = zero_map
                 else:
                     self.custom_weights.pop(target, None)
-        elif mode == "role_blank":
-            self.custom_role_weights.pop(target, None)
-        elif target in self.custom_role_weights:
-            # Standalone Role-Only mode: clear ONLY this role's direct weights to 0 (stay in Role-Only mode)
-            self.custom_role_weights[target] = {}
+            self._prune_redundant_pos_fam_overrides()
         else:
             rspec = next((r for r in self.role_meta.get("roles", []) if r["id"] == target), None)
-            if rspec is None:
-                return
-            defaults = rspec.get("defaults", {})
-            zero_map = {str(a): 0.0 for a, v in defaults.items() if abs(float(v)) >= 1e-4}
-            if zero_map:
-                self.custom_role_mods[target] = zero_map
+            stratum_grp = str(rspec.get("stratum", "")) if rspec else ""
+            is_standalone = (mode == "role_blank") or (target in self.custom_role_weights)
+            if mode == "role_blank":
+                self.custom_role_weights.pop(target, None)
+            elif target in self.custom_role_weights:
+                # Standalone Role-Only mode: clear ONLY this role's direct weights to 0 (stay in Role-Only mode)
+                self.custom_role_weights[target] = {}
             else:
-                self.custom_role_mods.pop(target, None)
+                if rspec is None:
+                    return
+                defaults = rspec.get("defaults", {})
+                zero_map = {str(a): 0.0 for a, v in defaults.items() if abs(float(v)) >= 1e-4}
+                if zero_map:
+                    self.custom_role_mods[target] = zero_map
+                else:
+                    self.custom_role_mods.pop(target, None)
+            inh_pf_val, _ = self._inherited_pos_fam_for_role(stratum_grp, is_standalone=is_standalone)
+            if abs(inh_pf_val) >= 1e-4:
+                self.custom_role_familiarity[target] = 0.0
+            else:
+                self.custom_role_familiarity.pop(target, None)
         if not self.chk_show_zero.isChecked():
             self.chk_show_zero.blockSignals(True)
             self.chk_show_zero.setChecked(True)
@@ -1596,6 +2330,7 @@ class SettingsDialog(QDialog):
         else:
             self.custom_role_mods.pop(target, None)
             self.custom_role_weights.pop(target, None)
+            self.custom_role_familiarity.pop(target, None)
         self._populate_weight_targets()
         for i in range(self.cb_weight_target.count()):
             if self.cb_weight_target.itemData(i) == target:
@@ -1636,6 +2371,10 @@ class SettingsDialog(QDialog):
         self.curve_list.setMinimumWidth(250)
         self.curve_list.setMaximumWidth(290)
         self.curve_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.curve_list.setMouseTracking(True)
+        self.curve_list.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.curve_list.viewport().setMouseTracking(True)
+        self.curve_list.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self._curve_list_delegate = _WeightTargetDelegate(self.palette, self.curve_list)
         self.curve_list.setItemDelegate(self._curve_list_delegate)
         self.curve_list.currentItemChanged.connect(self._on_curve_attr_selected)
@@ -1679,43 +2418,50 @@ class SettingsDialog(QDialog):
         prow.addStretch(1)
         right.addLayout(prow)
 
-        pow_row = QHBoxLayout()
-        pow_row.addWidget(QLabel("Power Shape:", w))
-        self.sl_power = QSlider(Qt.Orientation.Horizontal, w)
+        pow_wrap = QFrame(w)
+        pow_wrap.setObjectName("SettingRow")
+        pow_wrap.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        pow_wrap.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        pow_row = QHBoxLayout(pow_wrap)
+        pow_row.setContentsMargins(6, 4, 6, 4)
+        pow_row.setSpacing(8)
+        pow_row.addWidget(QLabel("Power Shape:", pow_wrap))
+        self.sl_power = QSlider(Qt.Orientation.Horizontal, pow_wrap)
         self.sl_power.setRange(30, 300)
         self.sl_power.setValue(100)
-        self.lbl_power = QLabel("1.00", w)
+        self.lbl_power = QLabel("1.00", pow_wrap)
         self.sl_power.valueChanged.connect(self._on_power_slider)
         pow_row.addWidget(self.sl_power, 1)
         pow_row.addWidget(self.lbl_power)
-        right.addLayout(pow_row)
+        right.addWidget(pow_wrap)
 
         # 20 numeric inputs (2 rows x 10)
         grid = QGridLayout()
-        grid.setHorizontalSpacing(5)
-        grid.setVerticalSpacing(6)
+        grid.setHorizontalSpacing(4)
+        grid.setVerticalSpacing(5)
         self._curve_spins.clear()
         for i in range(20):
             r_i, c_i = divmod(i, 10)
-            cell = QVBoxLayout()
-            cell.setContentsMargins(0, 0, 0, 0)
+            holder = QFrame(w)
+            holder.setObjectName("CurveCell")
+            holder.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+            holder.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            cell = QVBoxLayout(holder)
+            cell.setContentsMargins(3, 3, 3, 3)
             cell.setSpacing(2)
-            lb = QLabel(str(i + 1), w)
+            lb = QLabel(str(i + 1), holder)
             lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lb.setObjectName("MutedLabel")
-            sp = QDoubleSpinBox(w)
+            sp = QDoubleSpinBox(holder)
             sp.setLocale(QLocale.c())
             sp.setRange(0.0, 1.0)
             sp.setDecimals(2)
             sp.setSingleStep(0.05)
             sp.setAlignment(Qt.AlignmentFlag.AlignCenter)
             sp.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
-            sp.setStyleSheet("padding: 4px 2px;")
             sp.valueChanged.connect(lambda _v, idx=i: self._on_curve_spin_changed(idx))
             cell.addWidget(lb)
             cell.addWidget(sp)
-            holder = QWidget(w)
-            holder.setLayout(cell)
             grid.addWidget(holder, r_i, c_i)
             self._curve_spins.append(sp)
         right.addLayout(grid)
@@ -1832,14 +2578,23 @@ class SettingsDialog(QDialog):
         item.setData(_ROLE_BASE_TEXT, attr)
         item.setData(_ROLE_CHANGE_BADGE, badge)
         item.setText(f"{attr}  ● {badge}" if badge else attr)
+        syn_formulas = self.curve_meta.get(self._cur_curve_pool, {}).get("synergy_formulas") or self.pos_meta.get("synergy_formulas") or {}
+        formula_line = ""
+        if attr in syn_formulas:
+            formula_line = f"Synergy: {' × '.join(syn_formulas[attr])}"
+        elif attr == POS_FAMILIARITY_ATTR:
+            formula_line = "Maps 1–20 FM Position Familiarity to [0.00..1.00]"
+        pool_lbl = "Goalkeeper" if self._cur_curve_pool == "gk" else "Outfield"
         if badge:
-            pool_lbl = "Goalkeeper" if self._cur_curve_pool == "gk" else "Outfield"
+            body = f"{formula_line}\n\n{tip_body}" if formula_line else tip_body
             tip_html = format_tooltip_html(
                 f"{attr} ({pool_lbl}) — {badge}",
-                tip_body,
+                body,
                 title_color="#fbbf24" if self.palette.get("key") != "daylight" else "#b45309",
             )
             item.setToolTip(tip_html)
+        elif formula_line:
+            item.setToolTip(format_tooltip_html(f"{attr} ({pool_lbl})", formula_line))
         else:
             item.setToolTip("")
 
@@ -1892,7 +2647,15 @@ class SettingsDialog(QDialog):
         if not attr:
             return
         self._cur_curve_attr = attr
-        self.lbl_curve_title.setText(f"{attr} ({'Goalkeeper' if self._cur_curve_pool == 'gk' else 'Outfield'}) — Drag points to edit")
+        pool_lbl = "Goalkeeper" if self._cur_curve_pool == "gk" else "Outfield"
+        syn_formulas = self.curve_meta.get(self._cur_curve_pool, {}).get("synergy_formulas") or self.pos_meta.get("synergy_formulas") or {}
+        if attr in syn_formulas:
+            sub = " × ".join(syn_formulas[attr])
+            self.lbl_curve_title.setText(f"{attr} ({sub}) — Drag points to edit")
+        elif attr == POS_FAMILIARITY_ATTR:
+            self.lbl_curve_title.setText(f"{attr} (1–20 Familiarity) — Drag points to edit")
+        else:
+            self.lbl_curve_title.setText(f"{attr} ({pool_lbl}) — Drag points to edit")
         cur, defs = self._get_curve_pair(self._cur_curve_pool, attr)
         self.curve_canvas.set_curves(cur, defs)
         self._sync_curve_spins(cur)
@@ -1994,10 +2757,16 @@ class SettingsDialog(QDialog):
         ages = [str(a) for a in range(15, 29)] + ["post_peak"]
         for idx, akey in enumerate(ages):
             r_i, c_i = divmod(idx, 5)
-            box = QHBoxLayout()
-            lbl = QLabel("Age 29+:" if akey == "post_peak" else f"Age {akey}:", w)
+            holder = QFrame(w)
+            holder.setObjectName("CurveCell")
+            holder.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+            holder.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            box = QHBoxLayout(holder)
+            box.setContentsMargins(5, 3, 5, 3)
+            box.setSpacing(6)
+            lbl = QLabel("Age 29+:" if akey == "post_peak" else f"Age {akey}:", holder)
             lbl.setObjectName("MutedLabel")
-            sp = QDoubleSpinBox(w)
+            sp = QDoubleSpinBox(holder)
             sp.setLocale(QLocale.c())
             sp.setRange(0.0, 1.5)
             sp.setDecimals(3)
@@ -2007,8 +2776,6 @@ class SettingsDialog(QDialog):
             sp.valueChanged.connect(self._refresh_dev_age_chart)
             box.addWidget(lbl)
             box.addWidget(sp)
-            holder = QWidget(w)
-            holder.setLayout(box)
             grid.addWidget(holder, r_i, c_i)
             self._age_spins[akey] = sp
         lay.addLayout(grid)
@@ -2044,7 +2811,8 @@ class SettingsDialog(QDialog):
                 v_lo = out[lo - 15]
                 v_hi = out[min(14, lo + 1 - 15)]
                 gk.append(v_lo + (v_hi - v_lo) * frac)
-        self.dev_age_canvas.set_series(out, gk)
+        is_emp = (str(self.cb_dev_mode.currentData() or "empirical") == "empirical") if hasattr(self, "cb_dev_mode") else True
+        self.dev_age_canvas.set_series(out, gk, show_gk=is_emp)
         self._update_status_pill()
 
     def _zero_dev_age_curve(self) -> None:
@@ -2107,7 +2875,9 @@ class SettingsDialog(QDialog):
         self.chk_hide_proj = QCheckBox("Hide Projected CA", c1)
         self.chk_hide_rep = QCheckBox("Hide Reputation Columns", c1)
         self.chk_excl_hidden = QCheckBox("Exclude Hidden Attributes from DWRS Ratings", c1)
+        self.chk_excl_hidden.toggled.connect(self._on_excl_hidden_toggled)
         for idx, cb in enumerate((self.chk_hide_ca, self.chk_hide_pa, self.chk_hide_gap, self.chk_hide_dev, self.chk_hide_proj, self.chk_hide_rep)):
+            cb.toggled.connect(self._update_status_pill)
             g1.addWidget(cb, idx // 3, idx % 3)
         l1.addLayout(g1)
         l1.addWidget(self.chk_excl_hidden)
@@ -2125,16 +2895,57 @@ class SettingsDialog(QDialog):
         self.cb_mask_mode.addItem("Off — Show exact attributes", "off")
         self.cb_mask_mode.addItem("Scouted Band Ranges (e.g. 12-15)", "band_ranges")
         self.cb_mask_mode.addItem("Export-Only (exact from CSV, masked otherwise)", "export_only")
+        self.cb_mask_mode.currentIndexChanged.connect(self._update_status_pill)
+        band_tip = format_tooltip_html(
+            "Attribute Band Width (Fog of War)",
+            "Controls how wide the masked attribute range is for players outside your club.\n\n"
+            "• Choose a preset band width (±3, ±4, ±5, ±6) or pick 'Custom Band Width…' to enter any span from 1 to 19.\n"
+            "• Masked ranges are colored automatically using Football Manager's attribute color tiers.\n"
+            "• Note: FM27 .fm save files store only exact true attributes (not FM's live per-attribute scouted band widths, which FM computes in memory at runtime). "
+            "To show FM's exact variable in-game ranges, switch Masking Mode to 'Export-Only' with an in-game CSV/HTML export.",
+        )
         self.cb_mask_style = QComboBox(c2)
-        self.cb_mask_style.addItem("Tight Range (±3 band)", "range_tight")
-        self.cb_mask_style.addItem("Wide Range (±5 band)", "range_wide")
+        self.cb_mask_style.addItem("±3 Band (Tight — e.g. 12–15)", "range_tight")
+        self.cb_mask_style.addItem("±4 Band (Medium — e.g. 12–16)", "range_4")
+        self.cb_mask_style.addItem("±5 Band (Wide — e.g. 11–16)", "range_wide")
+        self.cb_mask_style.addItem("±6 Band (Very Wide — e.g. 10–16)", "range_6")
+        self.cb_mask_style.addItem("Custom Band Width…", "range_custom")
         self.cb_mask_style.addItem("Completely Hidden (—)", "hidden")
+        self.cb_mask_style.setToolTip(band_tip)
+        self.cb_mask_style.currentIndexChanged.connect(self._sync_mask_style_ui)
+
+        self.sp_mask_band_span = QSpinBox(c2)
+        self.sp_mask_band_span.setRange(1, 19)
+        self.sp_mask_band_span.setValue(4)
+        self.sp_mask_band_span.setFixedWidth(64)
+        self.sp_mask_band_span.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sp_mask_band_span.setToolTip(band_tip)
+        self.sp_mask_band_span.setVisible(False)
+        self.sp_mask_band_span.valueChanged.connect(self._update_status_pill)
+        self.lbl_mask_band_pts = QLabel("pts", c2)
+        self.lbl_mask_band_pts.setObjectName("MutedLabel")
+        self.lbl_mask_band_pts.setVisible(False)
+
+        band_row = QHBoxLayout()
+        band_row.setContentsMargins(0, 0, 0, 0)
+        band_row.setSpacing(6)
+        band_row.addWidget(self.cb_mask_style, 1)
+        band_row.addWidget(self.sp_mask_band_span)
+        band_row.addWidget(self.lbl_mask_band_pts)
+        band_w = QWidget(c2)
+        band_w.setLayout(band_row)
+
+        lbl_band_style = QLabel("Band Style:", c2)
+        lbl_band_style.setToolTip(band_tip)
+
         self.chk_mask_own = QCheckBox("Always reveal own club players", c2)
         self.chk_mask_ratings = QCheckBox("Hide role ratings for masked players", c2)
+        self.chk_mask_own.toggled.connect(self._update_status_pill)
+        self.chk_mask_ratings.toggled.connect(self._update_status_pill)
         g2.addWidget(QLabel("Masking Mode:"), 0, 0)
         g2.addWidget(self.cb_mask_mode, 0, 1)
-        g2.addWidget(QLabel("Band Style:"), 0, 2)
-        g2.addWidget(self.cb_mask_style, 0, 3)
+        g2.addWidget(lbl_band_style, 0, 2)
+        g2.addWidget(band_w, 0, 3)
         g2.addWidget(self.chk_mask_own, 1, 0, 1, 2)
         g2.addWidget(self.chk_mask_ratings, 1, 2, 1, 2)
         l2.addLayout(g2)
@@ -2161,6 +2972,7 @@ class SettingsDialog(QDialog):
         self._priv_hidden_checks.clear()
         for idx, (key, label, cat, _core) in enumerate(PRIVACY_HIDDEN_ATTR_META):
             cb = QCheckBox(f"{label} ({cat.replace('&', '&&')})", c3)
+            cb.toggled.connect(self._update_status_pill)
             self._priv_hidden_checks[key] = cb
             g3.addWidget(cb, idx // 3, idx % 3)
         l3.addLayout(g3)
@@ -2194,6 +3006,7 @@ class SettingsDialog(QDialog):
             self.cb_mask_mode.setCurrentIndex(1)
             for cb in self._priv_hidden_checks.values():
                 cb.setChecked(True)
+        self._update_status_pill()
 
     # ── Tab 6: Theme & Facepack ──────────────────────────────────────
     def _build_tab_theme(self) -> QWidget:
@@ -2248,11 +3061,22 @@ class SettingsDialog(QDialog):
         aw.setLayout(ah)
         g1.addWidget(aw, 3, 1, 1, 3)
         lay.addWidget(c1)
+        lay.addStretch(1)
+        return w
+
+    # ── Tab 8: Files & Engine ────────────────────────────────────────
+    def _build_tab_system(self) -> QWidget:
+        w = QWidget(self)
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(12)
 
         # Facepack card (clean consumer-facing text, no internal jargon!)
         c2 = QFrame(w)
         c2.setObjectName("Card")
         l2 = QVBoxLayout(c2)
+        l2.setContentsMargins(14, 12, 14, 12)
+        l2.setSpacing(8)
         t2 = QLabel("Player Facepack Folder (Optional)", c2)
         t2.setObjectName("CardTitle")
         l2.addWidget(t2)
@@ -2279,6 +3103,8 @@ class SettingsDialog(QDialog):
         c3 = QFrame(w)
         c3.setObjectName("Card")
         l3 = QVBoxLayout(c3)
+        l3.setContentsMargins(14, 12, 14, 12)
+        l3.setSpacing(8)
         t3 = QLabel("Save File Parser Engine", c3)
         t3.setObjectName("CardTitle")
         l3.addWidget(t3)
@@ -2326,84 +3152,214 @@ class SettingsDialog(QDialog):
                 cb.setCurrentIndex(i)
                 return
 
+    def _on_hidden_hg_toggled(self, checked: bool) -> None:
+        if checked and hasattr(self, "chk_excl_hidden") and self.chk_excl_hidden.isChecked():
+            self.chk_excl_hidden.blockSignals(True)
+            self.chk_excl_hidden.setChecked(False)
+            self.chk_excl_hidden.blockSignals(False)
+        self._update_status_pill()
+
+    def _on_excl_hidden_toggled(self, checked: bool) -> None:
+        if checked and hasattr(self, "chk_hidden_hg") and self.chk_hidden_hg.isChecked():
+            self.chk_hidden_hg.blockSignals(True)
+            self.chk_hidden_hg.setChecked(False)
+            self.chk_hidden_hg.blockSignals(False)
+        self._update_status_pill()
+
+    def _sync_mask_style_ui(self) -> None:
+        style = str(self.cb_mask_style.currentData() or "range_tight")
+        is_custom = style == "range_custom"
+        self.sp_mask_band_span.setVisible(is_custom)
+        if hasattr(self, "lbl_mask_band_pts"):
+            self.lbl_mask_band_pts.setVisible(is_custom)
+        if hasattr(self, "status_pill"):
+            self._update_status_pill()
+
+    def _on_pos_fam_slider(self, iv: int) -> None:
+        if self._pos_fam_syncing:
+            return
+        self._pos_fam_syncing = True
+        try:
+            self.sp_pos_fam.setValue(float(iv))
+        finally:
+            self._pos_fam_syncing = False
+        self._refresh_pos_fam_ui()
+
+    def _on_pos_fam_spin(self, val: float) -> None:
+        if self._pos_fam_syncing:
+            return
+        self._pos_fam_syncing = True
+        try:
+            self.sl_pos_fam.setValue(max(-100, min(100, int(round(val)))))
+        finally:
+            self._pos_fam_syncing = False
+        self._refresh_pos_fam_ui()
+
+    def _on_pos_fam_scope_changed(self) -> None:
+        self._refresh_pos_fam_ui()
+
+    def _reset_global_pos_fam(self) -> None:
+        self._pos_fam_syncing = True
+        try:
+            self.sp_pos_fam.setValue(0.0)
+            self.sl_pos_fam.setValue(0)
+            self._set_combo_data(self.cb_pos_fam_scope, "both")
+        finally:
+            self._pos_fam_syncing = False
+        self._refresh_pos_fam_ui()
+
+    def _prune_redundant_pos_fam_overrides(self) -> None:
+        g_pf_val, _ = self._inherited_pos_fam_for_group()
+        for gid in list(self.custom_weights.keys()):
+            ov = self.custom_weights[gid]
+            if POS_FAMILIARITY_ATTR in ov and abs(float(ov[POS_FAMILIARITY_ATTR]) - g_pf_val) < 1e-4:
+                ov.pop(POS_FAMILIARITY_ATTR, None)
+                if not ov:
+                    self.custom_weights.pop(gid, None)
+        mode = self._cur_rating_mode()
+        stratum_by_role = {str(r["id"]): str(r.get("stratum", "")) for r in self.role_meta.get("roles", [])}
+        for rid in list(self.custom_role_familiarity.keys()):
+            is_standalone = (mode == "role_blank") or (rid in self.custom_role_weights)
+            inh_pf_val, _ = self._inherited_pos_fam_for_role(stratum_by_role.get(rid, ""), is_standalone=is_standalone)
+            if abs(float(self.custom_role_familiarity[rid]) - inh_pf_val) < 1e-4:
+                self.custom_role_familiarity.pop(rid, None)
+
+    def _refresh_all_weight_target_items(self) -> None:
+        if not hasattr(self, "cb_weight_target"):
+            return
+        for i in range(self.cb_weight_target.count()):
+            tid = self.cb_weight_target.itemData(i)
+            if tid:
+                self._refresh_weight_target_item(str(tid))
+
+    def _refresh_pos_fam_ui(self) -> None:
+        val = float(self.sp_pos_fam.value())
+        scope = str(self.cb_pos_fam_scope.currentData() or "both")
+        self.btn_pos_fam_reset.setVisible(abs(val) > 1e-4 or scope != "both")
+        if not getattr(self, "_committing_inputs", False):
+            self._prune_redundant_pos_fam_overrides()
+            self._refresh_all_weight_target_items()
+            if hasattr(self, "weight_rows_lay"):
+                self._render_weight_rows()
+        self._update_status_pill()
+
     def _load_all_controls(self) -> None:
         d = self.dwrs_cfg
-        self._set_combo_data(self.cb_rating_mode, str(d.get("rating_mode", "strict")))
-        self.sp_min_pos.setValue(int(d.get("min_position_rating", 15)))
-        self.chk_hidden_hg.setChecked(bool(d.get("include_hidden_hg", True)))
-        self._share_syncing = True
+        p = self.priv_cfg
+        dev = self.dev_cfg
+        self._preserved_min_pos = max(1, min(20, int(d.get("min_position_rating", 15))))
+
+        # Block signals while populating widgets to avoid side effects and redundant rebuilds
+        excl_hidden = bool(p.get("exclude_hidden_from_ratings", False))
+        inc_hidden = bool(d.get("include_hidden_hg", True)) and not excl_hidden
+
+        for w in (
+            self.cb_rating_mode, self.chk_hidden_hg, self.sp_pos_fam, self.sl_pos_fam, self.cb_pos_fam_scope,
+            self.sp_role_share, self.sl_role_share, self.sp_gk_role_share, self.sl_gk_role_share,
+            self.sp_key_factor, self.sp_pref_factor, self.cb_dev_mode, self.chk_gap_aware,
+            self.sp_prof_w, self.sp_amb_w, self.sp_det_w, self.sp_wor_w, self.sp_gk_shift,
+            self.sp_ca_scale, self.sp_nat_bonus, self.sp_inj_pen,
+            self.chk_hide_ca, self.chk_hide_pa, self.chk_hide_gap, self.chk_hide_dev,
+            self.chk_hide_proj, self.chk_hide_rep, self.chk_excl_hidden,
+            self.cb_mask_mode, self.cb_mask_style, self.sp_mask_band_span,
+            self.chk_mask_own, self.chk_mask_ratings,
+            self.cb_theme, self.cb_density, self.cb_height_unit, self.cb_parser_mode,
+            *self._priv_hidden_checks.values(),
+        ):
+            w.blockSignals(True)
         try:
+            self._set_combo_data(self.cb_rating_mode, str(d.get("rating_mode", "strict")))
+            self.chk_hidden_hg.setChecked(inc_hidden)
+            pf_v = normalize_pos_familiarity_boost(d.get("pos_familiarity_boost", 0.0))
+            pf_sc = normalize_pos_familiarity_scope(d.get("pos_familiarity_scope", "both"))
+            self.sp_pos_fam.setValue(pf_v)
+            self.sl_pos_fam.setValue(max(-100, min(100, int(round(pf_v)))))
+            self._set_combo_data(self.cb_pos_fam_scope, pf_sc)
+            self.btn_pos_fam_reset.setVisible(abs(pf_v) > 1e-4 or pf_sc != "both")
+
             rs_v = float(d.get("role_share", 0.33))
             gks_v = float(d.get("gk_role_share", 0.2))
             self.sp_role_share.setValue(rs_v)
             self.sl_role_share.setValue(max(0, min(95, int(round(rs_v * 100.0)))))
             self.sp_gk_role_share.setValue(gks_v)
             self.sl_gk_role_share.setValue(max(0, min(95, int(round(gks_v * 100.0)))))
+            self.sp_key_factor.setValue(float(d.get("key_factor", 1.5)))
+            self.sp_pref_factor.setValue(float(d.get("preferable_factor", 1.2)))
+
+            self._set_combo_data(self.cb_dev_mode, str(dev.get("dev_mode", "empirical")))
+            self.chk_gap_aware.setChecked(bool(dev.get("gap_aware", False)))
+            self.sp_prof_w.setValue(float(dev.get("prof_weight", 0.5)))
+            self.sp_amb_w.setValue(float(dev.get("amb_weight", 0.25)))
+            self.sp_det_w.setValue(float(dev.get("det_weight", 0.25)))
+            self.sp_wor_w.setValue(float(dev.get("work_rate_weight", 0.0)))
+            self.sp_gk_shift.setValue(float(dev.get("gk_age_shift", 2.5)))
+            self.sp_ca_scale.setValue(float(dev.get("annual_ca_scale", 15.0)))
+            self.sp_nat_bonus.setValue(float(dev.get("natural_fitness_bonus", 0.06)))
+            self.sp_inj_pen.setValue(float(dev.get("injury_proneness_penalty", 0.0)))
+
+            # Age curve values
+            mode = str(dev.get("dev_mode", "empirical"))
+            base_ages = DEFAULT_EMPIRICAL_AGE_MAP if mode == "empirical" else _LEGACY_BASELINE_AGE_REF
+            raw_saved_ages = dev.get("age_factors") if isinstance(dev.get("age_factors"), dict) else {}
+            saved_ages = {} if (mode == "empirical" and _is_legacy_default_age_table(raw_saved_ages)) else raw_saved_ages
+            for a in range(15, 29):
+                k = str(a)
+                sp = self._age_spins[k]
+                sp.blockSignals(True)
+                sp.setValue(float(saved_ages.get(k, base_ages.get(k, 0.01))))
+                sp.blockSignals(False)
+            self._age_spins["post_peak"].blockSignals(True)
+            self._age_spins["post_peak"].setValue(float(dev.get("post_peak_age_factor", 0.01)))
+            self._age_spins["post_peak"].blockSignals(False)
+            self._prev_dev_mode = mode
+
+            # Privacy
+            self.chk_hide_ca.setChecked(bool(p.get("hide_ca", False)))
+            self.chk_hide_pa.setChecked(bool(p.get("hide_pa", False)))
+            self.chk_hide_gap.setChecked(bool(p.get("hide_gap", False)))
+            self.chk_hide_dev.setChecked(bool(p.get("hide_dev_pct", False)))
+            self.chk_hide_proj.setChecked(bool(p.get("hide_proj_ca", False)))
+            self.chk_hide_rep.setChecked(bool(p.get("hide_reputation", False)))
+            self.chk_excl_hidden.setChecked(excl_hidden)
+            self._set_combo_data(self.cb_mask_mode, str(p.get("attribute_masking_mode", "off")))
+            self._set_combo_data(self.cb_mask_style, str(p.get("mask_style", "range_tight")))
+            self.sp_mask_band_span.setValue(max(1, min(19, int(p.get("mask_band_span", 4)))))
+            self.chk_mask_own.setChecked(bool(p.get("mask_allow_own_club", True)))
+            self.chk_mask_ratings.setChecked(bool(p.get("mask_hide_unscouted_ratings", False)))
+            hset = set(p.get("hide_hidden_attrs") or ())
+            for k, cb in self._priv_hidden_checks.items():
+                cb.setChecked(k in hset)
+
+            # Theme & Facepack
+            self._set_combo_data(self.cb_theme, str(self.ui_cfg.get("theme", "oled")))
+            self._set_combo_data(self.cb_density, str(self.ui_cfg.get("density", "comfortable")))
+            self._set_combo_data(self.cb_height_unit, str(self.ui_cfg.get("height_unit", "cm")))
+            self.le_accent.setText(str(self.ui_cfg.get("accent") or ""))
+            self.chk_high_contrast.setChecked(bool(self.ui_cfg.get("high_contrast", False)))
+            self.le_facepack.setText(self.facepack_dir)
+            self._set_combo_data(self.cb_parser_mode, self.save_parser_mode)
         finally:
-            self._share_syncing = False
-        self.sp_key_factor.setValue(float(d.get("key_factor", 1.5)))
-        self.sp_pref_factor.setValue(float(d.get("preferable_factor", 1.2)))
-        self._on_rating_mode_changed()
+            for w in (
+                self.cb_rating_mode, self.chk_hidden_hg, self.sp_pos_fam, self.sl_pos_fam, self.cb_pos_fam_scope,
+                self.sp_role_share, self.sl_role_share, self.sp_gk_role_share, self.sl_gk_role_share,
+                self.sp_key_factor, self.sp_pref_factor, self.cb_dev_mode, self.chk_gap_aware,
+                self.sp_prof_w, self.sp_amb_w, self.sp_det_w, self.sp_wor_w, self.sp_gk_shift,
+                self.sp_ca_scale, self.sp_nat_bonus, self.sp_inj_pen,
+                self.chk_hide_ca, self.chk_hide_pa, self.chk_hide_gap, self.chk_hide_dev,
+                self.chk_hide_proj, self.chk_hide_rep, self.chk_excl_hidden,
+                self.cb_mask_mode, self.cb_mask_style, self.sp_mask_band_span,
+                self.chk_mask_own, self.chk_mask_ratings,
+                self.cb_theme, self.cb_density, self.cb_height_unit, self.cb_parser_mode,
+                *self._priv_hidden_checks.values(),
+            ):
+                w.blockSignals(False)
 
-        dev = self.dev_cfg
-        self._set_combo_data(self.cb_dev_mode, str(dev.get("dev_mode", "empirical")))
-        self.chk_gap_aware.setChecked(bool(dev.get("gap_aware", False)))
-        self.sp_prof_w.setValue(float(dev.get("prof_weight", 0.5)))
-        self.sp_amb_w.setValue(float(dev.get("amb_weight", 0.25)))
-        self.sp_det_w.setValue(float(dev.get("det_weight", 0.25)))
-        self.sp_wor_w.setValue(float(dev.get("work_rate_weight", 0.0)))
-        self.sp_gk_shift.setValue(float(dev.get("gk_age_shift", 2.5)))
-        self.sp_ca_scale.setValue(float(dev.get("annual_ca_scale", 15.0)))
-        self.sp_nat_bonus.setValue(float(dev.get("natural_fitness_bonus", 0.06)))
-        self.sp_inj_pen.setValue(float(dev.get("injury_proneness_penalty", 0.0)))
-        self._on_dev_mode_changed()
-
-        # Age curve values
-        mode = str(dev.get("dev_mode", "empirical"))
-        base_ages = DEFAULT_EMPIRICAL_AGE_MAP if mode == "empirical" else _LEGACY_BASELINE_AGE_REF
-        saved_ages = dev.get("age_factors") if isinstance(dev.get("age_factors"), dict) else {}
-        for a in range(15, 29):
-            k = str(a)
-            sp = self._age_spins[k]
-            sp.blockSignals(True)
-            sp.setValue(float(saved_ages.get(k, base_ages.get(k, 0.01))))
-            sp.blockSignals(False)
-        self._age_spins["post_peak"].blockSignals(True)
-        self._age_spins["post_peak"].setValue(float(dev.get("post_peak_age_factor", 0.01)))
-        self._age_spins["post_peak"].blockSignals(False)
-        self._refresh_dev_age_chart()
-
-        # Privacy
-        p = self.priv_cfg
-        self.chk_hide_ca.setChecked(bool(p.get("hide_ca", False)))
-        self.chk_hide_pa.setChecked(bool(p.get("hide_pa", False)))
-        self.chk_hide_gap.setChecked(bool(p.get("hide_gap", False)))
-        self.chk_hide_dev.setChecked(bool(p.get("hide_dev_pct", False)))
-        self.chk_hide_proj.setChecked(bool(p.get("hide_proj_ca", False)))
-        self.chk_hide_rep.setChecked(bool(p.get("hide_reputation", False)))
-        self.chk_excl_hidden.setChecked(bool(p.get("exclude_hidden_from_ratings", False)))
-        self._set_combo_data(self.cb_mask_mode, str(p.get("attribute_masking_mode", "off")))
-        self._set_combo_data(self.cb_mask_style, str(p.get("mask_style", "range_tight")))
-        self.chk_mask_own.setChecked(bool(p.get("mask_allow_own_club", True)))
-        self.chk_mask_ratings.setChecked(bool(p.get("mask_hide_unscouted_ratings", False)))
-        hset = set(p.get("hide_hidden_attrs") or ())
-        for k, cb in self._priv_hidden_checks.items():
-            cb.setChecked(k in hset)
-
-        # Theme & Facepack
-        self._set_combo_data(self.cb_theme, str(self.ui_cfg.get("theme", "oled")))
-        self._set_combo_data(self.cb_density, str(self.ui_cfg.get("density", "comfortable")))
-        self._set_combo_data(self.cb_height_unit, str(self.ui_cfg.get("height_unit", "cm")))
-        self.le_accent.setText(str(self.ui_cfg.get("accent") or ""))
-        self.chk_high_contrast.setChecked(bool(self.ui_cfg.get("high_contrast", False)))
-        self.le_facepack.setText(self.facepack_dir)
-        self._set_combo_data(self.cb_parser_mode, self.save_parser_mode)
-        sp = self.save_parser_info
-        if sp:
-            compat_ok = bool(sp.get("compatible", False))
-            auto_sw = bool(sp.get("auto_switched", False))
-            eff = str(sp.get("effective_mode") or self.save_parser_mode)
-            reason = str(sp.get("reason") or sp.get("detail") or "").strip()
+        sp_info = self.save_parser_info
+        if sp_info:
+            compat_ok = bool(sp_info.get("compatible", False))
+            auto_sw = bool(sp_info.get("auto_switched", False))
+            eff = str(sp_info.get("effective_mode") or self.save_parser_mode)
+            reason = str(sp_info.get("reason") or sp_info.get("detail") or "").strip()
             if auto_sw:
                 self.lbl_parser_status.setText(f"Status: Auto-switched to Python compatibility mode ({reason}).")
             elif eff == "rust" and compat_ok:
@@ -2416,7 +3372,12 @@ class SettingsDialog(QDialog):
         else:
             self.lbl_parser_status.setText("Status: Rust Multi-Core Native (checked automatically on startup).")
 
-        # Weights, curves, weighings dropdown
+        # Sync metadata and derived UI ONCE (no redundant double rebuilds)
+        self._refresh_synergy_metadata()
+        self._sync_mask_style_ui()
+        self._on_dev_mode_changed()
+        self._refresh_dev_age_chart()
+
         cur_rmode = self._cur_rating_mode()
         if cur_rmode == "role_blank":
             self._weight_mode = "role"
@@ -2425,8 +3386,7 @@ class SettingsDialog(QDialog):
         self.btn_mode_pos.setChecked(self._weight_mode == "pos")
         self.btn_mode_role.setChecked(self._weight_mode == "role")
         self.role_standalone_bar.setVisible(self._weight_mode == "role")
-        self._populate_weight_targets()
-        self._render_weight_rows()
+        self._on_rating_mode_changed()
         self._populate_curve_list()
         self._refresh_weighing_combo()
 
@@ -2580,13 +3540,13 @@ class SettingsDialog(QDialog):
             self.cb_rating_mode.setToolTip(t_html)
             self.lbl_rating_info.setToolTip(t_html)
         self._refresh_role_share_ui()
-        if hasattr(self, "cb_weight_target") and self.cb_weight_target.count() > 0:
+        if hasattr(self, "cb_weight_target"):
             if mode == "positional_blank" and self._weight_mode != "pos":
                 self._switch_weight_mode("pos")
             elif mode == "role_blank" and self._weight_mode != "role":
                 self._switch_weight_mode("role")
             else:
-                cur_target = self.cb_weight_target.currentData()
+                cur_target = self.cb_weight_target.currentData() if self.cb_weight_target.count() > 0 else None
                 self._populate_weight_targets()
                 if cur_target is not None:
                     for i in range(self.cb_weight_target.count()):
@@ -2598,28 +3558,92 @@ class SettingsDialog(QDialog):
 
     def _on_dev_mode_changed(self) -> None:
         mode = str(self.cb_dev_mode.currentData() or "empirical")
+        prev = getattr(self, "_prev_dev_mode", mode)
+        if mode != prev and self._age_spins:
+            old_defaults = DEFAULT_EMPIRICAL_AGE_MAP if prev == "empirical" else _LEGACY_BASELINE_AGE_REF
+            new_defaults = DEFAULT_EMPIRICAL_AGE_MAP if mode == "empirical" else _LEGACY_BASELINE_AGE_REF
+            unmodified = all(
+                abs(float(self._age_spins[str(a)].value()) - float(old_defaults.get(str(a), 0.01))) < 1e-4
+                for a in range(15, 29)
+                if str(a) in self._age_spins
+            )
+            if unmodified:
+                for a in range(15, 29):
+                    k = str(a)
+                    if k in self._age_spins:
+                        sp = self._age_spins[k]
+                        sp.blockSignals(True)
+                        sp.setValue(float(new_defaults.get(k, 0.01)))
+                        sp.blockSignals(False)
+                self._refresh_dev_age_chart()
+        self._prev_dev_mode = mode
+        is_emp = mode == "empirical"
+        if hasattr(self, "sp_wor_w"):
+            self.sp_wor_w.setEnabled(not is_emp)
+            self.sp_inj_pen.setEnabled(not is_emp)
+            emp_off_tip = (
+                "Active in Classic Age-Table mode only (FM27 Empirical excludes Work Rate and Injury Proneness from CA growth)."
+                if is_emp
+                else ""
+            )
+            self.sp_wor_w.setToolTip(emp_off_tip)
+            self.sp_inj_pen.setToolTip(emp_off_tip)
+            self.sp_gk_shift.setEnabled(is_emp)
+            self.sp_ca_scale.setEnabled(is_emp)
+            leg_off_tip = (
+                "Active in FM27 Empirical mode only (Classic Age-Table uses the direct age lookup table identically for all positions)."
+                if not is_emp
+                else ""
+            )
+            self.sp_gk_shift.setToolTip(leg_off_tip)
+            self.sp_ca_scale.setToolTip(leg_off_tip)
+        if hasattr(self, "dev_age_canvas") and self._age_spins:
+            self._refresh_dev_age_chart()
         self.lbl_dev_info.setText(DEV_MODE_INFO.get(mode, ""))
         self._update_status_pill()
 
     def _on_dev_knob_changed(self) -> None:
         self._refresh_dev_age_chart()
 
+    def _commit_all_inputs(self) -> None:
+        """Force-commit any typed-but-unblurred text in spinboxes before collecting payload."""
+        self._committing_inputs = True
+        try:
+            # Commit weight-row spinboxes first before global controls so no row rebuild can drop edits
+            for row in self.findChildren(BipolarWeightRow):
+                try:
+                    row.spin.interpretText()
+                except Exception:
+                    pass
+            for sp in self.findChildren((QSpinBox, QDoubleSpinBox)):
+                try:
+                    sp.interpretText()
+                except Exception:
+                    pass
+        finally:
+            self._committing_inputs = False
+
     def _collect_payload(self) -> dict[str, Any]:
+        self._commit_all_inputs()
         mode = str(self.cb_rating_mode.currentData() or "strict")
         dmode = str(self.cb_dev_mode.currentData() or "empirical")
         age_factors = {str(a): round(float(self._age_spins[str(a)].value()), 4) for a in range(15, 29)}
         dwrs_out = {
             "rating_mode": mode,
-            "min_position_rating": int(self.sp_min_pos.value()),
+            "min_position_rating": int(self._preserved_min_pos),
             "include_hidden_hg": bool(self.chk_hidden_hg.isChecked()) and not bool(self.chk_excl_hidden.isChecked()),
             "role_share": round(float(self.sp_role_share.value()), 4),
             "gk_role_share": round(float(self.sp_gk_role_share.value()), 4),
             "key_factor": round(float(self.sp_key_factor.value()), 4),
             "preferable_factor": round(float(self.sp_pref_factor.value()), 4),
+            "pos_familiarity_boost": normalize_pos_familiarity_boost(self.sp_pos_fam.value()),
+            "pos_familiarity_scope": normalize_pos_familiarity_scope(self.cb_pos_fam_scope.currentData()),
             "custom_weights": normalize_custom_weights(self.custom_weights),
             "custom_curves": normalize_custom_curves(self.custom_curves),
             "custom_role_mods": normalize_custom_role_mods(self.custom_role_mods),
             "custom_role_weights": normalize_custom_role_weights(self.custom_role_weights),
+            "custom_role_familiarity": normalize_custom_role_familiarity(self.custom_role_familiarity),
+            "custom_synergies": normalize_custom_synergies(self.custom_synergies),
         }
         dev_out = {
             "dev_mode": dmode,
@@ -2645,6 +3669,7 @@ class SettingsDialog(QDialog):
             "exclude_hidden_from_ratings": bool(self.chk_excl_hidden.isChecked()),
             "attribute_masking_mode": str(self.cb_mask_mode.currentData() or "off"),
             "mask_style": str(self.cb_mask_style.currentData() or "range_tight"),
+            "mask_band_span": int(self.sp_mask_band_span.value()),
             "mask_allow_own_club": bool(self.chk_mask_own.isChecked()),
             "mask_hide_unscouted_ratings": bool(self.chk_mask_ratings.isChecked()),
             "hide_hidden_attrs": [k for k, cb in self._priv_hidden_checks.items() if cb.isChecked()],
@@ -2669,18 +3694,46 @@ class SettingsDialog(QDialog):
         mode = str(self.cb_rating_mode.currentData() or "strict")
         model_name = RATING_MODE_NAMES.get(mode, "FM27 Positional")
         parts: list[str] = []
+        tip_lines: list[str] = [f"Rating Model: {model_name}"]
+
+        pf_val = float(self.sp_pos_fam.value()) if hasattr(self, "sp_pos_fam") else 0.0
+        pf_scope = str(self.cb_pos_fam_scope.currentData() or "both") if hasattr(self, "cb_pos_fam_scope") else "both"
+        if abs(pf_val) >= 1e-4:
+            sc_short = _FAM_SCOPE_SHORT.get(pf_scope, "Both")
+            parts.append(f"pos fam {pf_val:+.1f} ({sc_short})")
+            tip_lines.append(f"• Global Position Familiarity Boost: {pf_val:+.1f} ({_FAM_SCOPE_LONG.get(pf_scope, 'Both')})")
+        else:
+            tip_lines.append("• Global Position Familiarity Boost: 0.0 (Off)")
+
+        rf_cnt = len(self.custom_role_familiarity)
+        syn_cnt = len(self.custom_synergies)
         w_cnt = sum(len(v) for v in self.custom_weights.values())
         r_cnt = sum(len(v) for v in self.custom_role_mods.values())
         rw_cnt = len(self.custom_role_weights)
         c_cnt = sum(len(v) for v in self.custom_curves.values())
+
+        if syn_cnt:
+            parts.append(f"{syn_cnt} custom synerg{'ies' if syn_cnt != 1 else 'y'}")
+            for s in self.custom_synergies:
+                tip_lines.append(f"• Synergy '{s['name']}': {' × '.join(s['attrs'])}")
+        if rf_cnt:
+            parts.append(f"{rf_cnt} role fam override{'s' if rf_cnt != 1 else ''}")
+            preview_rf = ", ".join(f"{k} {v:+.1f}" for k, v in list(self.custom_role_familiarity.items())[:5])
+            if rf_cnt > 5:
+                preview_rf += f" (+{rf_cnt - 5})"
+            tip_lines.append(f"• Per-Role Familiarity Overrides: {preview_rf}")
         if w_cnt:
             parts.append(f"{w_cnt} position weight{'s' if w_cnt != 1 else ''}")
+            tip_lines.append(f"• Position Group Weight Overrides: {w_cnt}")
         if r_cnt:
             parts.append(f"{r_cnt} role tilt{'s' if r_cnt != 1 else ''}")
+            tip_lines.append(f"• Individual Role Tilt Overrides: {r_cnt}")
         if rw_cnt:
             parts.append(f"{rw_cnt} role-only profile{'s' if rw_cnt != 1 else ''}")
+            tip_lines.append(f"• Standalone Role-Only Profiles: {rw_cnt}")
         if c_cnt:
             parts.append(f"{c_cnt} curve{'s' if c_cnt != 1 else ''}")
+            tip_lines.append(f"• Custom 1–20 Curves: {c_cnt}")
         if mode == "empirical":
             out_v = float(self.sp_role_share.value())
             gk_v = float(self.sp_gk_role_share.value())
@@ -2688,22 +3741,105 @@ class SettingsDialog(QDialog):
                 out_m = max(0.0, min(2.0, out_v / 0.33))
                 gk_m = max(0.0, min(3.0, gk_v / 0.20))
                 parts.append(f"tilt scale {out_m:.2f}×/{gk_m:.2f}×")
+                tip_lines.append(f"• Role Tilt Scale: Outfield {out_m:.2f}× / GK {gk_m:.2f}×")
+        elif mode == "legacy":
+            out_v = float(self.sp_role_share.value())
+            gk_v = float(self.sp_gk_role_share.value())
+            kf_v = float(self.sp_key_factor.value())
+            pf_f_v = float(self.sp_pref_factor.value())
+            if abs(out_v - 0.33) > 0.004 or abs(gk_v - 0.20) > 0.004:
+                parts.append(f"role share {out_v:.2f}/{gk_v:.2f}")
+                tip_lines.append(f"• Classic Role Share: Outfield {out_v:.2f} / GK {gk_v:.2f}")
+            if abs(kf_v - 1.5) > 0.004 or abs(pf_f_v - 1.2) > 0.004:
+                parts.append(f"key/pref {kf_v:.2f}×/{pf_f_v:.2f}×")
+                tip_lines.append(f"• Key / Preferable Multipliers: {kf_v:.2f}× / {pf_f_v:.2f}×")
         if not self.chk_hidden_hg.isChecked():
             parts.append("hidden excluded")
-        if self.cb_dev_mode.currentData() != "empirical":
+            tip_lines.append("• Hidden Match Attributes: Excluded")
+        dmode = str(self.cb_dev_mode.currentData() or "empirical")
+        if dmode != "empirical":
             parts.append("Classic Dev")
+            tip_lines.append("• Development Model: Classic Age-Table")
+        if hasattr(self, "chk_gap_aware") and self.chk_gap_aware.isChecked():
+            parts.append("Gap-Aware Dev")
+            tip_lines.append("• Primary Dev% Mode: Gap-Aware ON")
+        if hasattr(self, "sp_prof_w"):
+            def_det = 0.25 if dmode == "empirical" else 0.15
+            def_wor = 0.0 if dmode == "empirical" else 0.10
+            dev_knobs_mod = (
+                abs(float(self.sp_prof_w.value()) - 0.50) > 1e-3
+                or abs(float(self.sp_amb_w.value()) - 0.25) > 1e-3
+                or abs(float(self.sp_det_w.value()) - def_det) > 1e-3
+                or abs(float(self.sp_nat_bonus.value()) - 0.06) > 1e-3
+                or (dmode == "empirical" and (abs(float(self.sp_gk_shift.value()) - 2.5) > 1e-3 or abs(float(self.sp_ca_scale.value()) - 15.0) > 1e-3))
+                or (dmode == "legacy" and (abs(float(self.sp_wor_w.value()) - def_wor) > 1e-3 or abs(float(self.sp_inj_pen.value()) - 0.0) > 1e-3))
+            )
+            if dev_knobs_mod:
+                parts.append("dev weights")
+                tip_lines.append("• Development Weights / Scaling: Customized")
+        if self._age_spins:
+            age_defs = DEFAULT_EMPIRICAL_AGE_MAP if dmode == "empirical" else _LEGACY_BASELINE_AGE_REF
+            age_mod_cnt = sum(
+                1
+                for a in range(15, 29)
+                if str(a) in self._age_spins and abs(float(self._age_spins[str(a)].value()) - float(age_defs.get(str(a), 0.01))) > 1e-4
+            )
+            if "post_peak" in self._age_spins and abs(float(self._age_spins["post_peak"].value()) - 0.01) > 1e-4:
+                age_mod_cnt += 1
+            if age_mod_cnt > 0:
+                parts.append(f"{age_mod_cnt} dev age{'s' if age_mod_cnt != 1 else ''}")
+                tip_lines.append(f"• Custom Dev Age Curve Points: {age_mod_cnt}")
+
+        min_deg, _ = familiarity_degree_info(self._preserved_min_pos)
+        tip_lines.append(f"• Saved Min Position Familiarity (Pitch Dropdown): {min_deg} ({self._preserved_min_pos}+)")
+        if hasattr(self, "cb_mask_mode"):
+            mm = str(self.cb_mask_mode.currentData() or "off")
+            if mm != "off":
+                ms = str(self.cb_mask_style.currentData() or "range_tight")
+                span_lbls = {
+                    "range_tight": "±3 band",
+                    "range_4": "±4 band",
+                    "range_wide": "±5 band",
+                    "range_6": "±6 band",
+                    "range_custom": f"custom ±{int(self.sp_mask_band_span.value())} band",
+                    "hidden": "hidden (—)",
+                }
+                mode_lbl = "Export-Only" if mm == "export_only" else "Band Ranges"
+                parts.append(f"masking ({span_lbls.get(ms, ms)})")
+                tip_lines.append(f"• Privacy Masking: {mode_lbl} ({span_lbls.get(ms, ms)})")
+            hidden_cols_cnt = sum(
+                1
+                for cb in (
+                    self.chk_hide_ca, self.chk_hide_pa, self.chk_hide_gap,
+                    self.chk_hide_dev, self.chk_hide_proj, self.chk_hide_rep,
+                )
+                if cb.isChecked()
+            )
+            hidden_attrs_cnt = sum(1 for cb in self._priv_hidden_checks.values() if cb.isChecked())
+            if hidden_cols_cnt or hidden_attrs_cnt:
+                if mm == "off":
+                    parts.append("privacy active")
+                tip_lines.append(
+                    f"• Privacy Hidden Data: {hidden_cols_cnt} column group(s), {hidden_attrs_cnt} hidden attr(s)"
+                )
+
         if parts:
             self.status_pill.setObjectName("PillWarn")
             self.status_pill.setText(f"{model_name} · Customized: {', '.join(parts)}")
+            tip_col = "#fbbf24" if self.palette.get("key") != "daylight" else "#b45309"
         elif mode == "positional_blank":
             self.status_pill.setObjectName("PillOk")
             self.status_pill.setText("Positional Blank — all 10 positions start at 0 (set weights in Weights & Roles)")
+            tip_col = "#3fb950" if self.palette.get("key") != "daylight" else "#15803d"
         elif mode == "role_blank":
             self.status_pill.setObjectName("PillOk")
             self.status_pill.setText("Role-Only Blank — all 79 roles start at 0 (set weights in Weights & Roles)")
+            tip_col = "#3fb950" if self.palette.get("key") != "daylight" else "#15803d"
         else:
             self.status_pill.setObjectName("PillOk")
             self.status_pill.setText(f"Using default {model_name} — no custom changes made")
+            tip_col = "#3fb950" if self.palette.get("key") != "daylight" else "#15803d"
+        self.status_pill.setToolTip(format_tooltip_html("Active Settings Tracker", "\n".join(tip_lines), title_color=tip_col))
         self.status_pill.style().unpolish(self.status_pill)
         self.status_pill.style().polish(self.status_pill)
 
@@ -2769,13 +3905,19 @@ class SettingsDialog(QDialog):
         cfg = self.status.get("config", {})
         self.dwrs_cfg = copy.deepcopy(cfg.get("dwrs", {}))
         self.dev_cfg = copy.deepcopy(cfg.get("development", {}))
-        self.pos_meta = self.status.get("position_weights", {})
-        self.curve_meta = self.status.get("attribute_curves", {})
-        self.role_meta = self.status.get("role_mods", {})
+        self.priv_cfg = copy.deepcopy(cfg.get("privacy", self.priv_cfg))
+        if self.dwrs_cfg.get("include_hidden_hg", True) and self.priv_cfg.get("exclude_hidden_from_ratings"):
+            self.priv_cfg["exclude_hidden_from_ratings"] = False
+        self.pos_meta = copy.deepcopy(self.status.get("position_weights", {}))
+        self.curve_meta = copy.deepcopy(self.status.get("attribute_curves", {}))
+        self.role_meta = copy.deepcopy(self.status.get("role_mods", {}))
+        self._preserved_min_pos = max(1, min(20, int(self.dwrs_cfg.get("min_position_rating", 15))))
         self.custom_weights = copy.deepcopy(self.dwrs_cfg.get("custom_weights") or {})
         self.custom_curves = copy.deepcopy(self.dwrs_cfg.get("custom_curves") or {})
         self.custom_role_mods = copy.deepcopy(self.dwrs_cfg.get("custom_role_mods") or {})
         self.custom_role_weights = copy.deepcopy(self.dwrs_cfg.get("custom_role_weights") or {})
+        self.custom_role_familiarity = normalize_custom_role_familiarity(self.dwrs_cfg.get("custom_role_familiarity"))
+        self.custom_synergies = normalize_custom_synergies(self.dwrs_cfg.get("custom_synergies"))
         self._weighing_presets = list(res.get("weighings", {}).get("presets", []))
         self._load_all_controls()
         self._update_status_pill()
@@ -2807,15 +3949,29 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "Verification Issues", f"Ran {res['run']} checks: {res['failures']} failed, {res['errors']} errors.")
 
     def _reset_formula_defaults(self) -> None:
-        if QMessageBox.question(self, "Reset Formula Defaults", "Reset all formula parameters, position weights, role tilts, and curves to defaults?") != QMessageBox.StandardButton.Yes:
+        if (
+            QMessageBox.question(
+                self,
+                "Reset Defaults",
+                "Reset all formula parameters, position weights, role tilts, curves, privacy/masking, and display settings to defaults?\n\n"
+                "(Your folder and facepack paths will be kept.)",
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
             return
         import ui as core_ui
         self.dwrs_cfg = copy.deepcopy(core_ui.FORMULA_DEFAULTS["dwrs"])
         self.dev_cfg = copy.deepcopy(core_ui.FORMULA_DEFAULTS["development"])
+        self.priv_cfg = copy.deepcopy(core_ui.PRIVACY_DEFAULTS)
+        self.ui_cfg = copy.deepcopy(core_ui.UI_THEME_DEFAULTS)
+        self.save_parser_mode = "rust"
+        self._preserved_min_pos = 15
         self.custom_weights = {}
         self.custom_curves = {}
         self.custom_role_mods = {}
         self.custom_role_weights = {}
+        self.custom_role_familiarity = {}
+        self.custom_synergies = []
         self._load_all_controls()
         self._update_status_pill()
 

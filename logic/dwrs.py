@@ -195,6 +195,53 @@ POSITION_TO_FMSAVE: tuple[tuple[str, str], ...] = (
     ("AM (R)", "amr"),
     ("ST (C)", "stc"),
 )
+POS_INDEX: dict[str, int] = {label: i for i, (label, _) in enumerate(POSITION_TO_FMSAVE)}
+POS_FAMILIARITY_ATTR = "Position Familiarity"
+VALID_FAMILIARITY_SCOPES: tuple[str, ...] = ("both", "positions", "roles")
+
+# FM27 official 1..20 position familiarity bands: (min_rating, max_rating, label, hex_color).
+FM_FAMILIARITY_DEGREES: tuple[tuple[int, int, str, str], ...] = (
+    (18, 20, "Natural", "#22c55e"),
+    (15, 17, "Accomplished", "#84cc16"),
+    (12, 14, "Competent", "#eab308"),
+    (9, 11, "Unconvincing", "#f97316"),
+    (5, 8, "Awkward", "#ef4444"),
+    (2, 4, "Makeshift", "#b91c1c"),
+    (1, 1, "Ineffectual", "#7f1d1d"),
+)
+
+
+def familiarity_degree_info(rating: int) -> tuple[str, str]:
+    """Return (FM degree label, hex color) for a 1..20 position familiarity value."""
+    val = max(1, min(20, int(rating)))
+    for lo, hi, lbl, col in FM_FAMILIARITY_DEGREES:
+        if lo <= val <= hi:
+            return lbl, col
+    return "Ineffectual", "#7f1d1d"
+
+
+def _pos_labels_to_mask(labels: tuple[str, ...] | list[str]) -> int:
+    mask = 0
+    for lbl in labels:
+        idx = POS_INDEX.get(lbl)
+        if idx is not None:
+            mask |= 1 << idx
+    return mask
+
+
+GROUP_POS_MASKS: dict[str, int] = {
+    "GK": _pos_labels_to_mask(("GK",)),
+    "CB": _pos_labels_to_mask(("D (C)",)),
+    "FB/WB": _pos_labels_to_mask(("D (L)", "D (R)", "WB (L)", "WB (R)")),
+    "DM": _pos_labels_to_mask(("DM",)),
+    "CM": _pos_labels_to_mask(("M (C)",)),
+    "WM": _pos_labels_to_mask(("M (L)", "M (R)")),
+    "WM/W": _pos_labels_to_mask(("M (L)", "M (R)", "AM (L)", "AM (R)")),
+    "CM/AM": _pos_labels_to_mask(("M (C)", "AM (C)")),
+    "AM/W": _pos_labels_to_mask(("AM (C)", "AM (L)", "AM (R)")),
+    "ST": _pos_labels_to_mask(("ST (C)",)),
+}
+
 _POS_LABELS: tuple[str, ...] = tuple(label for label, _ in POSITION_TO_FMSAVE)
 _POS_GETTER = attrgetter(*(field for _, field in POSITION_TO_FMSAVE))
 _ATTR_49_FIELDS: tuple[str, ...] = tuple(field for container, field in ATTR_FMSAVE_SPECS if container == "attributes")
@@ -257,7 +304,7 @@ STRATUM_TO_GROUP: dict[str, str] = {
 }
 CUSTOMIZABLE_OUTFIELD_ATTRS: tuple[str, ...] = tuple(
     [a for a in ATTR_NAMES if a not in GK_ATTR_NAMES]
-    + ["PacAccSynergy", "Weak Foot", "Professionalism", "Sportsmanship"]
+    + ["PacAccSynergy", "Weak Foot", POS_FAMILIARITY_ATTR, "Professionalism", "Sportsmanship"]
 )
 CUSTOMIZABLE_GK_ATTRS: tuple[str, ...] = tuple(
     list(GK_ATTR_NAMES)
@@ -266,9 +313,132 @@ CUSTOMIZABLE_GK_ATTRS: tuple[str, ...] = tuple(
         "Stamina", "Natural Fitness", "Anticipation", "Bravery", "Composure",
         "Concentration", "Decisions", "Determination", "Leadership", "Positioning",
         "Teamwork", "Vision", "Work Rate", "Passing", "First Touch", "Technique",
+        POS_FAMILIARITY_ATTR,
         "Consistency", "Important Matches", "Pressure", "Professionalism", "Sportsmanship",
     ]
 )
+_SYNERGY_COMPONENT_OUTFIELD: frozenset[str] = frozenset(
+    a for a in CUSTOMIZABLE_OUTFIELD_ATTRS if a != "PacAccSynergy"
+)
+_SYNERGY_COMPONENT_GK: frozenset[str] = frozenset(CUSTOMIZABLE_GK_ATTRS)
+_SYNERGY_COMPONENT_ALL: frozenset[str] = _SYNERGY_COMPONENT_OUTFIELD | _SYNERGY_COMPONENT_GK
+_BUILTIN_RESERVED_ATTRS: frozenset[str] = frozenset(CUSTOMIZABLE_OUTFIELD_ATTRS) | frozenset(CUSTOMIZABLE_GK_ATTRS)
+
+
+def normalize_pos_familiarity_boost(raw: Any) -> float:
+    if isinstance(raw, bool):
+        return 0.0
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if num != num:
+        return 0.0
+    return round(max(-500.0, min(500.0, num)), 4)
+
+
+def normalize_pos_familiarity_scope(raw: Any) -> str:
+    val = str(raw or "both").strip().lower()
+    return val if val in VALID_FAMILIARITY_SCOPES else "both"
+
+
+def normalize_custom_role_familiarity(raw: Any) -> dict[str, float]:
+    """Sanitize optional direct per-role Position Familiarity weight overrides (-500..+500, explicit 0.0 preserved)."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float] = {}
+    for role_id, val in raw.items():
+        rid = str(role_id).strip() if isinstance(role_id, str) else ""
+        if not rid or isinstance(val, bool):
+            continue
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            continue
+        if num == num and -500.0 <= num <= 500.0:
+            out[rid] = round(num, 4)
+    return out
+
+
+def normalize_custom_synergies(raw: Any) -> list[dict[str, Any]]:
+    """Sanitize user-defined multi-attribute synergies ({name, attrs, pool})."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        raw_attrs = entry.get("attrs")
+        if not isinstance(raw_attrs, (list, tuple)):
+            continue
+        cleaned_attrs: list[str] = []
+        seen_a: set[str] = set()
+        for a in raw_attrs:
+            sa = str(a).strip() if isinstance(a, str) else ""
+            if sa and sa in _SYNERGY_COMPONENT_ALL and sa not in seen_a:
+                seen_a.add(sa)
+                cleaned_attrs.append(sa)
+        if len(cleaned_attrs) < 2 or len(cleaned_attrs) > 8:
+            continue
+        raw_name = str(entry.get("name") or "").strip()
+        if not raw_name:
+            raw_name = " × ".join(cleaned_attrs)
+        raw_name = raw_name[:48].strip()
+        if not raw_name or raw_name in _BUILTIN_RESERVED_ATTRS or raw_name.lower() in seen_names:
+            continue
+        in_out = all(a in _SYNERGY_COMPONENT_OUTFIELD for a in cleaned_attrs)
+        in_gk = all(a in _SYNERGY_COMPONENT_GK for a in cleaned_attrs)
+        if not in_out and not in_gk:
+            # Reject invalid mixes containing both outfield-only and GK-only attributes.
+            continue
+        req_pool = str(entry.get("pool") or "").strip().lower()
+        if req_pool == "both" and in_out and in_gk:
+            pool = "both"
+        elif req_pool == "gk" and in_gk:
+            pool = "gk"
+        elif req_pool == "outfield" and in_out:
+            pool = "outfield"
+        elif in_out and in_gk:
+            pool = "both"
+        elif in_gk:
+            pool = "gk"
+        else:
+            pool = "outfield"
+        seen_names.add(raw_name.lower())
+        out.append({"name": raw_name, "attrs": cleaned_attrs, "pool": pool})
+    return out
+
+
+def _eval_curve_interp20(shape: tuple[float, ...], p: float) -> float:
+    """Evaluate a 20-point [0..1] response curve at normalized scalar p in [0..1]."""
+    if p <= 0.0:
+        return shape[0]
+    if p >= 1.0:
+        return shape[19]
+    t = p * 19.0
+    lo = int(t)
+    if lo >= 19:
+        return shape[19]
+    frac = t - lo
+    return shape[lo] + (shape[lo + 1] - shape[lo]) * frac
+
+
+def _max_pos_for_mask(pos_tuple: tuple[int, ...] | bytes | None, pos_mask: int) -> int:
+    if not pos_tuple or not pos_mask:
+        return 0
+    best = 0
+    n = len(pos_tuple)
+    m = pos_mask
+    bit = 0
+    while m and bit < n:
+        if m & 1:
+            v = pos_tuple[bit]
+            if v > best:
+                best = v
+        m >>= 1
+        bit += 1
+    return 20 if best > 20 else best
 
 
 def normalize_custom_weights(raw: Any) -> dict[str, dict[str, float]]:
@@ -460,7 +630,10 @@ class RolePlan:
     prof_item: tuple[float, tuple[float, ...]] | None = None
     sport_item: tuple[float, tuple[float, ...]] | None = None
     weak_foot_item: tuple[float, tuple[float, ...]] | None = None
-    pac_acc_synergy: tuple[float, tuple[float, ...], tuple[float, ...]] | None = None
+    pos_fam_item: tuple[int, float, tuple[float, ...]] | None = None
+    # Each synergy: (signed_weight, optional_20pt_out_curve, terms)
+    # Each term: (kind: 0=attr_vec|1=weak_foot|2=pos_fam, idx_0_51, pos_mask_14b, shape_21)
+    synergies: tuple[tuple[float, tuple[float, ...] | None, tuple[tuple[int, int, int, tuple[float, ...]], ...]], ...] = ()
 
 
 class DwrsEngine:
@@ -483,6 +656,10 @@ class DwrsEngine:
         custom_curves: dict[str, dict[str, list[float]]] | None = None,
         custom_role_mods: dict[str, dict[str, float]] | None = None,
         custom_role_weights: dict[str, dict[str, float]] | None = None,
+        pos_familiarity_boost: float = 0.0,
+        pos_familiarity_scope: str = "both",
+        custom_role_familiarity: dict[str, float] | None = None,
+        custom_synergies: list[dict[str, Any]] | None = None,
     ) -> None:
         self.rating_mode = normalize_rating_mode(rating_mode)
         self.role_share = float(role_share)
@@ -495,6 +672,10 @@ class DwrsEngine:
         self.custom_curves: dict[str, dict[str, list[float]]] = normalize_custom_curves(custom_curves)
         self.custom_role_mods: dict[str, dict[str, float]] = normalize_custom_role_mods(custom_role_mods)
         self.custom_role_weights: dict[str, dict[str, float]] = normalize_custom_role_weights(custom_role_weights)
+        self.pos_familiarity_boost: float = normalize_pos_familiarity_boost(pos_familiarity_boost)
+        self.pos_familiarity_scope: str = normalize_pos_familiarity_scope(pos_familiarity_scope)
+        self.custom_role_familiarity: dict[str, float] = normalize_custom_role_familiarity(custom_role_familiarity)
+        self.custom_synergies: list[dict[str, Any]] = normalize_custom_synergies(custom_synergies)
 
         with open(definitions_path, encoding="utf-8") as f:
             defs = json.load(f)
@@ -511,6 +692,14 @@ class DwrsEngine:
         self.position_to_roles: dict[str, list[str]] = dict(defs["position_to_role_mapping"])
         self.valid_roles: tuple[str, ...] = tuple(sorted(self.role_weights.keys()))
         self.outfield_roles: tuple[str, ...] = tuple(r for r in self.valid_roles if r not in self.gk_roles)
+        self.role_pos_masks: dict[str, int] = {}
+        for pos_lbl, mapped_roles in self.position_to_roles.items():
+            idx = POS_INDEX.get(pos_lbl)
+            if idx is None:
+                continue
+            bit = 1 << idx
+            for r in mapped_roles:
+                self.role_pos_masks[r] = self.role_pos_masks.get(r, 0) | bit
 
     @cached_property
     def _empirical_data(self) -> dict[str, Any]:
@@ -560,6 +749,89 @@ class DwrsEngine:
             return self._compile_empirical()
         return self._compile_legacy()
 
+    def _synergy_defs_for_pool(self, is_gk: bool) -> dict[str, tuple[str, ...]]:
+        defs_map: dict[str, tuple[str, ...]] = {}
+        if not is_gk:
+            defs_map["PacAccSynergy"] = ("Pace", "Acceleration")
+        want_pool = "gk" if is_gk else "outfield"
+        for syn in self.custom_synergies:
+            sp = syn.get("pool", "both")
+            if sp == "both" or sp == want_pool:
+                defs_map[syn["name"]] = tuple(syn["attrs"])
+        return defs_map
+
+    def _effective_pos_familiarity_weight(
+        self,
+        role: str,
+        group_key: str,
+        *,
+        is_positional_eval: bool,
+        standalone_weights: dict[str, float] | None,
+    ) -> float:
+        # Pure positional evaluations ignore per-role familiarity overrides so role tweaks never leak into positional ratings.
+        if is_positional_eval:
+            pos_ov = self.custom_weights.get(group_key)
+            if pos_ov is not None and POS_FAMILIARITY_ATTR in pos_ov:
+                return float(pos_ov[POS_FAMILIARITY_ATTR])
+            return self.pos_familiarity_boost if self.pos_familiarity_scope in ("positions", "both") else 0.0
+        # Role evaluations: per-role explicit override > standalone role weight > per-position override > global (if scope matches) > 0.0
+        if role in self.custom_role_familiarity:
+            return float(self.custom_role_familiarity[role])
+        if standalone_weights is not None:
+            if POS_FAMILIARITY_ATTR in standalone_weights:
+                return float(standalone_weights[POS_FAMILIARITY_ATTR])
+            return self.pos_familiarity_boost if self.pos_familiarity_scope in ("roles", "both") else 0.0
+        pos_ov = self.custom_weights.get(group_key)
+        if pos_ov is not None and POS_FAMILIARITY_ATTR in pos_ov:
+            return float(pos_ov[POS_FAMILIARITY_ATTR])
+        return self.pos_familiarity_boost if self.pos_familiarity_scope in ("roles", "both") else 0.0
+
+    def _compile_synergy_item(
+        self,
+        syn_name: str,
+        syn_attrs: tuple[str, ...],
+        w: float,
+        curves: dict[str, tuple[float, ...]],
+        out_curves: dict[str, tuple[float, ...]],
+        linear_shape: tuple[float, ...],
+        pos_mask: int,
+        is_gk: bool,
+    ) -> tuple[tuple[float, tuple[float, ...] | None, tuple[tuple[int, int, int, tuple[float, ...]], ...]], bool] | None:
+        if not self.include_hidden_hg and any(a in HIDDEN_EMPIRICAL_ATTRS for a in syn_attrs):
+            return None
+        terms: list[tuple[int, int, int, tuple[float, ...]]] = []
+        uses_optional = False
+        for a in syn_attrs:
+            a_shape = (
+                out_curves.get(a, linear_shape)
+                if syn_name == "PacAccSynergy" and a in out_curves
+                else curves.get(a, linear_shape)
+            )
+            s21 = (0.0,) + a_shape
+            if a in ATTR_INDEX:
+                terms.append((0, ATTR_INDEX[a], 0, s21))
+            elif a == "Professionalism":
+                terms.append((0, VEC_IDX_PROF, 0, s21))
+                uses_optional = True
+            elif a == "Sportsmanship":
+                terms.append((0, VEC_IDX_SPORT, 0, s21))
+                uses_optional = True
+            elif a == "Weak Foot":
+                terms.append((1, 0, 0, s21))
+                uses_optional = True
+            elif a == POS_FAMILIARITY_ATTR:
+                terms.append((2, 0, pos_mask, s21))
+                uses_optional = True
+        if len(terms) < 2:
+            return None
+        pool_key = "gk" if is_gk else "outfield"
+        custom_syn_curve = self.custom_curves.get(pool_key, {}).get(syn_name)
+        if custom_syn_curve is not None and not all(abs(a - b) < 1e-6 for a, b in zip(custom_syn_curve, linear_shape)):
+            out_curve_t: tuple[float, ...] | None = tuple(custom_syn_curve)
+        else:
+            out_curve_t = None
+        return (w, out_curve_t, tuple(terms)), uses_optional
+
     def _compile_empirical(self) -> dict[str, RolePlan]:
         emp = self._empirical_data
         out_curves: dict[str, tuple[float, ...]] = {
@@ -583,10 +855,14 @@ class DwrsEngine:
         out_mult = 0.0 if (strict or pos_blank or role_blank) else max(0.0, min(2.0, self.role_share / 0.33))
         gk_mult = 0.0 if (strict or pos_blank or role_blank) else max(0.0, min(3.0, self.gk_role_share / 0.20))
 
+        out_syn_defs = self._synergy_defs_for_pool(False)
+        gk_syn_defs = self._synergy_defs_for_pool(True)
+
         compiled: dict[str, RolePlan] = {}
         for role in self.valid_roles:
             is_gk = role in self.gk_roles
             spec = role_specs[role]
+            group_key = STRATUM_TO_GROUP.get(spec["stratum"], spec["stratum"])
             base_map = dict(strata[spec["stratum"]])
             mods: dict[str, float] = dict(spec.get("mods", {}))
             role_mod_overrides = self.custom_role_mods.get(role)
@@ -599,31 +875,35 @@ class DwrsEngine:
             share_mult = gk_mult if is_gk else out_mult
             ref_floor = 40.0 if is_gk else 35.0
             curves = gk_curves if is_gk else out_curves
+            syn_defs = gk_syn_defs if is_gk else out_syn_defs
 
+            standalone_weights: dict[str, float] | None = None
+            is_positional_eval = False
             if role_blank:
                 # Role-Only Blank: every role starts at 0 and uses 100% ONLY its own custom_role_weights.
-                rw_map = self.custom_role_weights.get(role) or {}
-                weights = {k: v for k, v in rw_map.items() if abs(v) >= 1e-6}
+                standalone_weights = self.custom_role_weights.get(role) or {}
+                weights = {k: v for k, v in standalone_weights.items() if abs(v) >= 1e-6}
                 custom_overrides = weights
             elif pos_blank:
                 # Positional Blank: every position group starts at 0 and uses 100% ONLY its own custom_weights.
-                group_key = STRATUM_TO_GROUP.get(spec["stratum"], spec["stratum"])
+                is_positional_eval = True
                 pw_map = self.custom_weights.get(group_key) or {}
                 weights = {k: v for k, v in pw_map.items() if abs(v) >= 1e-6}
                 custom_overrides = weights
-            elif (standalone_weights := self.custom_role_weights.get(role)) is not None:
+            elif (sw_opt := self.custom_role_weights.get(role)) is not None:
                 # Standalone role-only weights: uses ONLY this role's direct custom weights (1:1),
                 # ignoring Position Group base weights, built-in role tilts, and Outfield/GK Role Share.
+                standalone_weights = sw_opt
                 weights = {k: v for k, v in standalone_weights.items() if abs(v) >= 1e-6}
                 custom_overrides = weights
             else:
+                is_positional_eval = strict
                 weights = dict(base_map)
                 if strict and not is_gk:
                     for drop in STRICT_DROP_OUTFIELD:
                         weights.pop(drop, None)
                     for drop in STRICT_STRATUM_DROPS.get(spec["stratum"], ()):
                         weights.pop(drop, None)
-                group_key = STRATUM_TO_GROUP.get(spec["stratum"], spec["stratum"])
                 custom_overrides = self.custom_weights.get(group_key)
                 if custom_overrides:
                     for c_attr, c_val in custom_overrides.items():
@@ -633,6 +913,8 @@ class DwrsEngine:
                             weights[c_attr] = c_val
                 if share_mult > 0.0:
                     for attr, mod in mods.items():
+                        if attr == POS_FAMILIARITY_ATTR:
+                            continue
                         if attr in HIDDEN_EMPIRICAL_ATTRS and not self.include_hidden_hg and not (custom_overrides and attr in custom_overrides):
                             continue
                         cur = weights.get(attr, 0.0)
@@ -644,26 +926,57 @@ class DwrsEngine:
                         nxt = cur + delta
                         weights[attr] = nxt if is_custom else max(0.0, nxt)
 
+            pos_mask = (
+                GROUP_POS_MASKS.get(group_key, self.role_pos_masks.get(role, 0))
+                if is_positional_eval
+                else self.role_pos_masks.get(role, GROUP_POS_MASKS.get(group_key, 0))
+            )
+
+            # Position Familiarity is resolved cleanly via the precedence chain (not via tilt scaling).
+            weights.pop(POS_FAMILIARITY_ATTR, None)
+            fam_w = self._effective_pos_familiarity_weight(
+                role,
+                group_key,
+                is_positional_eval=is_positional_eval,
+                standalone_weights=standalone_weights,
+            )
+
             attr_map: dict[str, tuple[float, list[float]]] = {}
             prof_item: tuple[float, tuple[float, ...]] | None = None
             sport_item: tuple[float, tuple[float, ...]] | None = None
             weak_foot_item: tuple[float, tuple[float, ...]] | None = None
-            pac_acc_synergy: tuple[float, tuple[float, ...], tuple[float, ...]] | None = None
+            pos_fam_item: tuple[int, float, tuple[float, ...]] | None = None
+            synergies_list: list[tuple[float, tuple[float, ...] | None, tuple[tuple[int, int, int, tuple[float, ...]], ...]]] = []
             denom = 0.0
+            opt_syn_w = 0.0
+
+            if abs(fam_w) >= 1e-6 and pos_mask:
+                fam_shape = curves.get(POS_FAMILIARITY_ATTR, linear_shape)
+                aw_f = abs(fam_w)
+                fam_contribs = [aw_f * fam_shape[x] for x in range(20)] if fam_w > 0.0 else [aw_f * (1.0 - fam_shape[x]) for x in range(20)]
+                fam_table = (0.0,) + tuple(max(0.0, min(aw_f, c)) for c in fam_contribs)
+                pos_fam_item = (pos_mask, aw_f, fam_table)
+                denom += aw_f
 
             for attr, w in weights.items():
                 if abs(w) < 1e-6:
                     continue
                 if attr in HIDDEN_EMPIRICAL_ATTRS and not self.include_hidden_hg and not (custom_overrides and attr in custom_overrides):
                     continue
+                if attr in syn_defs:
+                    built = self._compile_synergy_item(
+                        attr, syn_defs[attr], w, curves, out_curves, linear_shape, pos_mask, is_gk
+                    )
+                    if built is not None:
+                        syn_item, uses_opt = built
+                        synergies_list.append(syn_item)
+                        aw_s = abs(w)
+                        denom += aw_s
+                        if uses_opt:
+                            opt_syn_w += aw_s
+                    continue
                 shape = curves.get(attr, linear_shape)
                 aw = abs(w)
-                if attr == "PacAccSynergy":
-                    pac_shape = out_curves["Pace"]
-                    acc_shape = out_curves["Acceleration"]
-                    pac_acc_synergy = (w, (0.0,) + pac_shape, (0.0,) + acc_shape)
-                    denom += aw
-                    continue
                 contribs = [aw * shape[x] for x in range(20)] if w > 0.0 else [aw * (1.0 - shape[x]) for x in range(20)]
                 table = (0.0,) + tuple(max(0.0, min(aw, c)) for c in contribs)
                 if attr == "Professionalism":
@@ -695,12 +1008,14 @@ class DwrsEngine:
                 for a, (w, c) in attr_map.items()
                 if a in ATTR_INDEX
             )
-            # Optional extended attributes (Prof/Sport/WeakFoot) are scored when known
+            # Optional extended attributes (Prof/Sport/WeakFoot/PosFam/optional synergies) are scored when known
             # so partial 50-attr/CSV dicts without them still pass coverage cleanly.
             optional_w = (
                 (prof_item[0] if prof_item else 0.0)
                 + (sport_item[0] if sport_item else 0.0)
                 + (weak_foot_item[0] if weak_foot_item else 0.0)
+                + (pos_fam_item[1] if pos_fam_item else 0.0)
+                + opt_syn_w
             )
             core_denom = max(1e-9, denom - optional_w)
             compiled[role] = RolePlan(
@@ -714,7 +1029,8 @@ class DwrsEngine:
                 prof_item=prof_item,
                 sport_item=sport_item,
                 weak_foot_item=weak_foot_item,
-                pac_acc_synergy=pac_acc_synergy,
+                pos_fam_item=pos_fam_item,
+                synergies=tuple(synergies_list),
             )
         return compiled
 
@@ -750,6 +1066,29 @@ class DwrsEngine:
                 gk_diffs[role] = diffs
                 gk_max_diff = max(gk_max_diff, diff_sum)
 
+        need_emp_roles = bool(
+            abs(self.pos_familiarity_boost) >= 1e-6
+            or self.custom_role_familiarity
+            or self.custom_weights
+            or self.custom_role_weights
+            or self.custom_synergies
+        )
+        emp_roles = self._empirical_data.get("roles", {}) if need_emp_roles else {}
+        linear_shape = tuple(i / 19.0 for i in range(20))
+        legacy_out_curves: dict[str, tuple[float, ...]] = {
+            a: tuple(self.custom_curves.get("outfield", {}).get(a, self.base_curves[a].shape))
+            for a in ATTR_NAMES
+        }
+        for a, pts in self.custom_curves.get("outfield", {}).items():
+            legacy_out_curves[a] = tuple(pts)
+        legacy_gk_curves: dict[str, tuple[float, ...]] = {
+            a: tuple(self.custom_curves.get("gk", {}).get(a, linear_shape))
+            for a in ATTR_NAMES
+        }
+        for a, pts in self.custom_curves.get("gk", {}).items():
+            legacy_gk_curves[a] = tuple(pts)
+        out_syn_defs = self._synergy_defs_for_pool(False)
+        gk_syn_defs = self._synergy_defs_for_pool(True)
         compiled: dict[str, RolePlan] = {}
         for role in self.valid_roles:
             is_gk = role in self.gk_roles
@@ -795,6 +1134,45 @@ class DwrsEngine:
                     self._add_linear(attr_map, attr, w)
                     denom += w
 
+            pos_fam_item: tuple[int, float, tuple[float, ...]] | None = None
+            synergies_list: list[tuple[float, tuple[float, ...] | None, tuple[tuple[int, int, int, tuple[float, ...]], ...]]] = []
+            core_denom = denom
+            if emp_roles:
+                st_key = str((emp_roles.get(role) or {}).get("stratum", ""))
+                gkey = STRATUM_TO_GROUP.get(st_key, st_key)
+                standalone_w = self.custom_role_weights.get(role)
+                fam_w = self._effective_pos_familiarity_weight(
+                    role, gkey, is_positional_eval=False, standalone_weights=standalone_w
+                )
+                pos_mask = self.role_pos_masks.get(role, GROUP_POS_MASKS.get(gkey, 0))
+                if abs(fam_w) >= 1e-6 and pos_mask:
+                    pool_k = "gk" if is_gk else "outfield"
+                    fam_shape = tuple(self.custom_curves.get(pool_k, {}).get(POS_FAMILIARITY_ATTR, linear_shape))
+                    aw_f = abs(fam_w)
+                    fam_contribs = [aw_f * fam_shape[x] for x in range(20)] if fam_w > 0.0 else [aw_f * (1.0 - fam_shape[x]) for x in range(20)]
+                    fam_table = (0.0,) + tuple(max(0.0, min(aw_f, c)) for c in fam_contribs)
+                    pos_fam_item = (pos_mask, aw_f, fam_table)
+                    denom += aw_f
+
+                # Also honor PacAccSynergy and user-defined custom synergies when weighted for this role/group
+                syn_defs = gk_syn_defs if is_gk else out_syn_defs
+                curves = legacy_gk_curves if is_gk else legacy_out_curves
+                syn_weights_src = standalone_w if standalone_w is not None else (self.custom_weights.get(gkey) or {})
+                for syn_name, syn_attrs in syn_defs.items():
+                    sw_v = float(syn_weights_src.get(syn_name, 0.0))
+                    if abs(sw_v) < 1e-6:
+                        continue
+                    built = self._compile_synergy_item(
+                        syn_name, syn_attrs, sw_v, curves, legacy_out_curves, linear_shape, pos_mask, is_gk
+                    )
+                    if built is not None:
+                        syn_item, uses_opt = built
+                        synergies_list.append(syn_item)
+                        aw_s = abs(sw_v)
+                        denom += aw_s
+                        if not uses_opt:
+                            core_denom += aw_s
+
             plan_attrs = tuple(
                 AttributePlan(attr=a, weight=w, contributions=tuple(c))
                 for a, (w, c) in attr_map.items()
@@ -813,9 +1191,11 @@ class DwrsEngine:
                 phase=self.role_phases[role],
                 is_gk=is_gk,
                 denominator=denom,
-                min_coverage=MINIMUM_COVERAGE * denom - 1e-9,
+                min_coverage=MINIMUM_COVERAGE * max(1e-9, core_denom) - 1e-9,
                 attributes=plan_attrs,
                 vec_items=vec_items,
+                pos_fam_item=pos_fam_item,
+                synergies=tuple(synergies_list),
             )
         return compiled
 
@@ -855,20 +1235,31 @@ class DwrsEngine:
                 "effective": effective,
                 "overrides": dict(overrides),
             })
+        out_syn_names = [s["name"] for s in self.custom_synergies if s.get("pool") in ("outfield", "both")]
+        gk_syn_names = [s["name"] for s in self.custom_synergies if s.get("pool") in ("gk", "both")]
+        syn_formulas: dict[str, list[str]] = {"PacAccSynergy": ["Pace", "Acceleration"]}
+        for s in self.custom_synergies:
+            syn_formulas[s["name"]] = list(s["attrs"])
         return {
             "groups": groups_out,
-            "outfield_attrs": list(CUSTOMIZABLE_OUTFIELD_ATTRS),
-            "gk_attrs": list(CUSTOMIZABLE_GK_ATTRS),
+            "outfield_attrs": list(CUSTOMIZABLE_OUTFIELD_ATTRS) + out_syn_names,
+            "gk_attrs": list(CUSTOMIZABLE_GK_ATTRS) + gk_syn_names,
+            "synergy_formulas": syn_formulas,
         }
 
     def attribute_curves_metadata(self) -> dict[str, Any]:
-        """Return default and effective 20-point [0..1] response curves for outfield & GK attributes."""
+        """Return default and effective 20-point [0..1] response curves for outfield & GK attributes (including synergies & extras)."""
         emp = self._empirical_data
         linear = [round(i / 19.0, 6) for i in range(20)]
+        out_syn_names = [s["name"] for s in self.custom_synergies if s.get("pool") in ("outfield", "both")]
+        gk_syn_names = [s["name"] for s in self.custom_synergies if s.get("pool") in ("gk", "both")]
+        syn_formulas: dict[str, list[str]] = {"PacAccSynergy": ["Pace", "Acceleration"]}
+        for s in self.custom_synergies:
+            syn_formulas[s["name"]] = list(s["attrs"])
         result: dict[str, Any] = {}
         for pool, src_key, attr_list in (
-            ("outfield", "outfield_curves", [a for a in CUSTOMIZABLE_OUTFIELD_ATTRS if a != "PacAccSynergy"]),
-            ("gk", "gk_curves", list(CUSTOMIZABLE_GK_ATTRS)),
+            ("outfield", "outfield_curves", list(CUSTOMIZABLE_OUTFIELD_ATTRS) + out_syn_names),
+            ("gk", "gk_curves", list(CUSTOMIZABLE_GK_ATTRS) + gk_syn_names),
         ):
             src = emp.get(src_key, {})
             overrides = self.custom_curves.get(pool, {})
@@ -884,6 +1275,7 @@ class DwrsEngine:
                 "defaults": defaults,
                 "effective": effective,
                 "overrides": {k: list(v) for k, v in overrides.items()},
+                "synergy_formulas": syn_formulas,
             }
         return result
 
@@ -934,10 +1326,16 @@ class DwrsEngine:
                 "standalone_weights": dict(self.custom_role_weights.get(role, {})),
             })
         roles_out.sort(key=lambda r: (pos_order.get(r["stratum"], 99), 0 if r["phase"] == "ip" else 1, r["name"].lower(), r["id"]))
+        out_syn_names = [s["name"] for s in self.custom_synergies if s.get("pool") in ("outfield", "both")]
+        gk_syn_names = [s["name"] for s in self.custom_synergies if s.get("pool") in ("gk", "both")]
+        syn_formulas: dict[str, list[str]] = {"PacAccSynergy": ["Pace", "Acceleration"]}
+        for s in self.custom_synergies:
+            syn_formulas[s["name"]] = list(s["attrs"])
         return {
             "roles": roles_out,
-            "outfield_attrs": list(CUSTOMIZABLE_OUTFIELD_ATTRS),
-            "gk_attrs": list(CUSTOMIZABLE_GK_ATTRS),
+            "outfield_attrs": list(CUSTOMIZABLE_OUTFIELD_ATTRS) + out_syn_names,
+            "gk_attrs": list(CUSTOMIZABLE_GK_ATTRS) + gk_syn_names,
+            "synergy_formulas": syn_formulas,
         }
 
     @staticmethod
@@ -952,11 +1350,6 @@ class DwrsEngine:
 
     @staticmethod
     def _plan_to_spec(plan: RolePlan) -> tuple[Any, ...]:
-        pac_acc = (
-            (plan.pac_acc_synergy[0], _IDX_PACE, _IDX_ACC, plan.pac_acc_synergy[1], plan.pac_acc_synergy[2])
-            if plan.pac_acc_synergy is not None
-            else None
-        )
         prof = (VEC_IDX_PROF, plan.prof_item[0], plan.prof_item[1]) if plan.prof_item is not None else None
         sport = (VEC_IDX_SPORT, plan.sport_item[0], plan.sport_item[1]) if plan.sport_item is not None else None
         wf = (
@@ -964,7 +1357,16 @@ class DwrsEngine:
             if plan.weak_foot_item is not None
             else None
         )
-        return (plan.vec_items, pac_acc, prof, sport, wf, plan.denominator, plan.min_coverage)
+        return (
+            plan.vec_items,
+            plan.synergies,
+            prof,
+            sport,
+            wf,
+            plan.pos_fam_item,
+            plan.denominator,
+            plan.min_coverage,
+        )
 
     @cached_property
     def _compiled_bundle(self) -> tuple[Any, ...]:
@@ -1045,36 +1447,66 @@ class DwrsEngine:
     def summary_dispatch(self) -> tuple[Any, ...]:
         return self._compiled_bundle[4]
 
-    def evaluate_vec(self, vec: tuple[int, ...] | bytes, role: str) -> float | None:
+    def evaluate_vec(
+        self,
+        vec: tuple[int, ...] | bytes,
+        role: str,
+        pos_tuple: tuple[int, ...] | bytes | None = None,
+    ) -> float | None:
         """Fast integer-indexed role evaluation equivalent to evaluate_dict for 0..20 saves."""
         fn = self._compiled_bundle[3].get(role)
         if fn is None:
             return None
         if len(vec) >= ATTR_VEC_LEN:
             dense = (0 not in vec) if isinstance(vec, (bytes, bytearray)) else (0 not in vec[:ATTR_VEC_LEN])
-            val = fn(vec, 0, 1 if dense else 0)
+            val = fn(vec, 0, 1 if dense else 0, pos_tuple, 0)
             return None if val < 0.0 else val
         plan = self.plans.get(role)
         if plan is None or plan.denominator <= 0.0:
             return None
         absolute = 0.0
         known = 0.0
+        n_vec = len(vec)
         for idx, weight, table in plan.vec_items:
-            v = vec[idx]
-            if v:
-                absolute += table[v]
-                known += weight
-        if plan.pac_acc_synergy is not None:
-            vp = vec[_IDX_PACE]
-            va = vec[_IDX_ACC]
-            if vp and va:
-                w_syn, pac_s, acc_s = plan.pac_acc_synergy
+            if idx < n_vec:
+                v = vec[idx]
+                if v:
+                    absolute += table[v]
+                    known += weight
+        if plan.pos_fam_item is not None and pos_tuple is not None:
+            pmask, wf_w, pf_tbl = plan.pos_fam_item
+            fam = _max_pos_for_mask(pos_tuple, pmask)
+            if fam:
+                absolute += pf_tbl[fam]
+                known += wf_w
+        for w_syn, out_curve, terms in plan.synergies:
+            prod = 1.0
+            ok = True
+            for kind, idx, pmask, s21 in terms:
+                if kind == 0:
+                    v = vec[idx] if idx < n_vec else 0
+                elif kind == 1:
+                    if VEC_IDX_RIGHT_FOOT < n_vec:
+                        lf = vec[VEC_IDX_LEFT_FOOT]
+                        rf = vec[VEC_IDX_RIGHT_FOOT]
+                        v = (lf if lf < rf else rf) if (lf and rf) else 0
+                    else:
+                        v = 0
+                else:
+                    v = _max_pos_for_mask(pos_tuple, pmask)
+                if not v:
+                    ok = False
+                    break
+                prod *= s21[v]
+            if ok:
+                if out_curve is not None:
+                    prod = _eval_curve_interp20(out_curve, prod)
                 if w_syn >= 0.0:
-                    absolute += w_syn * pac_s[vp] * acc_s[va]
+                    absolute += w_syn * prod
                     known += w_syn
                 else:
                     aw_syn = -w_syn
-                    absolute += aw_syn * (1.0 - pac_s[vp] * acc_s[va])
+                    absolute += aw_syn * (1.0 - prod)
                     known += aw_syn
         if known <= 0.0 or known < plan.min_coverage:
             return None
@@ -1179,7 +1611,7 @@ class DwrsEngine:
             pidx = role_to_plan_idx[role]
             score = plan_scores[pidx]
             if score == -2.0:
-                raw_opt = eval_vec(vec, role)
+                raw_opt = eval_vec(vec, role, pos_tuple)
                 score = round(raw_opt, 2) if raw_opt is not None else -1.0
                 plan_scores[pidx] = score
             if score < 0.0:
@@ -1212,7 +1644,12 @@ class DwrsEngine:
         span = hi - lo + 1
         return sum(table[x] for x in range(lo, hi + 1)) / span, True
 
-    def evaluate_dict(self, attr_values: dict[str, int | tuple[int, int]], role: str) -> float | None:
+    def evaluate_dict(
+        self,
+        attr_values: dict[str, int | tuple[int, int]],
+        role: str,
+        pos_tuple: tuple[int, ...] | bytes | None = None,
+    ) -> float | None:
         """Evaluate a role score (0..100) from exact values or (lo, hi) ranges."""
         plan = self.plans.get(role)
         if plan is None or plan.denominator <= 0.0:
@@ -1231,17 +1668,59 @@ class DwrsEngine:
             absolute += max(0.0, min(item.weight, mean))
             known += item.weight
 
-        if plan.pac_acc_synergy is not None:
-            w_syn, pac_s, acc_s = plan.pac_acc_synergy
-            mp, ok_p = self._range_mean(attr_values.get("Pace", 0), pac_s)
-            ma, ok_a = self._range_mean(attr_values.get("Acceleration", 0), acc_s)
-            if ok_p and ok_a:
+        if plan.pos_fam_item is not None:
+            pmask, pf_w, pf_tbl = plan.pos_fam_item
+            fam_raw: int | tuple[int, int] = (
+                _max_pos_for_mask(pos_tuple, pmask)
+                if pos_tuple is not None
+                else attr_values.get(POS_FAMILIARITY_ATTR, 0)
+            )
+            m, ok = self._range_mean(fam_raw, pf_tbl)
+            if ok:
+                absolute += m
+                known += pf_w
+
+        for w_syn, out_curve, terms in plan.synergies:
+            prod = 1.0
+            all_ok = True
+            for kind, idx, pmask, s21 in terms:
+                if kind == 0:
+                    if idx < len(ATTR_LIST):
+                        raw_v = attr_values.get(ATTR_LIST[idx], 0)
+                    elif idx == VEC_IDX_PROF:
+                        raw_v = attr_values.get("Professionalism", 0)
+                    elif idx == VEC_IDX_SPORT:
+                        raw_v = attr_values.get("Sportsmanship", 0)
+                    else:
+                        raw_v = 0
+                elif kind == 1:
+                    wf_raw = attr_values.get("Weak Foot", 0)
+                    if wf_raw:
+                        raw_v = wf_raw
+                    else:
+                        lf = attr_values.get("Left Foot", 0)
+                        rf = attr_values.get("Right Foot", 0)
+                        raw_v = min(int(lf), int(rf)) if (lf and rf and not isinstance(lf, tuple) and not isinstance(rf, tuple)) else 0
+                else:
+                    raw_v = (
+                        _max_pos_for_mask(pos_tuple, pmask)
+                        if pos_tuple is not None
+                        else attr_values.get(POS_FAMILIARITY_ATTR, 0)
+                    )
+                mv, ok_v = self._range_mean(raw_v, s21)
+                if not ok_v:
+                    all_ok = False
+                    break
+                prod *= mv
+            if all_ok:
+                if out_curve is not None:
+                    prod = _eval_curve_interp20(out_curve, prod)
                 if w_syn >= 0.0:
-                    absolute += w_syn * mp * ma
+                    absolute += w_syn * prod
                     known += w_syn
                 else:
                     aw_syn = -w_syn
-                    absolute += aw_syn * (1.0 - mp * ma)
+                    absolute += aw_syn * (1.0 - prod)
                     known += aw_syn
 
         if plan.prof_item is not None:
@@ -1335,9 +1814,10 @@ class DwrsEngine:
             if include_all_roles
             else (tuple(sorted(set(pure_pool) | natural_roles)) if include_pure else tuple(sorted(natural_roles)))
         )
+        pos_tup = self.player_pos_tuple(player)
         all_scores: dict[str, float] = {}
         for role in target_roles:
-            score = self.evaluate_dict(attr_vals, role)
+            score = self.evaluate_dict(attr_vals, role, pos_tup)
             if score is not None:
                 all_scores[role] = round(score, 2)
 

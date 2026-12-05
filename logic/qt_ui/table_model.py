@@ -25,9 +25,11 @@ from PySide6.QtGui import (
     QPainter,
     QPen,
     QPixmap,
+    QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -52,10 +54,11 @@ from qt_ui.columns import (
     format_height,
     format_tooltip_html,
     is_col_hidden_by_privacy,
+    is_col_masked_by_privacy,
     parse_height_bound,
     parse_money_bound,
 )
-from qt_ui.theme import ability_color, flag_strip_pixmap, score_color, stat_color
+from qt_ui.theme import ability_color, flag_strip_pixmap, masked_stat_color, score_color, stat_color
 
 ROLE_CELL_KIND = int(Qt.ItemDataRole.UserRole) + 1
 ROLE_TAG_TEXT = int(Qt.ItemDataRole.UserRole) + 2
@@ -116,6 +119,7 @@ class PlayerTableModel(QAbstractTableModel):
         self.sort_bys: list[str] = ["proj_ca"]
         self.sort_dirs: dict[str, str] = {"proj_ca": "desc"}
         self.col_filters: dict[str, Any] = {}
+        self.selected_positions: list[str] = []
         self.active_uid: int | None = None
 
     @property
@@ -157,10 +161,18 @@ class PlayerTableModel(QAbstractTableModel):
                 if r0 <= r1:
                     self.dataChanged.emit(self.index(r0, 0), self.index(r1, last_c))
 
-    def set_sort_state(self, sort_bys: list[str], sort_dirs: dict[str, str], col_filters: dict[str, Any]) -> None:
+    def set_sort_state(
+        self,
+        sort_bys: list[str],
+        sort_dirs: dict[str, str],
+        col_filters: dict[str, Any],
+        selected_positions: list[str] | None = None,
+    ) -> None:
         self.sort_bys = list(sort_bys)
         self.sort_dirs = dict(sort_dirs)
         self.col_filters = dict(col_filters)
+        if selected_positions is not None:
+            self.selected_positions = list(selected_positions)
         if self.columns:
             self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, len(self.columns) - 1)
 
@@ -278,6 +290,8 @@ class PlayerTableModel(QAbstractTableModel):
         return None
 
     def _has_active_filter(self, col: ColDef) -> bool:
+        if col.key == "positions" and self.selected_positions:
+            return True
         spec = self.col_filters.get(col.key)
         if not isinstance(spec, dict):
             return False
@@ -491,15 +505,17 @@ class PlayerTableModel(QAbstractTableModel):
                 return format_tooltip_html(f"{title} — {float(val):.2f}", body)
             return None
 
-        # 1-20 attributes & hidden attrs (handles masked string ranges cleanly)
+        # 1-20 attributes & hidden attrs (handles masked string ranges with FM-authentic band colors)
         if col.attr_name or k in _STAT_1_20_COLS:
+            invert = k in _INVERT_STAT_COLS
             if isinstance(val, str):
+                col_c, is_20, _has_band = masked_stat_color(val, pal, invert=invert)
                 if role == ROLE_CELL_KIND:
-                    return "masked"
+                    return "stat20" if is_20 else "masked"
                 if role == Qt.ItemDataRole.DisplayRole:
                     return val
                 if role == Qt.ItemDataRole.ForegroundRole:
-                    return QBrush(QColor(pal.get("muted", "#96a4b8")))
+                    return QBrush(col_c)
                 return None
             if val is None or val == 0:
                 if role == ROLE_CELL_KIND:
@@ -513,7 +529,6 @@ class PlayerTableModel(QAbstractTableModel):
                 ival = int(val)
             except (TypeError, ValueError):
                 ival = 0
-            invert = k in _INVERT_STAT_COLS
             if role == ROLE_CELL_KIND:
                 return "stat20" if (ival == 20 and not invert) else "stat"
             if role == Qt.ItemDataRole.DisplayRole:
@@ -534,13 +549,19 @@ class PlayerTableModel(QAbstractTableModel):
 
         # Money columns
         if col.money:
+            if k == "value":
+                is_missing = val is None or val == "" or (isinstance(val, (int, float)) and val < 0)
+            else:
+                is_missing = val is None or val == "" or (isinstance(val, (int, float)) and val <= 0)
             if role == ROLE_CELL_KIND:
-                return "money"
+                return "plain" if is_missing else "money"
             if role == Qt.ItemDataRole.DisplayRole:
-                if val is None or val == "" or (isinstance(val, (int, float)) and val < 0):
+                if is_missing:
                     return "—"
                 return core_analyze.format_money_in_currency(val, self.currency, self.eur_rate)
             if role == Qt.ItemDataRole.ForegroundRole:
+                if is_missing:
+                    return QBrush(QColor(pal.get("muted", "#96a4b8")))
                 return QBrush(QColor(pal.get("money", "#79b68a")))
             return None
 
@@ -580,6 +601,8 @@ class PlayerTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole:
             if val is None or val == "":
                 return "—"
+            if k == "pa" and isinstance(val, (int, float)) and val < 0:
+                return "—"
             if k == "height_cm":
                 return format_height(val, self.height_unit)
             if k in ("dev_pct", "ga_dev_pct"):
@@ -597,6 +620,8 @@ class PlayerTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ForegroundRole:
             if val is None or val == "":
+                return QBrush(QColor(pal.get("muted", "#96a4b8")))
+            if k == "pa" and isinstance(val, (int, float)) and val < 0:
                 return QBrush(QColor(pal.get("muted", "#96a4b8")))
             if k in ("ca", "pa", "proj_ca"):
                 return QBrush(ability_color(val, pal))
@@ -783,8 +808,13 @@ class PlayerCellDelegate(QStyledItemDelegate):
 
         if kind == "masked":
             text = str(index.data(Qt.ItemDataRole.DisplayRole) or "—")
+            fg_brush = index.data(Qt.ItemDataRole.ForegroundRole)
+            fg_col = fg_brush.color() if isinstance(fg_brush, QBrush) else self._c_muted
+            is_hidden_dash = text.strip() in ("", "—", "-", "--", "–")
             f = QFont(option.font)
             f.setPixelSize(max(9, (f.pixelSize() - 1) if f.pixelSize() > 0 else 11))
+            if not is_hidden_dash:
+                f.setBold(True)
             painter.setFont(f)
             fm = QFontMetrics(f)
             bw = min(r.width(), fm.horizontalAdvance(text) + 10)
@@ -793,10 +823,19 @@ class PlayerCellDelegate(QStyledItemDelegate):
             by = r.y() + (r.height() - bh) // 2
             box = QRectF(bx, by, bw, bh)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setBrush(self._c_panel2)
-            painter.setPen(self._pen_line)
-            painter.drawRoundedRect(box, 4, 4)
-            painter.setPen(self._c_muted)
+            if is_hidden_dash:
+                painter.setBrush(self._c_panel2)
+                painter.setPen(self._pen_line)
+                painter.drawRoundedRect(box, 4, 4)
+                painter.setPen(self._c_muted)
+            else:
+                is_light = pal.get("key") == "daylight"
+                tint_bg = QColor(fg_col.red(), fg_col.green(), fg_col.blue(), 24 if is_light else 30)
+                tint_bd = QColor(fg_col.red(), fg_col.green(), fg_col.blue(), 110 if is_light else 120)
+                painter.setBrush(tint_bg)
+                painter.setPen(QPen(tint_bd, 1.0))
+                painter.drawRoundedRect(box, 4, 4)
+                painter.setPen(fg_col)
             painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
             painter.restore()
             return
@@ -1112,9 +1151,11 @@ class InlineFilterStrip(QFrame):
         existing_filters: dict[str, Any],
         selected_pos: list[str],
         height_unit: str = "cm",
+        scope: str = "all",
     ) -> None:
         self._columns = list(columns)
         self._privacy = dict(privacy or {})
+        self._scope = str(scope or "all")
         self._currency = currency
         self._eur_rate = eur_rate
         self._height_unit = str(height_unit or "cm")
@@ -1141,12 +1182,15 @@ class InlineFilterStrip(QFrame):
                 lay.setContentsMargins(4, 3, 5, 3)
                 lay.setSpacing(3)
                 hidden = is_col_hidden_by_privacy(col.key, self._privacy)
+                masked = (not hidden) and is_col_masked_by_privacy(col.key, self._privacy, self._scope)
                 spec = existing_filters.get(col.key) if isinstance(existing_filters.get(col.key), dict) else {}
 
-                if hidden:
-                    btn = QPushButton("—", box)
+                if hidden or masked:
+                    btn = QPushButton("Masked" if masked else "—", box)
                     btn.setEnabled(False)
                     btn.setFixedHeight(ctrl_h)
+                    if masked:
+                        btn.setToolTip("Disabled while Attribute Masking is active for external players (switch scope to My Club or adjust Settings → Privacy).")
                     lay.addWidget(btn)
                     self._inputs[col.key] = {"kind": "disabled", "btn": btn}
                 elif col.key == "nation":
@@ -1396,6 +1440,58 @@ class _ScoutTableView(QTableView):
         self._on_geometries_updated = None
         self._last_hover_row: int = -1
         self._last_tip_cell: tuple[int, int] = (-1, -1)
+        self._scroll_speed_pct: int = 100
+        self._wheel_rem_x: float = 0.0
+        self._wheel_rem_y: float = 0.0
+
+    def set_scroll_speed(self, pct: int) -> None:
+        self._scroll_speed_pct = max(25, min(400, int(pct)))
+        self._wheel_rem_x = 0.0
+        self._wheel_rem_y = 0.0
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            super().wheelEvent(event)
+            return
+        scale = self._scroll_speed_pct / 100.0
+        pdelta = event.pixelDelta()
+        adelta = event.angleDelta()
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if not pdelta.isNull():
+            dx = float(pdelta.x()) * scale
+            dy = float(pdelta.y()) * scale
+        else:
+            lines = max(1, QApplication.wheelScrollLines())
+            row_h = max(20, self.verticalHeader().defaultSectionSize())
+            notch_px = float(lines * row_h)
+            dx = (float(adelta.x()) / 120.0) * notch_px * scale
+            dy = (float(adelta.y()) / 120.0) * notch_px * scale
+        if shift and dx == 0.0 and dy != 0.0:
+            dx, dy = dy, 0.0
+
+        moved = False
+        if dy != 0.0:
+            vsb = self.verticalScrollBar()
+            if vsb is not None and vsb.maximum() > vsb.minimum():
+                total_y = self._wheel_rem_y + dy
+                step_y = int(total_y)
+                self._wheel_rem_y = total_y - step_y
+                if step_y != 0:
+                    vsb.setValue(max(vsb.minimum(), min(vsb.maximum(), vsb.value() - step_y)))
+                moved = True
+        if dx != 0.0:
+            hsb = self.horizontalScrollBar()
+            if hsb is not None and hsb.maximum() > hsb.minimum():
+                total_x = self._wheel_rem_x + dx
+                step_x = int(total_x)
+                self._wheel_rem_x = total_x - step_x
+                if step_x != 0:
+                    hsb.setValue(max(hsb.minimum(), min(hsb.maximum(), hsb.value() - step_x)))
+                moved = True
+        if moved or dy != 0.0 or dx != 0.0:
+            event.accept()
+            return
+        super().wheelEvent(event)
 
     def set_filter_bar_height(self, height: int) -> None:
         self._filter_bar_height = max(0, int(height))
@@ -1632,6 +1728,11 @@ class PlayerTableWidget(QWidget):
         self.table.verticalScrollBar().setValue(0)
         self.frozen.verticalScrollBar().setValue(0)
 
+    def set_scroll_speed(self, pct: int) -> None:
+        clamped = max(25, min(400, int(pct)))
+        self.table.set_scroll_speed(clamped)
+        self.frozen.set_scroll_speed(clamped)
+
     def _on_row_hovered(self, row: int) -> None:
         if row == -1:
             src = self.sender()
@@ -1722,6 +1823,17 @@ class PlayerTableWidget(QWidget):
         self.frozen.verticalHeader().setDefaultSectionSize(row_h)
         self.header.setFixedHeight(hdr_h)
         self.frozen_header.setFixedHeight(hdr_h)
+        self.filter_strip._currency = currency
+        self.filter_strip._eur_rate = eur_rate
+        self.filter_strip._height_unit = str(height_unit or "cm")
+        ht_info = self.filter_strip._inputs.get("height_cm")
+        if isinstance(ht_info, dict) and ht_info.get("kind") == "num":
+            if self.filter_strip._height_unit == "ft":
+                ht_info["min"].setToolTip("Min height (e.g. 6'0\" or 183)")
+                ht_info["max"].setToolTip("Max height (e.g. 6'4\" or 193)")
+            else:
+                ht_info["min"].setToolTip("Height Minimum")
+                ht_info["max"].setToolTip("Height Maximum")
         self.filter_strip.set_strip_metrics(flt_h, flt_font)
         self.table.set_filter_bar_height(flt_h)
         self.frozen.set_filter_bar_height(flt_h)
@@ -1750,6 +1862,7 @@ class PlayerTableWidget(QWidget):
         existing_filters: dict[str, Any],
         selected_pos: list[str],
         height_unit: str = "cm",
+        scope: str = "all",
     ) -> None:
         self._col_widths = dict(col_widths)
         self.delegate.hover_row = -1
@@ -1773,6 +1886,7 @@ class PlayerTableWidget(QWidget):
                 existing_filters=existing_filters,
                 selected_pos=selected_pos,
                 height_unit=height_unit,
+                scope=scope,
             )
             self.apply_column_widths(width_mode, col_widths)
             self._sync_frozen_columns()

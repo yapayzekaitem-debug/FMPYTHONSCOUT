@@ -5,9 +5,10 @@ import html as _html
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QEnterEvent, QMouseEvent, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QEnterEvent, QFont, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QWheelEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QFrame,
     QGridLayout,
@@ -16,22 +17,66 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
 import analyze as core_analyze
+from dwrs import familiarity_degree_info
 from qt_ui.columns import (
     ATTR_GROUPS_GK,
     ATTR_GROUPS_OUTFIELD,
     HIDDEN_NAME_TO_KEY,
     format_height,
+    format_tooltip_html,
 )
-from qt_ui.theme import ability_color, flag_strip_pixmap, score_color, stat_color
+from qt_ui.dialogs import PITCH_POSITIONS, _familiarity_color_for_theme
+from qt_ui.theme import ability_color, flag_strip_pixmap, masked_stat_color, score_color, stat_color
 
 
 def _hex(col: QColor) -> str:
     return col.name()
+
+
+class _SpeedScrollArea(QScrollArea):
+    """QScrollArea with configurable smooth scroll speed multiplier (25%–400%, default 100%)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._scroll_speed_pct: int = 100
+        self._wheel_rem_y: float = 0.0
+
+    def set_scroll_speed(self, pct: int) -> None:
+        self._scroll_speed_pct = max(25, min(400, int(pct)))
+        self._wheel_rem_y = 0.0
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            super().wheelEvent(event)
+            return
+        scale = self._scroll_speed_pct / 100.0
+        pdelta = event.pixelDelta()
+        adelta = event.angleDelta()
+        if not pdelta.isNull():
+            dy = float(pdelta.y()) * scale
+        else:
+            lines = max(1, QApplication.wheelScrollLines())
+            notch_px = float(lines * 24)
+            dy = (float(adelta.y()) / 120.0) * notch_px * scale
+        if dy != 0.0:
+            vsb = self.verticalScrollBar()
+            if vsb is not None and vsb.maximum() > vsb.minimum():
+                total_y = self._wheel_rem_y + dy
+                step_y = int(total_y)
+                self._wheel_rem_y = total_y - step_y
+                if step_y != 0:
+                    vsb.setValue(max(vsb.minimum(), min(vsb.maximum(), vsb.value() - step_y)))
+            event.accept()
+            return
+        super().wheelEvent(event)
 
 
 class _WagePeriodPopup(QFrame):
@@ -190,7 +235,17 @@ class _FootPillWidget(QFrame):
 
         def _fmt(val: Any) -> tuple[str, str]:
             if isinstance(val, str):
-                return val, f"color: {muted}; font-size: {pill_px}px; font-weight: 600; border: none; background: transparent;"
+                col_c, is_20, has_band = masked_stat_color(val, pal)
+                if is_20:
+                    return val.strip(), (
+                        f"color: {stat20_fg}; background-color: {stat20_bg}; "
+                        f"border: 1px solid {stat20_fg}; border-radius: 4px; "
+                        f"font-size: {pill_px}px; font-weight: 700; padding: 0px 4px;"
+                    )
+                return val, (
+                    f"color: {_hex(col_c) if has_band else muted}; font-size: {pill_px}px; "
+                    f"font-weight: {'700' if has_band else '600'}; border: none; background: transparent;"
+                )
             try:
                 iv = int(val)
             except (TypeError, ValueError):
@@ -221,6 +276,189 @@ class _FootPillWidget(QFrame):
             self._val_r.setStyleSheet(rc)
 
 
+class PlayerPitchFamiliarityWidget(QWidget):
+    """Spacious, crisp, zoom-scaled zero-allocation FM pitch showing a player's 1–20 familiarity across all 14 positions."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._z: float = 1.0
+        self.setFixedSize(296, 336)
+        self.setMouseTracking(True)
+        self._pos_ratings: dict[str, int] = {}
+        self._palette: dict[str, Any] = {}
+        self._is_light: bool = False
+        self._hover_pos: str | None = None
+
+    def set_data(self, pos_ratings: dict[str, int] | None, palette: dict[str, Any], zoom_pct: int = 100) -> None:
+        self._pos_ratings = {str(k): max(1, min(20, int(v))) for k, v in (pos_ratings or {}).items()}
+        self._palette = palette
+        self._is_light = palette.get("key") == "daylight"
+        z = max(1.0, min(1.25, float(zoom_pct) / 100.0))
+        if abs(z - self._z) > 0.01:
+            self._z = z
+            self.setFixedSize(int(round(296 * z)), int(round(336 * z)))
+        self.update()
+
+    def _pitch_rect(self) -> QRectF:
+        return QRectF(6.0, 6.0, self.width() - 12.0, self.height() - 12.0)
+
+    def _slot_center(self, nx: float, ny: float) -> QPointF:
+        pr = self._pitch_rect()
+        clamped_x = max(0.19, min(0.81, nx))
+        return QPointF(pr.left() + clamped_x * pr.width(), pr.top() + ny * pr.height())
+
+    def _hit_test(self, pt: QPointF) -> str | None:
+        best_lbl: str | None = None
+        rad = 30.0 * self._z
+        best_d2 = rad * rad
+        for lbl, _tag, nx, ny in PITCH_POSITIONS:
+            c = self._slot_center(nx, ny)
+            dx = pt.x() - c.x()
+            dy = pt.y() - c.y()
+            d2 = dx * dx + dy * dy
+            if d2 <= best_d2:
+                best_d2 = d2
+                best_lbl = lbl
+        return best_lbl
+
+    @staticmethod
+    def _mini_jersey_path(cx: float, cy: float, scale: float = 1.24) -> QPainterPath:
+        s = scale
+        top = cy - 16.0 * s
+        bot = cy + 16.0 * s
+        p = QPainterPath()
+        p.moveTo(cx - 5.2 * s, top)
+        p.quadTo(cx, top + 4.4 * s, cx + 5.2 * s, top)
+        p.lineTo(cx + 13.4 * s, top + 1.2 * s)
+        p.lineTo(cx + 22.0 * s, top + 8.8 * s)
+        p.lineTo(cx + 17.8 * s, top + 15.6 * s)
+        p.lineTo(cx + 14.0 * s, top + 12.6 * s)
+        p.lineTo(cx + 14.0 * s, bot)
+        p.lineTo(cx - 14.0 * s, bot)
+        p.lineTo(cx - 14.0 * s, top + 12.6 * s)
+        p.lineTo(cx - 17.8 * s, top + 15.6 * s)
+        p.lineTo(cx - 22.0 * s, top + 8.8 * s)
+        p.lineTo(cx - 13.4 * s, top + 1.2 * s)
+        p.closeSubpath()
+        return p
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        hit = self._hit_test(event.position())
+        if hit != self._hover_pos:
+            self._hover_pos = hit
+            self.update()
+            if hit is not None:
+                val = self._pos_ratings.get(hit, 1)
+                deg_lbl, deg_col = familiarity_degree_info(val)
+                tip = format_tooltip_html(
+                    f"{hit} · {deg_lbl} ({val} / 20)",
+                    "Player's in-game FM27 position familiarity rating.",
+                    title_color=deg_col,
+                )
+                QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+            else:
+                QToolTip.hideText()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        if self._hover_pos is not None:
+            self._hover_pos = None
+            self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event: Any) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pr = self._pitch_rect()
+
+        clip = QPainterPath()
+        clip.addRoundedRect(pr, 8.0, 8.0)
+        p.save()
+        p.setClipPath(clip)
+
+        # Subtle calm turf stripes
+        n_stripes = 8
+        sh = pr.height() / n_stripes
+        c_a = QColor("#d9efe0" if self._is_light else "#0b1c14")
+        c_b = QColor("#cee8d7" if self._is_light else "#0e2218")
+        for i in range(n_stripes):
+            p.fillRect(QRectF(pr.left(), pr.top() + i * sh, pr.width(), sh + 1.0), c_a if i % 2 == 0 else c_b)
+
+        # Crisp understated pitch markings
+        line_col = QColor(255, 255, 255, 200) if self._is_light else QColor(255, 255, 255, 36)
+        p.setPen(QPen(line_col, 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        inset = pr.adjusted(6.0, 6.0, -6.0, -6.0)
+        p.drawRect(inset)
+        mid_y = inset.center().y()
+        p.drawLine(QPointF(inset.left(), mid_y), QPointF(inset.right(), mid_y))
+        p.drawEllipse(inset.center(), 21.0, 21.0)
+        p.setBrush(line_col)
+        p.drawEllipse(inset.center(), 1.8, 1.8)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+        pen_w = inset.width() * 0.56
+        pen_h = inset.height() * 0.145
+        six_w = inset.width() * 0.28
+        six_h = inset.height() * 0.055
+        cx = inset.center().x()
+        p.drawRect(QRectF(cx - pen_w / 2.0, inset.top(), pen_w, pen_h))
+        p.drawRect(QRectF(cx - six_w / 2.0, inset.top(), six_w, six_h))
+        p.drawRect(QRectF(cx - pen_w / 2.0, inset.bottom() - pen_h, pen_w, pen_h))
+        p.drawRect(QRectF(cx - six_w / 2.0, inset.bottom() - six_h, six_w, six_h))
+        p.restore()
+
+        # Subtle outer pitch border
+        bd = QColor("#8cb99c" if self._is_light else "#1b3427")
+        p.setPen(QPen(bd, 1.1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(pr, 8.0, 8.0)
+
+        f_tag = QFont(self.font())
+        f_tag.setPixelSize(max(12, int(round(12.5 * self._z))))
+        f_tag.setBold(True)
+        f_sub = QFont(self.font())
+        f_sub.setPixelSize(max(10, int(round(11.0 * self._z))))
+        f_sub.setBold(True)
+
+        for lbl, tag, nx, ny in PITCH_POSITIONS:
+            c = self._slot_center(nx, ny)
+            val = self._pos_ratings.get(lbl, 1)
+            is_hov = self._hover_pos == lbl
+
+            if val <= 1:
+                # Quiet understated dot for unplayable positions (no visual clutter or eye tire)
+                dot_r = (6.0 if is_hov else 4.5) * self._z
+                dot_c = QColor("#475569" if self._is_light else "#64748b")
+                dot_c.setAlpha(200 if is_hov else 95)
+                p.setBrush(dot_c)
+                p.setPen(QPen(QColor(255, 255, 255, 120 if is_hov else 45), 1.0))
+                p.drawEllipse(c, dot_r, dot_r)
+                continue
+
+            fill_hex, txt_hex = _familiarity_color_for_theme(val, self._is_light)
+            fill_c = QColor(fill_hex)
+            scale = (1.24 if val >= 9 else 1.08) * self._z
+            if val < 9:
+                # Softer alpha on emergency Awkward/Makeshift positions so Natural/Accomplished stay the focal point
+                fill_c.setAlpha(195 if not is_hov else 240)
+            elif is_hov:
+                fill_c = fill_c.lighter(112)
+
+            jpath = self._mini_jersey_path(c.x(), c.y(), scale=scale)
+            edge_c = QColor("#ffffff" if is_hov else ("#0f172a" if self._is_light else "#041008"))
+            edge_c.setAlpha(225 if is_hov else 160)
+            p.setBrush(fill_c)
+            p.setPen(QPen(edge_c, 1.4 if is_hov else 1.15))
+            p.drawPath(jpath)
+
+            p.setFont(f_sub if (val < 9 or len(tag) >= 3) else f_tag)
+            p.setPen(QColor(txt_hex))
+            p.drawText(QRectF(c.x() - 22.0 * self._z, c.y() - 9.0 * self._z, 44.0 * self._z, 19.0 * self._z), Qt.AlignmentFlag.AlignCenter, tag)
+
+        p.end()
+
+
 class PlayerDrawer(QFrame):
     """Zero-allocation native Qt6 right-side player profile panel.
 
@@ -232,6 +470,7 @@ class PlayerDrawer(QFrame):
     rawToggled = Signal(bool)
     copyNameRequested = Signal(str)
     wagePeriodChanged = Signal(str)
+    scrollSpeedChanged = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -243,6 +482,7 @@ class PlayerDrawer(QFrame):
         self._privacy: dict[str, Any] = {}
         self._roles_meta: dict[str, dict[str, Any]] = {}
         self._zoom_pct: int = 100
+        self._scroll_speed_pct: int = 100
         self._height_unit: str = "cm"
         self._wage_period: str = "yearly"
         self._detail: dict[str, Any] | None = None
@@ -260,11 +500,36 @@ class PlayerDrawer(QFrame):
         hdr.setObjectName("HeaderBar")
         hl = QHBoxLayout(hdr)
         hl.setContentsMargins(14, 9, 12, 9)
-        hl.setSpacing(8)
+        hl.setSpacing(6)
         self.title_lbl = QLabel("Player Profile", hdr)
         self.title_lbl.setObjectName("CardTitle")
         self.title_lbl.setWordWrap(True)
         self.title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+        scroll_tip = "Player Sidebar Scroll Speed (25%–400%, default 100%)"
+        self.lbl_scroll = QLabel("Scroll", hdr)
+        self.lbl_scroll.setObjectName("MutedLabel")
+        self.lbl_scroll.setToolTip(scroll_tip)
+        self.sl_scroll = QSlider(Qt.Orientation.Horizontal, hdr)
+        self.sl_scroll.setRange(25, 400)
+        self.sl_scroll.setSingleStep(5)
+        self.sl_scroll.setPageStep(25)
+        self.sl_scroll.setFixedWidth(48)
+        self.sl_scroll.setValue(self._scroll_speed_pct)
+        self.sl_scroll.setToolTip(scroll_tip)
+        self.sl_scroll.valueChanged.connect(self._on_scroll_slider)
+
+        self.sp_scroll = QSpinBox(hdr)
+        self.sp_scroll.setRange(25, 400)
+        self.sp_scroll.setSingleStep(10)
+        self.sp_scroll.setSuffix("%")
+        self.sp_scroll.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.sp_scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sp_scroll.setFixedWidth(56)
+        self.sp_scroll.setValue(self._scroll_speed_pct)
+        self.sp_scroll.setToolTip(scroll_tip)
+        self.sp_scroll.valueChanged.connect(self._on_scroll_spin)
+
         self.btn_copy = QPushButton("Copy Name", hdr)
         self.btn_copy.clicked.connect(self._on_copy)
         self.btn_close = QPushButton("✕", hdr)
@@ -272,14 +537,18 @@ class PlayerDrawer(QFrame):
         self.btn_close.setToolTip("Close Player Profile (Esc)")
         self.btn_close.clicked.connect(self._on_close)
         hl.addWidget(self.title_lbl, 1)
+        hl.addWidget(self.lbl_scroll)
+        hl.addWidget(self.sl_scroll)
+        hl.addWidget(self.sp_scroll)
         hl.addWidget(self.btn_copy)
         hl.addWidget(self.btn_close)
         root.addWidget(hdr)
 
         # Persistent Scrollable Body (created ONCE, never destroyed or recreated!)
-        self.scroll = QScrollArea(self)
+        self.scroll = _SpeedScrollArea(self)
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.set_scroll_speed(self._scroll_speed_pct)
         self.body = QWidget()
         self.body_layout = QVBoxLayout(self.body)
         self.body_layout.setContentsMargins(12, 12, 12, 18)
@@ -393,10 +662,24 @@ class PlayerDrawer(QFrame):
         hl_root.addWidget(self._masked_lbl)
         self.body_layout.addWidget(self._hero_card)
 
-        # 2. Positional Ratings
-        self._pos_card, posl, _ = self._make_card("Positional Ratings (High → Low)")
+        # 2. Positional Ratings + Full-Width Readable Pitch Familiarity Map (stacked cleanly so nothing gets squished)
+        self._pos_card, posl, self._pos_title = self._make_card("Positional Ratings & Familiarity")
         self._pos_lbl = self._make_html_label(self._pos_card)
         posl.addWidget(self._pos_lbl)
+
+        self._pos_pitch_wrap = QWidget(self._pos_card)
+        pw_lay = QVBoxLayout(self._pos_pitch_wrap)
+        pw_lay.setContentsMargins(0, 6, 0, 2)
+        pw_lay.setSpacing(6)
+        self._pos_pitch = PlayerPitchFamiliarityWidget(self._pos_pitch_wrap)
+        self._pos_pitch_legend = QLabel("", self._pos_pitch_wrap)
+        self._pos_pitch_legend.setTextFormat(Qt.TextFormat.RichText)
+        self._pos_pitch_legend.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pw_lay.addWidget(self._pos_pitch, 0, Qt.AlignmentFlag.AlignHCenter)
+        pw_lay.addWidget(self._pos_pitch_legend)
+        self._pos_pitch_wrap.hide()
+        posl.addWidget(self._pos_pitch_wrap)
+
         self.body_layout.addWidget(self._pos_card)
 
         # 3. Attribute Group Cards (4 reusable slots: Technical/Goalkeeping, Mental, Physical, Hidden)
@@ -465,6 +748,30 @@ class PlayerDrawer(QFrame):
         self._wage_lbl.setStyleSheet(f"color: {money_col}; font-size: {money_px}px; font-weight: 700;")
         self._exp_lbl.setStyleSheet(f"color: {exp_col}; font-size: {exp_px}px; font-weight: 600; padding-bottom: 2px;")
         self._skills_lbl.setStyleSheet(f"color: {'#7e22ce' if is_light else '#c084fc'}; font-weight: 600;")
+
+    def set_scroll_speed(self, pct: int) -> None:
+        clamped = max(25, min(400, int(pct)))
+        self._scroll_speed_pct = clamped
+        self.scroll.set_scroll_speed(clamped)
+        self.sl_scroll.blockSignals(True)
+        self.sl_scroll.setValue(clamped)
+        self.sl_scroll.blockSignals(False)
+        self.sp_scroll.blockSignals(True)
+        self.sp_scroll.setValue(clamped)
+        self.sp_scroll.blockSignals(False)
+
+    def _on_scroll_slider(self, val: int) -> None:
+        self._apply_scroll_speed(val)
+
+    def _on_scroll_spin(self, val: int) -> None:
+        self._apply_scroll_speed(val)
+
+    def _apply_scroll_speed(self, pct: int) -> None:
+        clamped = max(25, min(400, int(pct)))
+        if clamped == self._scroll_speed_pct:
+            return
+        self.set_scroll_speed(clamped)
+        self.scrollSpeedChanged.emit(clamped)
 
     def _on_wage_period_picked(self, period: str) -> None:
         if period not in ("weekly", "monthly", "yearly"):
@@ -600,14 +907,14 @@ class PlayerDrawer(QFrame):
         wage_wk = d.get("wage_wk_num")
         if self._wage_period == "weekly":
             w_label = "Wage/wk"
-            w_val = wage_wk if (wage_wk is not None and wage_wk >= 0) else (wage_yr / 52.0 if (wage_yr is not None and wage_yr >= 0) else None)
+            w_val = wage_wk if (wage_wk is not None and wage_wk > 0) else (wage_yr / 52.0 if (wage_yr is not None and wage_yr > 0) else None)
         elif self._wage_period == "monthly":
             w_label = "Wage/mo"
-            w_val = (wage_yr / 12.0) if (wage_yr is not None and wage_yr >= 0) else ((wage_wk * 52.0 / 12.0) if (wage_wk is not None and wage_wk >= 0) else None)
+            w_val = (wage_yr / 12.0) if (wage_yr is not None and wage_yr > 0) else ((wage_wk * 52.0 / 12.0) if (wage_wk is not None and wage_wk > 0) else None)
         else:
             w_label = "Wage/yr"
-            w_val = wage_yr if (wage_yr is not None and wage_yr >= 0) else ((wage_wk * 52.0) if (wage_wk is not None and wage_wk >= 0) else None)
-        wage_str = core_analyze.format_money_in_currency(w_val, self._currency, self._eur_rate) if (w_val is not None and w_val >= 0) else "—"
+            w_val = wage_yr if (wage_yr is not None and wage_yr > 0) else ((wage_wk * 52.0) if (wage_wk is not None and wage_wk > 0) else None)
+        wage_str = core_analyze.format_money_in_currency(w_val, self._currency, self._eur_rate) if (w_val is not None and w_val > 0) else "—"
         exp_str = d.get("contract_end_str") or "—"
 
         rc_num = d.get("release_clause_num")
@@ -631,7 +938,7 @@ class PlayerDrawer(QFrame):
         else:
             self._pill_ca.hide()
 
-        if not priv.get("hide_pa") and d.get("pa") is not None:
+        if not priv.get("hide_pa") and d.get("pa") is not None and int(d["pa"]) >= 0:
             pa_col = _hex(ability_color(d["pa"], pal))
             pa_css = f"color: {pa_col}; border: 1px solid {pa_col}; font-weight: 700; border-radius: 10px; padding: 2px 9px;"
             self._pill_pa.setText(f"PA  {d['pa']}")
@@ -677,16 +984,48 @@ class PlayerDrawer(QFrame):
                 rows_html.append(f"<tr>{_fmt_cell(left, pad_r=18)}{_fmt_cell(right)}</tr>")
             return "<table width='100%' cellspacing='0' cellpadding='0'>" + "".join(rows_html) + "</table>"
 
-        # 2. Positional Ratings
+        # 2. Positional Ratings + Pitch Familiarity Map
         strict_scores = d.get("strict_scores")
-        if isinstance(strict_scores, dict) and strict_scores:
+        pos_ratings = d.get("pos_ratings") if isinstance(d.get("pos_ratings"), dict) else {}
+        has_scores = isinstance(strict_scores, dict) and bool(strict_scores)
+        has_pitch = bool(pos_ratings)
+
+        if has_pitch:
+            self._pos_pitch.set_data(pos_ratings, pal, zoom_pct=self._zoom_pct)
+            nat_c = "#16a34a" if is_light else "#22c55e"
+            acc_c = "#65a30d" if is_light else "#84cc16"
+            cmp_c = "#ca8a04" if is_light else "#eab308"
+            unc_c = "#ea580c" if is_light else "#f97316"
+            leg_px = max(11, int(round(11 * max(1.0, min(1.32, self._zoom_pct / 100.0)))))
+            self._pos_pitch_legend.setText(
+                f"<span style='font-size:{leg_px}px; color:{muted_hex};'>"
+                f"<span style='color:{nat_c};'>●</span> Natural &nbsp;&nbsp;"
+                f"<span style='color:{acc_c};'>●</span> Accomplished &nbsp;&nbsp;"
+                f"<span style='color:{cmp_c};'>●</span> Competent &nbsp;&nbsp;"
+                f"<span style='color:{unc_c};'>●</span> Unconvincing"
+                f"</span>"
+            )
+            self._pos_pitch_wrap.show()
+        else:
+            self._pos_pitch_wrap.hide()
+
+        if has_scores:
             nat_pos = {p.strip() for p in str(d.get("positions") or "").split(",") if p.strip()}
-            pos_to_grp = {
-                "GK": "GK", "DC": "CB", "DL": "FB/WB", "DR": "FB/WB", "WBL": "FB/WB", "WBR": "FB/WB",
-                "DM": "DM", "MC": "CM", "ML": "WM", "MR": "WM", "AML": "AM/W", "AMR": "AM/W",
-                "AMC": "CM/AM", "ST": "ST",
+            pos_to_grps: dict[str, tuple[str, ...]] = {
+                "GK": ("GK",),
+                "DC": ("CB",), "D (C)": ("CB",),
+                "DL": ("FB/WB",), "DR": ("FB/WB",), "WBL": ("FB/WB",), "WBR": ("FB/WB",),
+                "D (L)": ("FB/WB",), "D (R)": ("FB/WB",), "WB (L)": ("FB/WB",), "WB (R)": ("FB/WB",),
+                "DM": ("DM",),
+                "MC": ("CM", "CM/AM"), "M (C)": ("CM", "CM/AM"),
+                "ML": ("WM", "WM/W"), "MR": ("WM", "WM/W"),
+                "M (L)": ("WM", "WM/W"), "M (R)": ("WM", "WM/W"),
+                "AML": ("WM/W", "AM/W"), "AMR": ("WM/W", "AM/W"),
+                "AM (L)": ("WM/W", "AM/W"), "AM (R)": ("WM/W", "AM/W"),
+                "AMC": ("CM/AM", "AM/W"), "AM (C)": ("CM/AM", "AM/W"),
+                "ST": ("ST",), "ST (C)": ("ST",),
             }
-            nat_groups = {pos_to_grp[np] for np in nat_pos if np in pos_to_grp}
+            nat_groups = {grp for np in nat_pos for grp in pos_to_grps.get(np, ())}
             ranked = sorted(strict_scores.items(), key=lambda kv: float(kv[1]), reverse=True)
             pos_rows: list[str] = []
             for i in range(0, len(ranked), 2):
@@ -710,6 +1049,15 @@ class PlayerDrawer(QFrame):
                         cells_html.append("<td></td><td></td>")
                 pos_rows.append("<tr>" + "".join(cells_html) + "</tr>")
             self._pos_lbl.setText("<table width='100%' cellspacing='0' cellpadding='0'>" + "".join(pos_rows) + "</table>")
+            self._pos_lbl.show()
+            if self._pos_title is not None:
+                self._pos_title.setText("Positional Ratings & Familiarity" if has_pitch else "Positional Ratings (High → Low)")
+            self._pos_card.show()
+        elif has_pitch:
+            self._pos_lbl.setText("")
+            self._pos_lbl.hide()
+            if self._pos_title is not None:
+                self._pos_title.setText("Position Familiarity")
             self._pos_card.show()
         else:
             self._pos_lbl.setText("")
@@ -746,7 +1094,8 @@ class PlayerDrawer(QFrame):
                     if av is None:
                         continue
                     if isinstance(av, str):
-                        present.append((disp_lbl, av, muted_hex, False))
+                        col_c, is_20, _hb = masked_stat_color(av, pal, invert=inv)
+                        present.append((disp_lbl, av, _hex(col_c), is_20))
                     elif av == 0:
                         present.append((disp_lbl, "—", muted_hex, False))
                     elif av == 20 and not inv:
@@ -761,7 +1110,8 @@ class PlayerDrawer(QFrame):
                     if an in attrs:
                         av = attrs[an]
                         if isinstance(av, str):
-                            present.append((an, av, muted_hex, False))
+                            col_c, is_20, _hb = masked_stat_color(av, pal)
+                            present.append((an, av, _hex(col_c), is_20))
                         elif av in (None, 0):
                             present.append((an, "—", muted_hex, False))
                         elif av == 20:

@@ -103,39 +103,104 @@ def _empirical_annual_weight(eff_age: float, post_peak: float) -> float:
     return w_lo + (w_hi - w_lo) * frac
 
 
-def _custom_age_multiplier(age: int, dev_cfg: dict[str, Any]) -> float:
-    """Honor explicit age_factors / post_peak_age_factor edits cleanly inside empirical mode."""
+def _is_legacy_default_age_table(table: Any) -> bool:
+    """True when `table` is an untouched copy of the old legacy age_factors defaults."""
+    if not isinstance(table, dict) or not table:
+        return False
+    matched = 0
+    for k, ref_v in _LEGACY_BASELINE_AGE_REF.items():
+        if k in table:
+            try:
+                if abs(float(table[k]) - ref_v) > 1e-6:
+                    return False
+                matched += 1
+            except (TypeError, ValueError):
+                return False
+    return matched >= 10
+
+
+def _build_custom_empirical_age_map(dev_cfg: dict[str, Any], post_peak: float) -> tuple[dict[int, float] | None, bool]:
+    """Return (custom_age_map, custom_post_peak) when empirical age curve was customized, else (None, False)."""
     table = dev_cfg.get("age_factors", {})
-    key = str(age)
-    if key in table:
-        base = _LEGACY_BASELINE_AGE_REF.get(key)
-        val = float(table[key])
-        if base is not None and abs(val - base) > 1e-6 and base > 0.0:
-            return max(0.0, val / base)
-        if base is None:
-            return max(0.0, val)
-    return 1.0
+    custom_post = abs(post_peak - 0.01) > 1e-6
+    has_custom_table = False
+    if isinstance(table, dict) and table and not _is_legacy_default_age_table(table):
+        for k, v in table.items():
+            ks = str(k).strip()
+            if not ks.isdigit():
+                continue
+            ai = int(ks)
+            base = _EMP_AGE_DICT.get(ai)
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if base is None or abs(fv - base) > 1e-6:
+                has_custom_table = True
+                break
+    if not has_custom_table and not custom_post:
+        return None, False
+
+    age_map = dict(_EMP_AGE_DICT)
+    if custom_post:
+        age_map[29] = max(0.0, post_peak)
+    if has_custom_table and isinstance(table, dict):
+        for k, v in table.items():
+            ks = str(k).strip()
+            if ks.isdigit():
+                try:
+                    age_map[int(ks)] = max(0.0, float(v))
+                except (TypeError, ValueError):
+                    pass
+    return age_map, custom_post
 
 
 def _empirical_age_metrics(age: int, is_gk: bool, dev_cfg: dict[str, Any]) -> tuple[float, float]:
-    """Return (remaining_effective_years, normalized_age_rate_0_to_1) with configurable GK age shift."""
+    """Return (remaining_effective_years, normalized_age_rate) honoring GK age shift & custom age curves across all years."""
     post_peak = float(dev_cfg.get("post_peak_age_factor", 0.01))
     gk_shift = max(0.0, min(6.0, float(dev_cfg.get("gk_age_shift", 2.5))))
     shift = gk_shift if is_gk else 0.0
     eff_age = max(15.0, float(age) - shift)
-    custom_mult = _custom_age_multiplier(age, dev_cfg)
+    age_map, custom_post = _build_custom_empirical_age_map(dev_cfg, post_peak)
 
-    cur_rate = _empirical_annual_weight(eff_age, post_peak) * custom_mult
+    if age_map is None:
+        cur_rate = _empirical_annual_weight(eff_age, post_peak)
+        rem_years = 0.0
+        for step in range(15):
+            a_step = eff_age + step
+            w = _empirical_annual_weight(a_step, post_peak)
+            rem_years += w
+            if w <= 0.002 and a_step > 29.0:
+                break
+        return rem_years, max(0.0, min(1.0, cur_rate))
+
+    tail_fb = max(0.0, post_peak) if custom_post else max(0.0, post_peak * 0.4)
+
+    def _custom_weight_at(a: float) -> float:
+        if a <= 15.0:
+            return age_map.get(15, 1.0)
+        lo = int(math.floor(a))
+        if a >= 29.0:
+            if lo >= 29 and lo in age_map:
+                frac = a - lo
+                w_lo = age_map[lo]
+                w_hi = age_map.get(lo + 1, tail_fb)
+                return w_lo + (w_hi - w_lo) * frac
+            return tail_fb
+        frac = a - lo
+        w_lo = age_map.get(lo, tail_fb)
+        w_hi = age_map.get(lo + 1, tail_fb)
+        return w_lo + (w_hi - w_lo) * frac
+
+    cur_rate = _custom_weight_at(eff_age)
     rem_years = 0.0
     for step in range(15):
         a_step = eff_age + step
-        w = _empirical_annual_weight(a_step, post_peak)
-        if step == 0:
-            w *= custom_mult
+        w = _custom_weight_at(a_step)
         rem_years += w
         if w <= 0.002 and a_step > 29.0:
             break
-    return rem_years, max(0.0, min(1.0, cur_rate))
+    return rem_years, max(0.0, cur_rate)
 
 
 def _empirical_prof_curve(prof: int) -> float:

@@ -330,6 +330,31 @@ def is_col_hidden_by_privacy(key: str, privacy: dict[str, Any] | None) -> bool:
     return False
 
 
+_MASKED_ATTR_COLS = frozenset({
+    "pace", "acc", "sta", "jmp", "det", "work_rate", "nat_fit", "cons", "imp_m", "pres",
+})
+_MASKED_RATING_COLS = frozenset({
+    "best_ip", "best_ip_score", "best_oop", "best_oop_score",
+    "pure_ip", "pure_ip_score", "pure_oop", "pure_oop_score",
+    "role", "target_score",
+})
+
+
+def is_col_masked_by_privacy(key: str, privacy: dict[str, Any] | None, scope: str = "all") -> bool:
+    p = privacy if isinstance(privacy, dict) else {}
+    mode = str(p.get("attribute_masking_mode") or "off").strip().lower()
+    if mode == "off":
+        return False
+    allow_own = bool(p.get("mask_allow_own_club", True))
+    if scope == "my_club" and allow_own:
+        return False
+    if key.startswith("attr:") or key in _MASKED_ATTR_COLS:
+        return True
+    if bool(p.get("mask_hide_unscouted_ratings", False)) and (key.startswith("role:") or key in _MASKED_RATING_COLS):
+        return True
+    return False
+
+
 def col_header_label(col: ColDef, currency: str, simplify_roles: bool) -> str:
     sym = core_analyze.currency_symbol(currency).strip()
     if col.key == "wage_yr":
